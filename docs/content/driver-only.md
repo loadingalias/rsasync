@@ -93,7 +93,7 @@ Another driver checks ownership first and leaves the resource unchanged.
 
 | Call | What it does |
 | --- | --- |
-| `Driver::new(Config)` | Starts the driver and allocates its bounded memory one time. When the allocator refuses, it gives `Error::System` of the kind `OutOfMemory`. If the kernel or its policy refuses io_uring, for example in a container with the default seccomp profile, it runs [epoll](epoll.md), or it gives `Error::Refused` when `Config::backend` requires io_uring |
+| `Driver::new(Config)` | Starts the driver. Its tables take memory for a slot at its first use, and keep it. When the allocator refuses, it gives `Error::System` of the kind `OutOfMemory`. If the kernel or its policy refuses io_uring, for example in a container with the default seccomp profile, it runs [epoll](epoll.md), or it gives `Error::Refused` when `Config::backend` requires io_uring |
 | `Driver::report()` | What the driver found and applied when it started: the [capability report](capability-report.md) |
 | `Driver::turn()` | One bounded turn that never blocks. It takes the requests of other threads, submits, enters the kernel only when there is work for it, and takes up to `Config::completions_per_turn` completions from the ring. It gives the completion of each operation to its future. The bound and `Turn::completed()` also count the completions of the driver itself, such as cancel results |
 | `Driver::turn_before_wait()` | Takes ready completions and leaves submissions for the next wait. If work remains, call `turn()` to submit before you run it |
@@ -460,8 +460,8 @@ Check each worker's [report](capability-report.md).
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `submissions` | 64 | Entries of the submission queue. The kernel rounds up to a power of two |
-| `operations` | 256 | Operations that can run at one time. A submission beyond them is refused with the reason, and its resources come back. The driver allocates one slot for each when it starts. On a 64-bit target, the state of an operation in its slot takes at most 576 bytes, not counting its buffers |
-| `resources` | 256 | Descriptors that the driver can own at one time: at most 2^29 |
+| `operations` | Twice the resources, and 64 more | Operations that can run at one time. A submission beyond them is refused with the reason, and its resources come back. On a 64-bit target, the state of an operation in its slot takes at most 576 bytes, not counting its buffers |
+| `resources` | 4096 | Descriptors that the driver can own at one time: at most 2^28. An accept waits while none is free |
 | `children` | 64 | Child processes that the driver can own at one time. Each child also holds an operation slot until its status is taken or its handle drops. 0 refuses each spawn |
 | `completions_per_turn` | 64 | The most completions that one turn gives to their futures |
 | `delivery` | `Delivery::Native` | How the driver gives each completion to its operation. Under `Delivery::Controlled`, `Driver::control()` lets a test hold, fail, or repeat a completion: see [Test your code under controlled completions](controlled-delivery.md) |
@@ -469,7 +469,7 @@ Check each worker's [report](capability-report.md).
 | `receives` | `Shot::Multi` | How a receive of a stream into a selected slot runs. See [One multishot receive for each stream](#one-multishot-receive-for-each-stream) |
 
 A limit of 0, other than `children`, gives `Error::Config`, and so does a `resources` limit above
-2^29.
+2^28.
 
 ## Registered files
 

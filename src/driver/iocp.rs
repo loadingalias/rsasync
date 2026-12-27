@@ -1982,6 +1982,11 @@ unsafe fn accepted_peer(listener: RawSocket, accepted: &OwnedSocket, sqe: &Sqe) 
     Ok(())
 }
 
+/// Whether `result` of an accept says that its client left before the accept took the connection.
+pub(super) const fn client_left(result: i32) -> bool {
+    matches!(result.saturating_neg(), sys::WSAECONNRESET | sys::WSAENOTCONN)
+}
+
 /// `WSAEMFILE`: the handle of a new socket has significant bits above the low 32, so no entry can
 /// name it.
 const WSAEMFILE: c_int = 10024;

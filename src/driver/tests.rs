@@ -2021,8 +2021,8 @@ pub(in crate::driver) fn an_explicit_cancel_of_a_send_gives_its_progress_and_kee
     );
 }
 
-/// A server at its limit of resources loses no connection: the accept gives `OutOfMemory`, and the
-/// listener keeps the connection for the accept that follows a close.
+/// A server at its limit of resources loses no connection and gives no error: the accept waits, and
+/// it ends with the connection of the client after a close.
 pub(in crate::driver) fn a_full_driver_keeps_the_connection_for_the_accept_after_a_close(backend: Backend) {
     let mut driver = suite::driver(Config::new().resources(2), backend);
     let mut listener = listen(&mut driver, "127.0.0.1:0");
@@ -2030,13 +2030,17 @@ pub(in crate::driver) fn a_full_driver_keeps_the_connection_for_the_accept_after
     let accept = driver.accept(&mut listener).unwrap();
     let (held, _) = drive(&mut driver, accept).unwrap().unwrap();
     let client = std::net::TcpStream::connect(listener.local_addr()).unwrap();
-    let full = driver.accept(&mut listener).unwrap();
-    let refused = drive(&mut driver, full).unwrap().unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::OutOfMemory);
+    let mut accept = driver.accept(&mut listener).unwrap();
+    turn_a_while(&mut driver);
+    assert!(
+        Pin::new(&mut accept)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending(),
+        "the accept did not wait"
+    );
 
     let close = driver.close(held).unwrap();
     drive(&mut driver, close).unwrap();
-    let accept = driver.accept(&mut listener).unwrap();
     let (_stream, peer) = drive(&mut driver, accept).unwrap().unwrap();
     assert_eq!(peer, client.local_addr().unwrap());
 }
@@ -2461,7 +2465,8 @@ pub(in crate::driver) fn a_dropped_partial_vectored_send_fails_the_write_directi
 }
 
 /// Each option reads back the value that the caller set, on a listener that set them before its
-/// bind and on a stream that sets them after its accept. Linux doubles the buffer sizes.
+/// bind and on a stream that sets them after its accept. Linux doubles the buffer sizes. A stream takes
+/// `no_delay` from its listener. By default it is on, because the Nagle delay holds a part of a message for 40 ms.
 pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(backend: Backend) {
     // Linux doubles each buffer size for its own bookkeeping, and macOS and Windows keep it.
     // Windows has no `SO_REUSEPORT`, so the option reads `None` there.
@@ -2497,6 +2502,7 @@ pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(ba
         let _client = std::net::TcpStream::connect(("::1", port)).unwrap();
         let accept = driver.accept(&mut listener).unwrap();
         let (stream, _) = drive(&mut driver, accept).unwrap().unwrap();
+        assert_eq!(driver.options(&stream).unwrap().no_delay, Some(on));
         let options = TcpOptions {
             no_delay: Some(off),
             keepalive: Some(on),
@@ -2538,12 +2544,19 @@ pub(in crate::driver) fn each_socket_option_reads_back_the_value_that_was_set(ba
     let bind = driver
         .bind("127.0.0.1:0".parse().unwrap(), TcpOptions::default())
         .unwrap();
-    let listener = drive(&mut driver, bind).unwrap().unwrap();
+    let mut listener = drive(&mut driver, bind).unwrap().unwrap();
     assert_eq!(
         driver.options(&listener).unwrap().only_v6,
         None,
         "an IPv4 socket has no IPv6 option"
     );
+    let connect = driver.connect(listener.local_addr(), TcpOptions::default()).unwrap();
+    let client = drive(&mut driver, connect).unwrap().unwrap();
+    let accept = driver.accept(&mut listener).unwrap();
+    let (server, _) = drive(&mut driver, accept).unwrap().unwrap();
+    for stream in [client, server] {
+        assert_eq!(driver.options(&stream).unwrap().no_delay, Some(true));
+    }
 }
 
 /// A half-close ends the peer's receive after the bytes that went before it, and the receives of
@@ -4358,14 +4371,14 @@ pub(super) const QUEUE: SendLimits = SendLimits {
 #[cfg(movable_io)]
 #[test]
 fn close_between_two_sends_of_a_movable_send_queue_finishes_without_another_kernel_event() {
-    use super::{Direction, QueueHandle, adopt_plain_stream};
+    use super::{Direction, QueueHandle};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     crate::task::LocalOwner::new(&budget, 1).unwrap().block_on(async {
         let mut driver = driver(Config::new());
-        let fd = adopt_plain_stream(listener.accept().unwrap().0.into()).unwrap();
+        let fd = driver.adopt_plain_stream(listener.accept().unwrap().0.into()).unwrap();
         let queue = QueueHandle::new(QUEUE).unwrap();
         let write = Direction::default();
         for byte in [1, 2] {

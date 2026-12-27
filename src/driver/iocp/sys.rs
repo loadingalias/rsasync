@@ -175,6 +175,10 @@ pub(crate) const WSAEWOULDBLOCK: c_int = 10035;
 /// `WSAECONNABORTED`: the stack aborted the connection, for example when a close cancels a send that
 /// runs.
 pub(crate) const WSAECONNABORTED: c_int = 10053;
+/// `WSAECONNRESET`: the peer reset the connection.
+pub(crate) const WSAECONNRESET: c_int = 10054;
+/// `WSAENOTCONN`: the socket has no peer, for example after a reset.
+pub(crate) const WSAENOTCONN: c_int = 10057;
 /// `WSAENOPROTOOPT`: the socket has no such option, for example `SO_REUSEPORT` on Windows.
 pub(crate) const WSAENOPROTOOPT: c_int = 10042;
 /// `WSAEINVAL`: an argument is not valid, for example a `ConnectEx` on a socket with no bind.

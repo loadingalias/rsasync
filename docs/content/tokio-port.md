@@ -61,7 +61,7 @@ Use `rsasync::movable` for the I/O of a movable task, and `rsasync::local` for t
 | `yield_now` | `task::yield_now` | Long CPU work that cannot yield goes to the [compute service](blocking-service.md#the-compute-service) |
 | `sync::OnceCell` | [`once::OnceCell`](channels.md#once-cells) | `get`, `get_or_init`, and `get_or_try_init` have the same names |
 | `sync::Mutex`, `RwLock` | `std::sync::Mutex`, `RwLock` | Hold no guard across an `.await`. For state that needs one, send requests to the task that owns the state |
-| `TcpListener`, `TcpStream`, `UdpSocket` | [`TcpListener`, `TcpStream`](tcp.md#use-tcp-from-a-movable-task), [`UdpSocket`](udp.md) | A call owns its buffer until it ends |
+| `TcpListener`, `TcpStream`, `UdpSocket` | [`TcpListener`, `TcpStream`](tcp.md#use-tcp-from-a-movable-task), [`UdpSocket`](udp.md) | A call owns its buffer until it ends. A new stream needs no `set_nodelay(true)` |
 | `UnixListener`, `UnixStream` | [`IpcListener`, `IpcStream`](ipc-streams.md) | They also work on Windows |
 | `tokio::fs::File` | [`File`](files.md) | Each read and write gives its offset |
 | `AsyncFd` | [`driver::Readiness`](io-traits.md#wait-for-a-descriptor-of-another-crate) | It owns a duplicate of the descriptor, so its constructor is safe |
@@ -132,7 +132,9 @@ let First::Left(reply) = select(work, task::sleep(limit)?).await else {
 ## Give each resource a limit
 
 A Tokio application can grow until the process has no memory. A native call refuses at its limit, and nothing starts.
-For each limit, decide between a wait and a refusal:
+For each limit, decide between a wait and a refusal. An accept waits while the runtime has
+[its most connections](runtime.md#limit-the-connections), for example 1,228 in a container of 1 GiB. Set the number with
+`Builder::connections`.
 
 | In the example | At the limit |
 | --- | --- |

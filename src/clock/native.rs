@@ -84,6 +84,12 @@ pub(super) fn until(instant: Instant) -> Duration {
     Duration::from_nanos(instant.as_nanos().saturating_sub(now))
 }
 
+/// The nanoseconds of the native clock that pauses in a suspend.
+#[cfg(all(io_driver, linux_kernel))]
+pub(crate) fn nanos() -> u64 {
+    sys::Source::of(Suspend::Pauses).map_or(0, sys::Source::now)
+}
+
 /// The CPU time of the thread that reads it. Each read is a system call.
 #[cfg(all(io_driver, linux_kernel))]
 #[derive(Debug, Clone, Copy)]

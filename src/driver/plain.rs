@@ -55,10 +55,15 @@ use rssocket::SockAddrStorage;
 #[cfg(unix)]
 use rssocket::sys;
 
+#[cfg(linux_kernel)]
+use super::Half;
 #[cfg(target_os = "windows")]
 use super::file::Handles;
 #[cfg(target_os = "windows")]
 use super::iocp::sys;
+#[cfg(linux_kernel)]
+use super::plan::Left;
+use super::plan::Ticket;
 #[cfg(unix)]
 use super::range::{FileRange, Part, PartSend, Parts};
 use super::tcp::{self, Accepted, Directions, Regions, SendLimits, SendProgress, TcpOptions, Want};
@@ -66,8 +71,8 @@ use super::udp::{Datagram, Datagrams};
 #[cfg(linux_kernel)]
 use super::zero_copy::{self, Detachment, Form, SendUsage};
 use super::{
-    Completion, Consumer, Driver, ECANCELED, Handle, Held, Kind, Medium, Payload, Reason, Refused, Shared, Tag, Target,
-    borrow, number,
+    Arrival, Completion, Consumer, Driver, ECANCELED, Handle, Held, Kind, Medium, Payload, Reason, Refused, Shared,
+    Tag, Target, borrow, number,
 };
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::capacity::Permit;
@@ -173,7 +178,12 @@ pub(crate) struct Descriptor {
     /// its next accept on its next instance.
     #[cfg(target_os = "windows")]
     taken: AtomicBool,
-    _charge: Permit,
+    /// The bytes that each direction of a stream moves until the next look at its buffer.
+    #[cfg(linux_kernel)]
+    left: [Left; 2],
+    /// The ticket of a connection, or the charge of the memory of another resource.
+    #[cfg_attr(not(linux_kernel), expect(dead_code, reason = "its drop gives the memory back"))]
+    ticket: Ticket,
 }
 
 /// [`Descriptor::port`] before the first operation of the socket.
@@ -259,6 +269,13 @@ impl Descriptor {
                 Fd::File(_) => Err(io::ErrorKind::InvalidInput.into()),
             },
         }
+    }
+
+    /// The direction `half` of the stream moved `result` bytes, or it failed ([`Left`]).
+    #[cfg(linux_kernel)]
+    #[inline(always)]
+    fn moved(&self, half: Half, result: impl TryInto<u32>) {
+        self.left[half as usize].moved(Some(&self.ticket), borrow(&self.fd), half, result);
     }
 
     /// The number of the descriptor.
@@ -371,12 +388,12 @@ fn charge(size: usize) -> Result<Permit, Reason> {
     }
 }
 
-/// The memory of a movable descriptor: its charge to the budget of the owner of this thread, and
-/// its allocation. It comes before the descriptor, so a refusal changes nothing, and the
-/// descriptor then becomes a [`PlainFd`] with no refusal.
+/// The memory of a movable descriptor: its charge, and its allocation. It comes before the
+/// descriptor, so a refusal changes nothing, and the descriptor then becomes a [`PlainFd`] with no
+/// refusal.
 #[derive(Debug)]
 pub(crate) struct Room {
-    charge: Permit,
+    ticket: Ticket,
     memory: ArcMemory<Descriptor>,
 }
 
@@ -384,9 +401,17 @@ impl Room {
     /// The memory of one descriptor, or the reason of its refusal: [`Reason::Budget`],
     /// [`Reason::Allocation`], or [`Reason::NoDriver`] when the thread has no owner.
     pub(crate) fn new() -> Result<Self, Reason> {
-        let charge = charge(crate::sync::arc_size::<Descriptor>())?;
+        Self::of(None)
+    }
+
+    /// [`Room::new`] for a connection: its `ticket` pays for the memory, if it has one.
+    fn of(ticket: Option<Ticket>) -> Result<Self, Reason> {
+        let ticket = match ticket {
+            Some(ticket) => ticket,
+            None => charge(crate::sync::arc_size::<Descriptor>())?.into(),
+        };
         let memory = try_uninit().map_err(|_| Reason::Allocation)?;
-        Ok(Self { charge, memory })
+        Ok(Self { ticket, memory })
     }
 
     /// The descriptor `fd` of `medium`, with the lock of an IPC listener, in this memory.
@@ -414,7 +439,9 @@ impl Room {
             skips: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             taken: AtomicBool::new(false),
-            _charge: self.charge,
+            #[cfg(linux_kernel)]
+            left: Default::default(),
+            ticket: self.ticket,
         };
         memory::Arc::write(self.memory, descriptor)
     }
@@ -433,38 +460,6 @@ fn unroomed(reason: Reason) -> io::Error {
         Reason::NoDriver => io::ErrorKind::NotFound.into(),
         _ => io::ErrorKind::OutOfMemory.into(),
     }
-}
-
-/// Makes the movable socket of `fd`, with the lock of an IPC listener, charged to the budget of
-/// the owner of this thread. A refusal closes `fd` and `lock`, with the error of [`unroomed`].
-#[cfg(unix)]
-fn charged(fd: OwnedFd, lock: Option<OwnedFd>) -> io::Result<PlainFd> {
-    let room = Room::new().map_err(unroomed)?;
-    Ok(room.fill(fd, Medium::Stream, lock))
-}
-
-/// Takes `fd`, a connected TCP socket, as the descriptor of a movable stream, with the checks of
-/// [`Driver::adopt_stream`], which set `O_NONBLOCK` on Linux and macOS. The descriptor is charged
-/// to the budget of the owner of this thread, before the checks, so a refusal of its memory leaves
-/// `fd` as it was.
-///
-/// # Errors
-///
-/// A refusal, with `fd`, that gives [`Reason::NotTcp`], [`Reason::Budget`], [`Reason::Allocation`],
-/// or [`Reason::NoDriver`] when the thread has no owner.
-pub(crate) fn adopt_stream(fd: Handle) -> Result<PlainFd, Refused<Handle>> {
-    let room = match Room::new() {
-        Ok(room) => room,
-        Err(reason) => return Refused::err(reason, fd),
-    };
-    if !tcp::adoptable(&fd) {
-        return Refused::err(Reason::NotTcp, fd);
-    }
-    let stream = room.fill(fd, Medium::Stream, None);
-    // Ordering: `Relaxed`: no other thread has the stream yet.
-    #[cfg(linux_kernel)]
-    stream.adopted.store(true, Ordering::Relaxed);
-    Ok(stream)
 }
 
 /// Reads each TCP option of `socket`.
@@ -528,6 +523,13 @@ impl Plain {
             #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             gate: gate::Phase::Out,
         }
+    }
+
+    /// The operation moved `result` bytes in the direction `half`, or it failed.
+    #[cfg(linux_kernel)]
+    #[inline(always)]
+    pub(super) fn moved(&self, half: Half, result: i32) {
+        self.fd.moved(half, result);
     }
 
     /// The token of the entry of this operation at `driver`, whose port `registrar` holds: the facts
@@ -749,16 +751,7 @@ impl Chain {
                 .flow
                 .resume(held, kind, || true, copied, &mut tcp::Shelf::default());
         }
-        let Payload::Socket {
-            peer,
-            peer_len,
-            connection,
-        } = &mut held.payload
-        else {
-            return None;
-        };
-        let (fd, address, len) = self.flow.take_connection()?;
-        (*peer, *peer_len, *connection) = (address, len, Some(fd));
+        held.payload = Payload::Socket(self.flow.take_connection()?);
         Some(0)
     }
 }
@@ -1398,7 +1391,10 @@ impl Direction {
             let send = fd
                 .path(kind, false)
                 .send(Sqe::send(fd.as_raw_fd(), bytes.as_ptr(), len));
-            match super::poller::send_now(&send) {
+            let called = super::poller::send_now(&send);
+            #[cfg(linux_kernel)]
+            fd.moved(Half::Write, called.unwrap_or(Ok(0)).unwrap_or(0));
+            match called {
                 Some(Ok(sent)) if sent > 0 && sent.cast_unsigned() as usize == bytes.len() => {
                     return Ok(Some((Ok(bytes.len()), lease)));
                 }
@@ -1437,9 +1433,13 @@ impl Direction {
         fd: &PlainFd,
         slices: &[io::IoSlice<'_>],
     ) -> Option<io::Result<usize>> {
-        self.calls_now(driver)
-            .then(|| tcp::send_slices(fd.as_raw_fd(), fd.path(Kind::Vectored, false), slices))
-            .flatten()
+        if !self.calls_now(driver) {
+            return None;
+        }
+        let sent = tcp::send_slices(fd.as_raw_fd(), fd.path(Kind::Vectored, false), slices)?;
+        #[cfg(linux_kernel)]
+        fd.moved(Half::Write, *sent.as_ref().unwrap_or(&0));
+        Some(sent)
     }
 
     /// Starts a send of the bytes of `regions` in order, in one operation, on `socket`, with
@@ -1718,30 +1718,29 @@ pub(crate) fn udp_socket(result: i32, held: &mut Held) -> Option<io::Result<(Pla
 /// The output of an operation that made a socket of `medium`, and the address of its resources.
 fn made_socket(result: i32, held: &mut Held, medium: Medium) -> Option<io::Result<(PlainFd, SocketAddr)>> {
     Some(tcp::count(result).and_then(|_| {
-        let Payload::Socket {
-            peer,
-            peer_len,
-            connection,
-        } = &mut held.payload
-        else {
+        let Payload::Socket(arrival) = &mut held.payload else {
             return Err(io::ErrorKind::InvalidData.into());
         };
-        let socket = connection.take().ok_or(io::ErrorKind::InvalidData)?;
-        let address = peer.to_socket_addr(*peer_len).ok_or(io::ErrorKind::InvalidData)?;
-        let room = Room::new().map_err(unroomed)?;
-        Ok((room.fill(socket, medium, None), address))
+        let address = arrival.peer.to_socket_addr(arrival.peer_len);
+        let address = address.ok_or(io::ErrorKind::InvalidData)?;
+        Ok((arrived(arrival, medium)?, address))
     }))
+}
+
+/// The movable socket of `medium` that `arrival` has.
+fn arrived(arrival: &mut Arrival, medium: Medium) -> io::Result<PlainFd> {
+    let socket = arrival.connection.take().ok_or(io::ErrorKind::InvalidData)?;
+    let room = Room::of(arrival.ticket.take()).map_err(unroomed)?;
+    Ok(room.fill(socket, medium, None))
 }
 
 /// The output of a plain accept of an IPC listener: the connection, which no driver owns. The
 /// address of a Unix-domain peer names no process, so the output gives none.
 #[cfg(unix)]
 pub(crate) fn connection(result: i32, held: &mut Held) -> Option<io::Result<PlainFd>> {
-    Some(tcp::count(result).and_then(|_| {
-        let Payload::Socket { connection, .. } = &mut held.payload else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        charged(connection.take().ok_or(io::ErrorKind::InvalidData)?, None)
+    Some(tcp::count(result).and_then(|_| match &mut held.payload {
+        Payload::Socket(arrival) => arrived(arrival, Medium::Stream),
+        _ => Err(io::ErrorKind::InvalidData.into()),
     }))
 }
 
@@ -1753,7 +1752,8 @@ pub(crate) fn made(result: i32, held: &mut Held) -> Option<io::Result<PlainFd>> 
         let Payload::Made { socket, lock } = mem::take(&mut held.payload) else {
             return Err(io::ErrorKind::InvalidData.into());
         };
-        charged(socket, lock)
+        let room = Room::new().map_err(unroomed)?;
+        Ok(room.fill(socket, Medium::Stream, lock))
     }))
 }
 
@@ -1906,6 +1906,7 @@ fn received_now(fd: &PlainFd, receive: &Sqe, loan: &mut WriteLoan<Backing>) -> O
         // its start, at most that capacity.
         unsafe { loan.set_filled(count) };
     }
+    fd.moved(Half::Read, *received.as_ref().unwrap_or(&0));
     if let Some(registration) = fd.registration.get() {
         // A short receive of a stream likely emptied it. A socket can hold the next datagram, and an
         // error can leave data in the socket, for which no later event comes: `EIO`, for a record of
@@ -1973,8 +1974,8 @@ impl Driver {
 
     /// Moves the operation `id` forward: it takes the results of the earlier operations of its
     /// chain, and then it ends with the result that its direction holds, or the home submits it.
-    /// Gives `false` while it waits: for an earlier operation, whose end wakes this driver, or for
-    /// room in the queue, which the next turn gives.
+    /// Gives `false` while it waits: for an earlier operation, whose end wakes this driver, for the
+    /// ticket of a connection, or for room in the queue, which the next turn gives.
     pub(super) fn advance(&mut self, id: OpId) -> bool {
         let Some(&Tag { kind, .. }) = self.table.resources(id) else {
             return true;
@@ -1998,6 +1999,7 @@ impl Driver {
             }
             #[cfg(linux_kernel)]
             Step::Submit(fd, _) if kind == Kind::Queued && self.room(1) && self.lend(id, fd) => true,
+            Step::Submit(fd, path) if kind == Kind::Accept => self.submit_accept(id, fd, path, None),
             Step::Submit(fd, path) => self.submit_entry(id, kind, fd, path, None),
         }
     }
@@ -2083,6 +2085,9 @@ impl Driver {
                 if let Payload::Queued { front, .. } = &mut held.payload {
                     (front.loan, front.large) = (None, large);
                 }
+                if let Some(plain) = &held.plain {
+                    plain.moved(Half::Write, result);
+                }
                 again = drained(held, result, |lease| lent.leases.push(lease));
             });
         });
@@ -2104,39 +2109,11 @@ impl Driver {
         }
     }
 
-    /// Moves each operation that waits forward. A turn calls it after its harvest, so an operation
-    /// starts in the turn that ends the one before it at this home. The end of an earlier
-    /// operation at another home wakes this driver, and its next turn comes here.
-    pub(super) fn follow(&mut self) {
-        let mut index = 0;
-        while let Some(&id) = self.following.get(index) {
-            if self.advance(id) {
-                self.following.swap_remove(index);
-            } else {
-                index += 1;
-            }
-        }
-    }
-
-    /// Takes `id` out of the operations that wait, if it waits there: it never ran, so a cancel
-    /// ends it at once. Gives whether it waited.
-    pub(super) fn unfollow(&mut self, id: OpId) -> bool {
-        let waited = self.following.iter().position(|&waiting| waiting == id);
-        waited.map(|index| self.following.swap_remove(index)).is_some()
-    }
-
-    /// Ends each operation that waits, before a teardown or a drop: none of them ran, and each one
-    /// gives the earlier operations of its chain to its consumer.
-    pub(super) fn end_following(&mut self) {
-        while let Some(id) = self.following.pop() {
-            self.complete_now(id, -ECANCELED);
-        }
-    }
-
     /// Binds a new TCP socket that no driver owns to `address` with `options`, and listens on it,
     /// as [`Driver::bind`] does. [`socket`] gives its output.
     pub(crate) fn bind_plain(&mut self, address: SocketAddr, options: TcpOptions) -> Result<Direction, Refused<()>> {
-        self.bind_now(address, |address| tcp::listening(address, options))
+        let first = self.resources.first_send();
+        self.bind_now(address, |address| tcp::listening(address, options, first))
     }
 
     /// Binds a new UDP socket that no driver owns to `address` with `options`, as
@@ -2162,11 +2139,12 @@ impl Driver {
         match bind((storage, len)) {
             Ok((socket, (peer, peer_len))) => {
                 self.hold(id, |held| {
-                    held.payload = Payload::Socket {
+                    held.payload = Payload::Socket(Arrival {
                         peer,
                         peer_len,
                         connection: Some(socket),
-                    };
+                        ticket: None,
+                    });
                 });
                 self.complete_now(id, 0);
             }
@@ -2179,11 +2157,12 @@ impl Driver {
     /// [`Driver::connect`] does. The resources of the connect hold the socket, so an abandoned
     /// connect closes it. [`socket`] gives its output.
     pub(crate) fn connect_plain(&mut self, address: SocketAddr, options: TcpOptions) -> Result<Direction, Refused<()>> {
+        let ticket = self.resources.own_ticket().map_err(|reason| Refused::new(reason, ()))?;
         let (storage, len) = SockAddrStorage::new(address);
         let tag = Tag::new(None, Kind::Connect);
         let id = self.open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))?;
         let made = tcp::new_socket(storage.ss_family, sys::SOCK_STREAM).and_then(|socket| {
-            options.apply(borrow(&socket))?;
+            tcp::set_up(borrow(&socket), options, self.resources.first_send())?;
             Ok(socket)
         });
         match made {
@@ -2191,8 +2170,8 @@ impl Driver {
             Ok(socket) => {
                 let fd = number(borrow(&socket));
                 self.hold(id, |held| {
-                    if let Payload::Socket { connection, .. } = &mut held.payload {
-                        *connection = Some(socket);
+                    if let Payload::Socket(arrival) = &mut held.payload {
+                        (arrival.connection, arrival.ticket) = (Some(socket), ticket);
                     }
                 });
                 // SAFETY: the connect names the address in the resources of `id`, which the home
@@ -2213,8 +2192,32 @@ impl Driver {
     }
 }
 
-/// The operations of the movable pipe ends and children.
+/// The operations of the movable pipe ends and children, and the streams that come from the user.
 impl Driver {
+    /// Takes `fd`, a connected TCP socket, as the descriptor of a movable stream, with the checks of
+    /// [`Driver::adopt_stream`], which set `O_NONBLOCK` on Linux and macOS. The memory comes before the
+    /// checks, so its refusal leaves `fd` as it was.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `fd`, that gives [`Reason::NotTcp`], [`Reason::Budget`], or
+    /// [`Reason::Allocation`].
+    pub(crate) fn adopt_plain_stream(&self, fd: Handle) -> Result<PlainFd, Refused<Handle>> {
+        let room = match self.resources.own_ticket().and_then(Room::of) {
+            Ok(room) => room,
+            Err(reason) => return Refused::err(reason, fd),
+        };
+        if !tcp::adoptable(&fd) {
+            return Refused::err(Reason::NotTcp, fd);
+        }
+        Ticket::fit(Some(&room.ticket), Some(&fd));
+        let stream = room.fill(fd, Medium::Stream, None);
+        // Ordering: `Relaxed`: no other thread has the stream yet.
+        #[cfg(linux_kernel)]
+        stream.adopted.store(true, Ordering::Relaxed);
+        Ok(stream)
+    }
+
     /// Takes `fd`, the read end of a pipe or a FIFO when `read` holds and else its write end, as the
     /// descriptor of a movable pipe end, with the checks of [`Driver::adopt_reader`]. On Linux and
     /// macOS, its open file description gets `O_NONBLOCK` where a read or a write of a pipe runs

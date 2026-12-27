@@ -384,13 +384,14 @@ impl<F: Future> TaskMemory<F> {
 unsafe impl<F: Future> Send for TaskMemory<F> {}
 
 /// The settings of the driver that an owner makes at its first operation that needs a home
-/// (`RingOwner::lazy`): its limits, the blocking service, and the provided buffers, which the budget
-/// charges then.
+/// (`RingOwner::lazy`): its limits, the blocking service, the provided buffers, which the budget
+/// charges then, and the tickets of its connections.
 #[cfg(local_io)]
 pub(super) struct Lazy {
     pub(super) config: crate::driver::Config,
     pub(super) blocking: Option<crate::blocking::Submitter>,
     pub(super) buffers: Option<(crate::runtime::ReceiveBuffers, crate::capacity::Budget)>,
+    pub(super) tickets: Option<crate::driver::plan::Tickets>,
 }
 
 pub(super) struct Local {

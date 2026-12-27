@@ -37,8 +37,6 @@ type Error = Box<dyn core::error::Error + Send + Sync>;
 
 /// The longest silence of a peer.
 const IDLE: Duration = Duration::from_secs(10);
-/// The wait after an accept that failed.
-const ACCEPT_WAIT: Duration = Duration::from_millis(10);
 
 /// Each refusal and each error of the service, with its count.
 static ENDED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
@@ -61,22 +59,15 @@ macro_rules! service {
     ($io:ident, $serve:ident, $echo:ident, $spawn_connection:path, $spawn_work:path) => {
         async fn $serve(mut listener: $io::TcpListener) -> Result<(), Error> {
             loop {
-                match listener.accept()?.await? {
-                    Ok((stream, _peer)) => {
-                        let served = $spawn_connection(async move {
-                            if let Err(error) = $echo(stream).await {
-                                count(&error);
-                            }
-                        });
-                        // The drop of the future closes the connection. The service goes on.
-                        if let Err(refused) = served {
-                            count(&refused);
-                        }
-                    }
-                    Err(error) => {
+                let (stream, _peer) = listener.accept()?.await??;
+                let served = $spawn_connection(async move {
+                    if let Err(error) = $echo(stream).await {
                         count(&error);
-                        sleep(ACCEPT_WAIT)?.await?;
                     }
+                });
+                // The drop of the future closes the connection. The service goes on.
+                if let Err(refused) = served {
+                    count(&refused);
                 }
             }
         }

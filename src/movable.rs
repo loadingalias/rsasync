@@ -153,7 +153,8 @@ impl TcpListener {
     }
 
     /// Accepts a connection. The future gives the stream and the address of its peer. A drop of
-    /// the future asks for a cancel.
+    /// the future asks for a cancel. The accept waits while the accepted connections of the runtime are at
+    /// [their bound](crate::runtime::Startup::connections).
     ///
     /// # Errors
     ///
@@ -211,9 +212,10 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation, or when no driver runs on this
-    /// thread. The future gives an error of the system, or `OutOfMemory` when the allocator does
-    /// not give the memory of the stream.
+    /// A refusal when the driver has no room for the operation, when no driver runs on this thread, or with
+    /// `Reason::Budget` when the runtime has no
+    /// [socket memory](crate::runtime::Builder::socket_memory) for it. The future gives an error of the
+    /// system, or `OutOfMemory` when the allocator does not give the memory of the stream.
     pub fn connect(
         address: SocketAddr,
         options: TcpOptions,
@@ -237,7 +239,7 @@ impl TcpStream {
     /// TCP socket, `Reason::Budget` or `Reason::Allocation` for its memory, or `Reason::NoDriver`
     /// when no driver runs on this thread.
     pub fn adopt(fd: OwnedFd) -> Result<Self, Refused<OwnedFd>> {
-        driver::adopt_plain_stream(fd).map(Self::new)
+        submit_any(fd, |driver, fd| driver.adopt_plain_stream(fd)).map(Self::new)
     }
 
     /// Receives into the capacity of `buffer` after its initialized bytes, as

@@ -42,7 +42,8 @@ when no listener has the port, or `OutOfMemory` when each resource slot of the d
 
 A refusal gives a `Reason`: `Operations` (each operation slot is in use), `Queue` (the submission
 queue stays full), `Resource` (the driver does not own the socket), or `Buffers`. A release gives
-`Busy`, and an adopt gives `NotTcp`, `Resources`, or `Register`.
+`Busy`, and an adopt gives `NotTcp`, `Resources`, or `Register`. A connect and an adopt also give `Budget`, when the
+runtime has no [socket memory](runtime.md#stay-below-the-memory-limit) for them.
 
 `TcpStream::split` gives the read half and the write half, so that a receive and a send can run at
 one time. A receive and a send take the stream or its half: `driver.recv(&mut stream, ...)` and
@@ -65,8 +66,8 @@ runs them, and the future is ready after the next turn. On an earlier kernel, th
 the system calls, and the future is ready at once. The driver finds the operations with a probe
 of the ring when it starts, not from the kernel version.
 
-If the driver has no stream slot, an accept gives `OutOfMemory`, and the listener keeps the connection.
-Close a stream before you accept again.
+An accept waits while the driver has no slot for a stream, and the clients wait in the backlog. On a runtime, it also
+waits at [the limit of the connections](runtime.md#limit-the-connections).
 
 ## The addresses of a stream
 
@@ -82,7 +83,7 @@ read from the kernel.
 
 ## Socket options
 
-`TcpOptions` has one field for each option. `None` keeps the value of the system.
+`TcpOptions` has one field for each option. `None` keeps the value of the system, but a new stream has `no_delay` on.
 `Driver::bind` and `Driver::connect` set the options before the bind or the connect. Set
 `reuse_port` and `only_v6` there, because the kernel uses them at the bind.
 `Driver::set_options` sets the options of a stream or a listener later, and `Driver::options`
@@ -90,15 +91,15 @@ reads each one back, with the value of the kernel.
 
 | Field | Option | Effect |
 | --- | --- | --- |
-| `no_delay` | `TCP_NODELAY` | Send small segments at once, with no Nagle delay |
+| `no_delay` | `TCP_NODELAY` | Send small segments at once. `Some(false)` gives a new stream the Nagle delay: the second part of a message can then wait about 40 ms |
 | `keepalive` | `SO_KEEPALIVE` | Send keepalive probes on an idle connection |
 | `only_v6` | `IPV6_V6ONLY` | An IPv6 socket takes no IPv4 traffic. `options` gives `None` for an IPv4 socket. Linux sets it on a socket that binds one IPv6 address, for example `::1` |
-| `send_buffer` | `SO_SNDBUF` | The send buffer size in bytes |
+| `send_buffer` | `SO_SNDBUF` | The send buffer size in bytes. On Linux, a segment of a new stream is at most as long, because a segment that fills the buffer also waits about 40 ms |
 | `receive_buffer` | `SO_RCVBUF` | The receive buffer size in bytes |
 | `reuse_port` | `SO_REUSEPORT` | Sockets of one user can bind the same address, and the kernel spreads the connections between them |
 | `close` | `SO_LINGER` | `Close::Reset`: each later close of the stream, also at a drop, resets the connection. `Close::Orderly`: a close gives the peer the end of the stream. `options` gives `None` for a linger with a time other than 0, which the runtime never sets. See [A close that resets](#a-close-that-resets) |
 
-An accepted stream takes `no_delay` and `keepalive` from its listener on Linux and macOS, so set them there and
+An accepted stream takes `no_delay` from its listener, and on Linux and macOS also `keepalive`. So set them there and
 save a call for each stream. Set `close` on each stream: on macOS, a stream does not take it from its listener.
 
 Linux takes a buffer size of at most `net.core.wmem_max` (send) or `net.core.rmem_max`
@@ -852,9 +853,10 @@ macOS, so are [IPC streams](ipc-streams.md#use-ipc-streams-from-a-movable-task),
 A movable resource charges its memory to the one budget of the runtime, as each worker charges
 its tables there: the socket of each stream and listener, and the state that a direction keeps
 after an operation whose future dropped. So the budget bounds the movable resources of all of the
-workers together. With no room in the budget, a connect, a bind, or an accept gives `OutOfMemory`
+workers together. With no room in the budget, a connect or a bind gives `OutOfMemory`
 and closes its socket, and an operation that needs that state refuses with `Reason::Budget` and
 gives back what you gave. A drop of a stream needs no memory.
+[The limit of the connections](runtime.md#limit-the-connections) pays for each accepted stream.
 
 ```rust
 use rsasync::buffer::{Backing, Buffer as _, Lease};

@@ -8,11 +8,11 @@ Run it as root on a Linux host with cgroup v2 and four CPUs:
 Each service runs in a new control group with 256 MiB of memory and no swap, on CPUs 0 and 1. A client on CPU 2
 offers 10,000 requests/s on 100 connections, first alone and then beside each load. The load runs on CPU 3, outside
 the group. Loopback has the MTU of Ethernet, so the buffers of a connection grow as on a network. Each cell gives
-one line of JSON: whether the kernel killed the service, the replies/s with and without the load, the largest memory
-of the group by its parts, and the memory and the charge before and after the load.
+one line of JSON: whether the kernel killed the service, the replies/s before, beside and after the load, the largest
+memory of the group by its parts, and the memory and the charge before and after the load.
 
-With `--hours`, one service of each mode takes all loads in turn, and each cycle ends with the memory at idle. The
-result is the slope of that memory with its 95% interval.
+With `--hours`, one service of each mode takes all loads in turn, and each cycle ends with the replies/s of the client
+and the memory at idle. The result is the slope of that memory with its 95% interval.
 """
 import argparse
 import json
@@ -122,6 +122,10 @@ def client(probe, port, warmup, window):
     return pinned(2, probe, "client", "--target", f"127.0.0.1:{port}", *CLIENT, "--warmup", warmup, "--window", window)
 
 
+def replies(probe, port, warmup, window):
+    return parsed(client(probe, port, warmup, window)).get("achieved", 0)
+
+
 def load(probe, port, name, seconds, cpu=3):
     peers = SOAK[name]
     target = f"127.0.0.1:{port}"
@@ -146,7 +150,7 @@ def cells(options, services):
             port += 1
             service = Service([*command, "--port", str(port)], port, rival=name.startswith("rival-"))
             if base is None:
-                base = parsed(client(options.probe, port, 1, 5)).get("achieved", 0)
+                base = replies(options.probe, port, 1, 5)
             time.sleep(0.5)
             before = service.memory() | service.facts()
             # The client connects for 3 seconds. Its connections are there before the load.
@@ -154,16 +158,17 @@ def cells(options, services):
             time.sleep(2)
             peers = parsed(load(options.probe, port, load_name, 18))
             good = parsed(good)
-            time.sleep(3)
+            # These requests also use up the receive buffers that the load left in the ring.
+            again = replies(options.probe, port, 1, 1)
             after = {} if service.process.poll() is not None else service.memory() | service.facts()
             end = service.stop()
-            replies = good.get("achieved", 0)
+            beside = good.get("achieved", 0)
             yield {
                 "service": name,
                 "load": load_name,
                 "killed": end["oom_kill"],
-                "replies": replies,
-                "share": round(replies / base, 3) if base else None,
+                "replies": {"before": base, "beside": beside, "after": again},
+                "share": round(beside / base, 3) if base else None,
                 "p99_us": good.get("latency_ns", {}).get("p99", 0) // 1000,
                 "error": good.get("error"),
                 "peak_mib": {part: round(size / (1 << 20), 1) for part, size in service.peak.items()},
@@ -194,10 +199,12 @@ def soak(options, services):
         time.sleep(12)
         hours = (time.monotonic() - started) / 3600
         for name, service in running.items():
+            again = replies(options.probe, service.port, 1, 1)
             memory = service.memory()
             used = sum(memory[part] for part in ("anon", "sock", "kernel"))
             idle[name].append((hours, used / (1 << 20)))
-            yield {"service": name, "hours": hours, "idle_mib": used / (1 << 20), "peers": peers} | memory | service.facts()
+            cycle = {"service": name, "hours": hours, "idle_mib": used / (1 << 20), "replies": again, "peers": peers}
+            yield cycle | memory | service.facts()
         lives = all(service.process.poll() is None for service in running.values())
     for name, service in running.items():
         # The first tenth of the time warms the caches of the allocator and the kernel.

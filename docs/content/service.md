@@ -75,8 +75,8 @@ fn main() -> Result<(), Error> {
 | `if let Err(refused) = served` | Each table of the runtime has [a limit](tasks.md#a-spawn-that-has-no-capacity). A refused spawn gives the future back, and its drop closes the stream |
 | `runtime.shutdown()` | It cancels the tasks that still run, ends their I/O, and [joins each worker](runtime.md#stop-a-runtime) |
 
-An accept that fails, for example with no free descriptor, ends this program. The server of
-[Port a Tokio application](tokio-port.md) waits and accepts again. It also limits its connections, and it lets
-them finish before the stop.
+The service needs no limit of its own. The runtime [limits the connections](runtime.md#limit-the-connections), and at
+that limit the accept waits. An accept that fails ends this program. The server of
+[Port a Tokio application](tokio-port.md) accepts again, and it lets its connections finish before the stop.
 
 Next, [test your service](testing.md) with simulated time and a simulated network.

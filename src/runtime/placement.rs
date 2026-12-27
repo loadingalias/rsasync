@@ -289,13 +289,23 @@ pub enum PlanError {
         /// The CPUs.
         cpus: u32,
     },
-    /// The budget is larger than the [memory that the process can use](super::memory_limit). Give a
-    /// smaller budget, or raise the limit.
+    /// The budget and the socket memory together are larger than the
+    /// [memory that the process can use](super::memory_limit). Give less, or raise the limit.
     BudgetAboveMemory {
         /// The bound of the budget, in bytes.
         budget: u64,
+        /// The [socket memory](super::Builder::socket_memory), in bytes.
+        sockets: u64,
         /// The memory, in bytes.
         memory: u64,
+    },
+    /// The process cannot have the [connections](super::Builder::connections) of the builder: three quarters of
+    /// its hard limit of descriptors, or 24,552 for each worker, are fewer. Raise the limit, or start more workers.
+    TooManyConnections {
+        /// The connections of the builder.
+        connections: u32,
+        /// The most connections that the process can have.
+        most: u64,
     },
     /// `Exact` names a CPU that is not below [`MAX_CPUS`].
     NoSuchCpu(u32),
@@ -321,10 +331,21 @@ impl fmt::Display for PlanError {
                     "{threads} workers and other busy threads outnumber the {cpus} CPUs of the process"
                 )
             }
-            Self::BudgetAboveMemory { budget, memory } => {
+            Self::BudgetAboveMemory {
+                budget,
+                sockets,
+                memory,
+            } => {
                 write!(
                     f,
-                    "a budget of {budget} bytes is above the {memory} bytes of memory of the process"
+                    "a budget of {budget} bytes and a socket memory of {sockets} bytes are above the {memory} bytes of \
+                     memory of the process"
+                )
+            }
+            Self::TooManyConnections { connections, most } => {
+                write!(
+                    f,
+                    "{connections} connections are above the {most} that the descriptors of the process and its workers permit"
                 )
             }
             Self::NoSuchCpu(cpu) => write!(f, "CPU {cpu} is not below {MAX_CPUS}"),

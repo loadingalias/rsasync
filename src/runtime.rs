@@ -94,6 +94,7 @@ use crate::channel::{self, TrySendError, mpmc};
 use crate::clock::{self, NativeClock, Until};
 #[cfg(all(feature = "movable", linux_kernel))]
 use crate::driver::ReadyQueue;
+use crate::driver::plan::Tickets;
 use crate::driver::{self, Config, WakeHandle};
 use crate::memory::room;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -158,6 +159,8 @@ pub struct Builder {
     movable_workers: u32,
     task_slots: u32,
     budget: Option<Budget>,
+    connections: Option<NonZeroU32>,
+    socket_memory: Option<NonZeroU64>,
     driver: Config,
     timers: (NonZeroU32, Duration),
     placement: Placement,
@@ -231,17 +234,19 @@ impl ReceiveBuffers {
 }
 
 impl Builder {
-    /// No local worker, no movable worker, [`DEFAULT_TASK_SLOTS`], [`DEFAULT_BUDGET`], the driver of
-    /// [`Config::new`], [`DEFAULT_TIMERS`] at [`DEFAULT_TIMER_RESOLUTION`], `Domain` placement that
-    /// is permissive, a seed from the operating system, [`DEFAULT_HANDLES`], a blocking service of
-    /// [`blocking::Config::new`], no compute service, [`DEFAULT_GRACE`], and
-    /// [`DEFAULT_RECEIVE_BUFFERS`].
+    /// No local worker, no movable worker, [`DEFAULT_TASK_SLOTS`], the budget, the connections and the
+    /// socket memory that fit this system, the driver of [`Config::new`], [`DEFAULT_TIMERS`] at
+    /// [`DEFAULT_TIMER_RESOLUTION`], `Domain` placement that is permissive, a seed from the operating
+    /// system, [`DEFAULT_HANDLES`], a blocking service of [`blocking::Config::new`], no compute
+    /// service, [`DEFAULT_GRACE`], and [`DEFAULT_RECEIVE_BUFFERS`].
     fn new() -> Self {
         Self {
             local_workers: 0,
             movable_workers: 0,
             task_slots: DEFAULT_TASK_SLOTS,
             budget: None,
+            connections: None,
+            socket_memory: None,
             driver: Config::new(),
             timers: (
                 NonZeroU32::new(DEFAULT_TIMERS).expect("the default is not zero"),
@@ -295,12 +300,44 @@ impl Builder {
     }
 
     /// The budget that each owner charges its tables, its timers, and each task to. A start refuses a
-    /// budget above the [`memory_limit`] with [`PlanError::BudgetAboveMemory`]: such a budget accepts
-    /// work until the kernel kills the process.
+    /// budget and a [socket memory](Builder::socket_memory) that together are above the [`memory_limit`]
+    /// with [`PlanError::BudgetAboveMemory`]: they accept work until the kernel kills the process.
     #[must_use]
     pub fn budget(self, budget: Budget) -> Self {
         Self {
             budget: Some(budget),
+            ..self
+        }
+    }
+
+    /// The most connections that the listeners accept at one time. A further accept waits until one closes, and an
+    /// accept that waits for a client counts as a connection. The start gives the workers the resource slots,
+    /// the task slots and the timers for this number, and raises the soft limit of the descriptors
+    /// (`RLIMIT_NOFILE`). It refuses a number that the process cannot have, with
+    /// [`PlanError::TooManyConnections`].
+    ///
+    /// The default is the number that three quarters of the [socket memory](Builder::socket_memory) hold while each
+    /// one is full. Give more to a service whose connections are idle most of the time: an idle one takes 4 KiB. If
+    /// more of them are full at one time than the memory holds, Linux can kill the process. Give fewer to leave more
+    /// memory for large buffers.
+    #[must_use]
+    pub fn connections(self, connections: NonZeroU32) -> Self {
+        Self {
+            connections: Some(connections),
+            ..self
+        }
+    }
+
+    /// The memory of the connections in the system, which the budget does not hold. The default is a quarter of
+    /// the memory limit of the control group, or less if the budget leaves less, and no bound with no such limit.
+    ///
+    /// A full connection takes 160 KiB. A connect with no memory gives [`Reason::Budget`](driver::Reason::Budget)
+    /// on Linux. There, the buffers of a connection start small, and they grow while they limit it. The memory
+    /// that the [accepted connections](Builder::connections) do not need pays for both.
+    #[must_use]
+    pub fn socket_memory(self, bytes: NonZeroU64) -> Self {
+        Self {
+            socket_memory: Some(bytes),
             ..self
         }
     }
@@ -423,7 +460,7 @@ impl Builder {
     /// # Errors
     ///
     /// [`StartError`] with the [`Cause`] and the cleanup outcome of each worker that started.
-    pub fn build(self) -> Result<Runtime, StartError> {
+    pub fn build(mut self) -> Result<Runtime, StartError> {
         let fail = |cause| StartError {
             cause,
             cleanup: Vec::new(),
@@ -435,22 +472,41 @@ impl Builder {
         if workers > MAX_WORKERS {
             return Err(fail(Cause::Plan(PlanError::TooManyWorkers)));
         }
+        if let Some(connections) = self.connections {
+            // The connections of a service can all be in one mode, and its workers do not get the same number.
+            let serving = match (self.local_workers, self.movable_workers) {
+                (0, workers) | (workers, 0) => workers.max(1),
+                (local, movable) => local.min(movable),
+            };
+            let slots = (4 * u64::from(connections.get())).div_ceil(3 * u64::from(serving));
+            self.driver = self.driver.raise_resources(u32::try_from(slots).unwrap_or(u32::MAX));
+            let slots = self.driver.resource_slots();
+            self.task_slots = self.task_slots.max(slots.min(task::MAX_SLOTS));
+            self.timers.0 = self.timers.0.max(NonZeroU32::new(slots).unwrap_or(NonZeroU32::MIN));
+        }
         let memory = topology::memory().map_err(|_| fail(Cause::Allocation))?;
-        let budget = match (self.budget, limit(memory)) {
-            (Some(budget), Some(memory)) if budget.bound() > memory => {
-                let budget = budget.bound();
-                return Err(fail(Cause::Plan(PlanError::BudgetAboveMemory { budget, memory })));
-            }
-            (Some(budget), _) => budget,
-            (None, _) => {
-                let bytes = match memory {
-                    Memory { group: Some(limit), .. } => limit / 4,
-                    Memory { machine, .. } => machine.map_or(DEFAULT_BUDGET, |machine| machine / 2),
-                };
-                Budget::try_new(NonZeroU64::new(bytes).unwrap_or(NonZeroU64::MIN))
-                    .map_err(|_| fail(Cause::Allocation))?
+        let budget = match self.budget {
+            Some(budget) => budget,
+            None => {
+                let half = memory.machine.map_or(DEFAULT_BUDGET, |machine| machine / 2);
+                Budget::try_new(
+                    NonZeroU64::new(memory.group.map_or(half, |limit| limit / 4)).unwrap_or(NonZeroU64::MIN),
+                )
+                .map_err(|_| fail(Cause::Allocation))?
             }
         };
+        let bound = budget.bound();
+        let sockets = self.socket_memory.map(NonZeroU64::get);
+        let sockets = sockets.or_else(|| memory.group.map(|limit| limit.saturating_sub(bound).min(limit / 4)));
+        if let Some(memory) = limit(memory)
+            && bound.saturating_add(sockets.unwrap_or(0)) > memory
+        {
+            return Err(fail(Cause::Plan(PlanError::BudgetAboveMemory {
+                budget: bound,
+                sockets: sockets.unwrap_or(0),
+                memory,
+            })));
+        }
         // The clock of the timers, of the pool, and of the grace period of the shutdown.
         let clock = NativeClock::new(Suspend::Pauses).map_err(|error| fail(Cause::Clock(error)))?;
         // The drain limit of a stream that closes with a pending zero-copy release is the grace
@@ -459,6 +515,17 @@ impl Builder {
         let mut drivers = self.driver.drain_limit(self.grace, Suspend::Pauses);
         #[cfg(not(linux_kernel))]
         let drivers = self.driver;
+        // The tickets depend on the limits of this system, and a replay runs on each one.
+        let tickets = (!sync::replaying())
+            .then(|| Tickets::new(&drivers, workers, self.connections, sockets))
+            .transpose()
+            .map_err(|_| fail(Cause::Allocation))?;
+        let most = tickets.as_ref().map_or(u64::MAX, Tickets::accepts);
+        if let Some(connections) = self.connections.map(NonZeroU32::get)
+            && u64::from(connections) > most
+        {
+            return Err(fail(Cause::Plan(PlanError::TooManyConnections { connections, most })));
+        }
         // One kernel thread polls for the drivers of all workers.
         #[cfg(linux_kernel)]
         let poll_thread = drivers.start_poll_thread().map_err(|error| {
@@ -572,6 +639,7 @@ impl Builder {
                 generator: generator.child(b"worker\0\0", u64::from(index)),
                 blocking: submitter.clone(),
                 receive_buffers: self.receive_buffers,
+                tickets: tickets.clone(),
                 shared,
             };
             if let Err((cause, failed)) = started.start(start, self.local_workers, Arc::clone(&lifecycle)) {
@@ -611,6 +679,7 @@ impl Builder {
             report: Startup {
                 host,
                 workers: reports.into_boxed_slice(),
+                connections: most,
                 compute_threads,
                 #[cfg(linux_kernel)]
                 polled,
@@ -623,6 +692,7 @@ impl Builder {
             monitor,
             #[cfg(linux_kernel)]
             _poll_thread: poll_thread,
+            tickets,
         })
     }
 }
@@ -635,6 +705,8 @@ impl fmt::Debug for Builder {
             .field("movable_workers", &self.movable_workers)
             .field("task_slots", &self.task_slots)
             .field("budget", &self.budget)
+            .field("connections", &self.connections)
+            .field("socket_memory", &self.socket_memory)
             .field("driver", &self.driver)
             .field("timers", &self.timers)
             .field("placement", &self.placement)
@@ -854,6 +926,8 @@ pub struct Runtime {
     driver: Config,
     /// The provided buffers of the driver of each call of `block_on`.
     receive_buffers: Option<ReceiveBuffers>,
+    /// The tickets of the connections of each driver.
+    tickets: Option<Tickets>,
     timers: (NonZeroU32, Duration),
     generator: ChaCha20Rng,
     /// The calls of `block_on` so far: the index of the generator of the next call.
@@ -995,8 +1069,16 @@ impl Runtime {
         let call = self.calls.get();
         self.calls.set(call.wrapping_add(1));
         let blocking = self.blocking.as_ref().map(Service::submitter);
-        let mut owner = RingOwner::lazy(&self.budget, self.slots, self.driver, blocking, self.receive_buffers)
-            .map_err(BlockOnError::Owner)?;
+        let tickets = self.tickets.clone();
+        let mut owner = RingOwner::lazy(
+            &self.budget,
+            self.slots,
+            self.driver,
+            blocking,
+            self.receive_buffers,
+            tickets,
+        )
+        .map_err(BlockOnError::Owner)?;
         worker::use_timers(&mut owner, &self.budget, self.timers, self.clock).map_err(BlockOnError::Timers)?;
         owner.use_generator(self.generator.child(b"block_on", call));
         Ok(owner)
@@ -1285,6 +1367,7 @@ impl core::error::Error for HandleError {}
 pub struct Startup {
     host: Host,
     workers: Box<[WorkerReport]>,
+    connections: u64,
     compute_threads: u32,
     #[cfg(linux_kernel)]
     polled: Option<u32>,
@@ -1302,6 +1385,14 @@ impl Startup {
     #[must_use]
     pub const fn workers(&self) -> &[WorkerReport] {
         &self.workers
+    }
+
+    /// The most connections that the listeners of the runtime accept at one time: the number that
+    /// [`Builder::connections`] set, or its default. Three quarters of the resource slots of the workers
+    /// ([`Config::resources`]) and of the descriptors that the process can open also limit the default.
+    #[must_use]
+    pub const fn connections(&self) -> u64 {
+        self.connections
     }
 
     /// The threads of the compute service ([`Builder::compute`]), 0 with no service. Each one runs

@@ -84,7 +84,7 @@ pub mod nvme;
 mod pipe;
 #[cfg(movable_io)]
 mod plain;
-#[cfg(any(linux_kernel, all(test, not(loom), unix, local_io)))]
+#[cfg_attr(not(local_io), expect(dead_code, reason = "only a runtime gives tickets"))]
 pub(crate) mod plan;
 #[cfg(linux_kernel)]
 mod polled;
@@ -134,7 +134,7 @@ use core::mem::{self, ManuallyDrop};
 use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 #[cfg(unix)]
 use std::fs;
 use std::io;
@@ -165,6 +165,7 @@ use crate::table::{
 use crate::uring::{BufferRing, Cqe, Sqe};
 #[cfg(linux_kernel)]
 use crate::uring::{Entries, Ring, SetupError, Thread};
+use plan::{Ticket, Tickets};
 use queue::Queue;
 
 #[cfg(linux_kernel)]
@@ -232,8 +233,8 @@ pub(crate) use pipe::End as PipeEnd;
 pub(crate) use plain::Room;
 #[cfg(movable_io)]
 pub(crate) use plain::{
-    CloseParts, Direction, PlainFd, QueueHandle, adopt_stream as adopt_plain_stream, local_addr as plain_local_addr,
-    options as plain_options, peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
+    CloseParts, Direction, PlainFd, QueueHandle, local_addr as plain_local_addr, options as plain_options,
+    peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
 #[cfg(movable_io)]
@@ -543,12 +544,26 @@ impl Config {
         }
     }
 
-    /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. On
+    /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. An accept
+    /// waits while none is free. Three quarters of the resources of all workers also bound the accepted
+    /// connections of a runtime ([`Startup::connections`](crate::runtime::Startup::connections)). On
     /// Linux, each movable worker also adds this number of sockets to the readiness queue that the
     /// movable workers share. A receive of a socket above that number is an operation of the driver.
     #[must_use]
     pub const fn resources(self, resources: u32) -> Self {
         Self { resources, ..self }
+    }
+
+    /// At least `resources`, but no more than the operation slots of a driver serve.
+    #[cfg(local_io)]
+    pub(crate) fn raise_resources(self, resources: u32) -> Self {
+        self.resources(self.resources.max(resources.min((MAX_SLOTS - 64) / 2)))
+    }
+
+    /// The resources that the driver can own at one time.
+    #[cfg(local_io)]
+    pub(crate) const fn resource_slots(&self) -> u32 {
+        self.resources
     }
 
     /// The child processes that the driver can own at one time ([`Driver::spawn`]). Each one also
@@ -888,13 +903,8 @@ pub(crate) enum Payload {
         listening: Option<Box<ipc::Listening>>,
     },
     /// The address of a connect or a bind, the local address that a bind gives, or the peer
-    /// address that an accept writes, with its length.
-    Socket {
-        peer: SockAddrStorage,
-        peer_len: u32,
-        /// The connection of an accept with no consumer, which the listener keeps.
-        connection: Option<Handle>,
-    },
+    /// address that an accept writes, and the connection.
+    Socket(Arrival),
     /// The message of a datagram receive, which the kernel writes.
     Receive(udp::Message),
     /// The facts of a datagram that an earlier receive took, for a receive with no entry in the
@@ -936,14 +946,26 @@ pub(crate) enum Payload {
     Exit(process::SigInfo),
 }
 
+/// A connection before a resource takes it.
+#[derive(Debug)]
+pub(crate) struct Arrival {
+    pub(crate) peer: SockAddrStorage,
+    pub(crate) peer_len: u32,
+    /// The socket, until a resource of the driver or a movable resource takes it.
+    pub(crate) connection: Option<Handle>,
+    /// The ticket of the connection, which its resource then keeps.
+    pub(crate) ticket: Option<Ticket>,
+}
+
 impl Payload {
     /// The address `peer` of `peer_len` bytes, with no connection.
     pub(crate) const fn socket(peer: SockAddrStorage, peer_len: u32) -> Self {
-        Self::Socket {
+        Self::Socket(Arrival {
             peer,
             peer_len,
             connection: None,
-        }
+            ticket: None,
+        })
     }
 
     /// The facts of the datagram of a receive with `result`.
@@ -996,7 +1018,7 @@ impl Payload {
     /// address that an accept writes, with its length.
     pub(crate) fn peer(&mut self) -> Option<(&mut SockAddrStorage, &mut u32)> {
         match self {
-            Self::Socket { peer, peer_len, .. } => Some((peer, peer_len)),
+            Self::Socket(Arrival { peer, peer_len, .. }) => Some((peer, peer_len)),
             _ => None,
         }
     }
@@ -1105,11 +1127,23 @@ impl Kind {
         matches!(self, Self::SendBatch | Self::RecvBatch)
     }
 
+    /// The direction of a stream whose bytes the operation moves.
+    #[cfg(linux_kernel)]
+    const fn half(self) -> Option<Half> {
+        match self {
+            Self::Recv | Self::Selected => Some(Half::Read),
+            Self::Send | Self::SendAll | Self::Vectored | Self::Queued => Some(Half::Write),
+            _ => None,
+        }
+    }
+
     /// The harvest must process part of `result` before it reaches the table.
     const fn before_table(self, result: i32) -> bool {
         match self {
             Self::RecvBatch | Self::SendBatch | Self::Queued | Self::SendAll | Self::Exit(_) => true,
             Self::Selected | Self::RecvSelectedFrom => result == -tcp::ENOBUFS,
+            #[cfg(target_os = "windows")]
+            Self::Accept => iocp::client_left(result),
             _ => false,
         }
     }
@@ -1269,7 +1303,9 @@ pub enum Reason {
     /// state that its direction keeps to the budget of the owner of the thread, as each owner of a
     /// runtime charges its memory to the one budget of the runtime, and
     /// [`Driver::set_send_limits`] charges its queue. On Linux and macOS, the first file range or
-    /// record of a queue charges the list of them. A later operation can succeed.
+    /// record of a queue charges the list of them. On Linux, also the
+    /// [socket memory](crate::runtime::Builder::socket_memory) of the runtime refused a connect or an
+    /// adoption. A later operation can succeed.
     Budget,
     /// Each child slot of the driver is in use ([`Config::children`]).
     Children,
@@ -1564,6 +1600,9 @@ struct Owned {
     zero_copy: zero_copy::Socket,
     /// What the descriptor is, which selects the calls of its operations.
     medium: Medium,
+    /// The bytes that the stream sends until the next look at its send buffer.
+    #[cfg(linux_kernel)]
+    sends: plan::Left,
     /// The send low-water mark of a stream socket.
     #[cfg(target_vendor = "apple")]
     mark: poller::Mark,
@@ -1599,6 +1638,8 @@ struct Owned {
     /// The kernel opens the TLS records that the stream receives, as a receive of a record found.
     #[cfg(ktls_io)]
     opens: bool,
+    /// The ticket of a connection.
+    ticket: Option<Ticket>,
 }
 
 /// What a resource of the driver is.
@@ -1617,6 +1658,19 @@ enum Medium {
 }
 
 impl Owned {
+    /// The direction `half` of the stream moved `result` bytes, or it failed ([`plan::Left`]).
+    #[cfg(linux_kernel)]
+    #[inline(always)]
+    fn moved(&self, half: Half, result: impl TryInto<u32>) {
+        let left = match half {
+            Half::Read => self.directions.receives(),
+            Half::Write => &self.sends,
+        };
+        if let Some(fd) = &self.fd {
+            left.moved(self.ticket.as_ref(), borrow(fd), half, result);
+        }
+    }
+
     /// The place of the descriptor in the file table of the ring, when it is there: the index of
     /// the slot of `resource`.
     #[cfg_attr(
@@ -1707,8 +1761,13 @@ struct Resources {
     /// The ring that polls for the direct reads and writes.
     #[cfg(linux_kernel)]
     polled: Option<Box<polled::Polled>>,
-    /// The free slots that spawns keep for the pipe ends of their children.
+    /// The free slots that spawns keep for the pipe ends of their children, and accepts for their
+    /// connections.
     reserved: u32,
+    /// An accept waits for a free slot ([`Driver::follow`]).
+    short: bool,
+    /// The tickets of the runtime, and the line of the accepts of this driver.
+    tickets: Option<(Tickets, Pin<Box<Acquirer>>)>,
     /// The registrations in the poller, on the epoll and kqueue backends, or the associations with
     /// the port.
     registrar: Registrar,
@@ -1757,6 +1816,8 @@ impl Resources {
             #[cfg(linux_kernel)]
             polled: None,
             reserved: 0,
+            short: false,
+            tickets: None,
             registrar,
             fail_registration: false,
             shelf: tcp::Shelf::default(),
@@ -1802,15 +1863,48 @@ impl Resources {
         self.take(fd, medium, None)
     }
 
-    /// Takes the connection `fd`, which `listener` accepted, as [`Resources::adopt`] does.
-    #[cfg_attr(
-        not(all(linux_kernel, local_io)),
-        expect(unused_variables, reason = "only a listener of a group steers its connections")
-    )]
-    fn accept(&mut self, listener: Resource, fd: Handle) -> Result<Resource, (Reason, Handle)> {
+    /// Gives the connection that `held` has, if any, to a slot. With no registration, `listener` keeps it
+    /// for the next accept, and this one gives `OutOfMemory`.
+    fn accept(&mut self, listener: Resource, held: &mut Held) {
+        let Payload::Socket(arrival) = &mut held.payload else {
+            return;
+        };
+        let Some(fd) = arrival.connection.take() else {
+            return;
+        };
         #[cfg(all(linux_kernel, local_io))]
         self.arrived(listener, borrow(&fd));
-        self.adopt(fd, Medium::Stream)
+        match self.adopt(fd, Medium::Stream) {
+            Ok(stream) => {
+                self.slots[stream.index() as usize].ticket = arrival.ticket.take();
+                held.accepted = Some(stream);
+            }
+            Err((_, fd)) => {
+                arrival.connection = Some(fd);
+                if let (Some(owned), Payload::Socket(arrival)) = (self.get(listener), mem::take(&mut held.payload)) {
+                    owned.directions.keep_connection(arrival);
+                }
+            }
+        }
+    }
+
+    /// A ticket for the connection of an accept, or `None` on a driver with no runtime. While there is
+    /// none, `waker` waits for the end of a connection.
+    fn poll_ticket(&mut self, waker: &Waker) -> Poll<Option<Ticket>> {
+        match &mut self.tickets {
+            Some((tickets, line)) => tickets.poll_accept(line.as_mut(), waker).map(Some),
+            None => Poll::Ready(None),
+        }
+    }
+
+    /// The ticket of a connection that this process starts or adopts ([`Tickets::own`]).
+    fn own_ticket(&self) -> Result<Option<Ticket>, Reason> {
+        self.tickets.as_ref().map_or(Ok(None), |(tickets, _)| tickets.own())
+    }
+
+    /// The first send buffer of the connections, when the tickets pay for it.
+    fn first_send(&self) -> Option<u32> {
+        self.tickets.as_ref().and_then(|(tickets, _)| tickets.first_send())
     }
 
     /// Takes `socket`, which the caller gives, as [`Resources::adopt`] does. The socket can skip its
@@ -2052,7 +2146,9 @@ impl Resources {
             #[cfg(local_io)]
             self.steered.retain(|steered| steered.listener != resource);
             slot.zero_copy = zero_copy::Socket::Fresh;
+            slot.sends = plan::Left::default();
         }
+        slot.ticket = None;
         slot.generation = slot.generation.wrapping_add(1);
         // The buffers that the stream keeps go back to their pool.
         slot.directions.unshelve(&mut self.shelf);
@@ -2600,10 +2696,9 @@ pub struct Driver {
     /// The home of a local owner on this driver, and the wake messages that it sent.
     #[cfg(local_io)]
     wakes: home::Wakes,
-    /// The operations of movable resources that wait here before their submission: for an earlier
-    /// operation of their direction, or for room in the queue. At most one entry for each
-    /// operation.
-    #[cfg(movable_io)]
+    /// The operations that wait here before their submission: an accept for the ticket of its
+    /// connection, and an operation of a movable resource for an earlier one of its direction, or for
+    /// room in the queue. At most one entry for each operation.
     following: Vec<OpId>,
     /// The readiness queue of the pool of this worker, and its lane.
     #[cfg(all(movable_io, linux_kernel))]
@@ -2777,7 +2872,7 @@ impl Driver {
         // A ring that cannot register its table, or whose kernel keeps the file of an emptied place
         // open, names the plain descriptors. The kernel refuses a table with more places than this process
         // can have descriptors.
-        let places = config.resources.min(plan::descriptors());
+        let places = u32::try_from(plan::descriptors(0)).map_or(config.resources, |limit| limit.min(config.resources));
         let registered = config.files == Files::Registered && ring.register_files(places).is_ok();
         let native = config.issuers == Issuers::Owner && config.delivery == Delivery::Native;
         let polled = polled::Polled::new(&config, ring_completions, entries, &wake)?;
@@ -2899,7 +2994,6 @@ impl Driver {
             group: file::Group::new(slots).map_err(refused)?,
             #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             waiting: room(operations).map_err(refused)?,
-            #[cfg(movable_io)]
             following: room(operations).map_err(refused)?,
             #[cfg(all(movable_io, linux_kernel))]
             ready: None,
@@ -2910,6 +3004,14 @@ impl Driver {
             control: None,
             indirect: false,
         })
+    }
+
+    /// The connections of this driver take the `tickets` of its runtime.
+    #[cfg(local_io)]
+    pub(crate) fn use_tickets(&mut self, tickets: Option<Tickets>) -> Result<(), Error> {
+        let line = tickets.as_ref().map(Tickets::line).transpose().map_err(refused)?;
+        self.resources.tickets = tickets.zip(line);
+        Ok(())
     }
 
     /// What the driver found and applied. [`Report::rearms_wake`] gives what the
@@ -3187,6 +3289,7 @@ impl Driver {
             linux_kernel => self.drain_detached(),
             _ => None,
         };
+        more |= self.resources.short && self.resources.free > self.resources.reserved;
         more |= self.queue.ready() || !self.shared.requests.is_empty() || self.indirect && self.due();
         // A drop that this turn ran, for example of a buffer, can record a close. The owner turns
         // again before it waits, so the close needs no wake.
@@ -3212,7 +3315,6 @@ impl Driver {
             _ => false,
         };
         self.attend();
-        #[cfg(movable_io)]
         if !self.following.is_empty() {
             self.follow();
         }
@@ -3471,7 +3573,6 @@ impl Driver {
         // An operation that waits for an earlier one of its direction never ran, so it ends now.
         // After the last harvest before the cancels: a harvest can make an operation wait again,
         // and no cancel reaches an operation with no entry in the kernel.
-        #[cfg(movable_io)]
         self.end_following();
         // A sync that waits for a flush that has not started ends now: no flush starts later.
         self.end_waiting_syncs();
@@ -4022,8 +4123,48 @@ impl Driver {
         }
     }
 
-    /// Submits the running receive `id` again, after a wait for a free buffer. Gives `false`, and
-    /// changes nothing, when the queue has no room.
+    /// Moves each operation that waits forward. A turn calls it after its harvest, so an operation
+    /// starts in the turn that ends the one before it at this home. The end of an earlier operation at
+    /// another home, or of a connection of another driver, wakes this driver.
+    fn follow(&mut self) {
+        self.resources.short = false;
+        let mut at = self.following.len();
+        while at > 0 {
+            at -= 1;
+            // An operation that waits on goes to the end, so each one gets one look.
+            let id = self.following.swap_remove(at);
+            if !self.resubmit(id) {
+                self.following.push(id);
+            }
+        }
+    }
+
+    /// Takes `id` out of the operations that wait, if it waits there: it never ran, so a cancel
+    /// ends it at once. Gives whether it waited.
+    fn unfollow(&mut self, id: OpId) -> bool {
+        let Some(at) = self.following.iter().position(|&waiting| waiting == id) else {
+            return false;
+        };
+        self.following.swap_remove(at);
+        // The next turn looks again for the other accepts.
+        self.resources.short = false;
+        if let Some((_, line)) = &mut self.resources.tickets {
+            line.as_mut().stop();
+        }
+        true
+    }
+
+    /// Ends each operation that waits, before a teardown or a drop: none of them ran, and each one
+    /// gives the earlier operations of its chain to its consumer.
+    fn end_following(&mut self) {
+        while let Some(&id) = self.following.last() {
+            self.unfollow(id);
+            self.complete_now(id, -ECANCELED);
+        }
+    }
+
+    /// Submits the operation `id` again, after a wait. Gives `false`, and changes nothing, when it has to
+    /// wait again.
     fn resubmit(&mut self, id: OpId) -> bool {
         let Some(&tag) = self.table.resources(id) else {
             return true;
@@ -4082,7 +4223,6 @@ impl Driver {
             self.complete_now(id, -ECANCELED);
             return;
         }
-        #[cfg(movable_io)]
         if self.unfollow(id) {
             self.complete_now(id, -ECANCELED);
             return;
@@ -4285,6 +4425,21 @@ impl Driver {
         let Some(tag) = self.table.resources(id) else {
             return;
         };
+        #[cfg(linux_kernel)]
+        if let Some(half) = tag.kind.half() {
+            if let Some(resource) = tag.resource {
+                if let Some(owned) = self.resources.get(resource) {
+                    owned.moved(half, cqe.res);
+                }
+            } else {
+                #[cfg(movable_io)]
+                self.hold(id, |held| {
+                    if let Some(plain) = &held.plain {
+                        plain.moved(half, cqe.res);
+                    }
+                });
+            }
+        }
         let mut event = cqe.event();
         if tag.before_table(cqe.res) && !self.read_completion(id, *tag, cqe, &mut event) {
             return;
@@ -4327,9 +4482,9 @@ impl Driver {
             let done = hidden.as_ref().unwrap_or(cqe);
             finish(held, tag, done, dropped, &mut self.resources, self.selected.as_mut());
             if hidden.is_some()
-                && let Payload::Socket { connection, .. } = &mut held.payload
+                && let Payload::Socket(arrival) = &mut held.payload
             {
-                *connection = None;
+                arrival.connection = None;
             }
         });
         if let Kind::File(op) = tag.kind {
@@ -4421,6 +4576,27 @@ impl Driver {
                         (event.more, event.result) = udp::batch_completion(held, cqe.res, buffer);
                     }
                 });
+            }
+            // The client left before the accept took its connection: the accept goes again after the harvest,
+            // for the next client.
+            #[cfg(target_os = "windows")]
+            Kind::Accept => {
+                let mut ticket = None;
+                slot.update(id, |held| {
+                    if let Some(Held {
+                        payload: Payload::Socket(arrival),
+                        ..
+                    }) = held
+                    {
+                        ticket = arrival.ticket.take();
+                    }
+                });
+                drop(ticket);
+                if tag.resource.is_some() {
+                    self.resources.unreserve(1);
+                }
+                self.following.push(id);
+                return false;
             }
             // The drain of a movable send queue ([`plain::drained`]) and a movable send of each byte
             // go again with the bytes that wait, at this home, after the harvest. The last
@@ -4540,6 +4716,8 @@ impl Driver {
         }
         #[cfg(local_io)]
         owned.directions.take_reader().wake();
+        #[cfg(linux_kernel)]
+        owned.moved(Half::Read, result);
         if !more {
             self.resources.in_flight -= 1;
         }
@@ -4552,6 +4730,8 @@ impl Driver {
     fn complete_send(&mut self, resource: Resource, result: i32) {
         #[cfg(local_io)]
         if let Some(owned) = self.resources.get(resource) {
+            #[cfg(linux_kernel)]
+            owned.moved(Half::Write, result);
             let (needs, waiter) = owned.directions.record_sent(result);
             if needs {
                 self.pending.push(resource);
@@ -4703,8 +4883,13 @@ fn finish(
                 drop(resources.release(socket));
                 held.accepted = None;
             }
+            Some(socket) if tag.kind == Kind::Connect => {
+                if let Some(owned) = resources.get(socket) {
+                    Ticket::fit(owned.ticket.as_ref(), owned.fd.as_ref());
+                }
+            }
             // A listener gives its local address, for example the port of a bind to port 0.
-            Some(socket) if tag.kind == Kind::Bind => {
+            Some(socket) => {
                 if let Some((address, len)) = resources
                     .get(socket)
                     .and_then(|owned| tcp::local_address(owned.fd.as_ref()?))
@@ -4713,7 +4898,13 @@ fn finish(
                     (*peer, *peer_len) = (address, len);
                 }
             }
-            _ => {}
+            None => {
+                if cqe.res >= 0
+                    && let Payload::Socket(arrival) = &held.payload
+                {
+                    Ticket::fit(arrival.ticket.as_ref(), arrival.connection.as_ref());
+                }
+            }
         },
         Kind::Recv | Kind::RecvFrom => {
             if let (Ok(count), Some(loan)) = (count, held.loan.as_mut()) {
@@ -4759,6 +4950,7 @@ fn finish(
                 .and_then(|listener| resources.get(listener))
                 .is_some_and(|owned| owned.medium == Medium::Pipe) =>
         {
+            resources.unreserve(1);
             ipc::accepted(held, *tag, cqe.res, abandoned, resources);
         }
         // The accept of a movable pipe listener made no descriptor: its instance has its client,
@@ -4766,31 +4958,19 @@ fn finish(
         #[cfg(all(movable_io, target_os = "windows"))]
         Kind::Accept if held.plain.as_ref().is_some_and(plain::Plain::pipe) => {}
         Kind::Accept => {
-            if cqe.res >= 0 {
+            // An accept always has its address.
+            if cqe.res >= 0
+                && let Payload::Socket(arrival) = &mut held.payload
+            {
                 // SAFETY: the kernel gave a new descriptor that nothing else owns.
-                let fd = unsafe { owned(cqe.res) };
-                let Payload::Socket {
-                    peer,
-                    peer_len,
-                    connection,
-                } = &mut held.payload
-                else {
-                    // An accept always has its address, and the drop closes the descriptor.
-                    return;
-                };
-                match tag.resource {
-                    Some(listener) if !abandoned => match resources.accept(listener, fd) {
-                        Ok(stream) => held.accepted = Some(stream),
-                        // With no free resource slot, or no registration, the listener keeps the
-                        // connection for the next accept, and this one gives `OutOfMemory`.
-                        Err((_, fd)) => {
-                            if let Some(listener) = resources.get(listener) {
-                                listener.directions.keep_connection(fd, *peer, *peer_len);
-                            }
-                        }
-                    },
-                    // The connection of a listener that no driver owns stays a plain descriptor.
-                    _ => *connection = Some(fd),
+                arrival.connection = Some(unsafe { owned(cqe.res) });
+                Ticket::fit(arrival.ticket.as_ref(), arrival.connection.as_ref());
+            }
+            // The connection of a listener that no driver owns stays a plain descriptor.
+            if let Some(listener) = tag.resource {
+                resources.unreserve(1);
+                if !abandoned {
+                    resources.accept(listener, held);
                 }
             }
         }
@@ -4869,7 +5049,6 @@ impl Drop for Driver {
         #[cfg(local_io)]
         self.settle_messages();
         // The kernel uses nothing of an operation that waits for its start, so it leaks nothing.
-        #[cfg(movable_io)]
         self.end_following();
         #[cfg(unix)]
         {

@@ -15,6 +15,7 @@ use crate::buffer::Pool;
 use crate::capacity::Budget;
 use crate::channel::{mpmc, oneshot};
 use crate::clock::NativeClock;
+use crate::driver::plan::Tickets;
 use crate::driver::{Config, Driver, WakeHandle};
 use crate::sync::Arc;
 #[cfg(feature = "movable")]
@@ -47,6 +48,8 @@ pub(super) struct Start {
     pub(super) blocking: Option<Submitter>,
     /// The provided buffers of the driver.
     pub(super) receive_buffers: Option<ReceiveBuffers>,
+    /// The tickets of the connections of the driver.
+    pub(super) tickets: Option<Tickets>,
     /// The CPUs of the worker that another worker can also run on.
     pub(super) shared: CpuSet,
 }
@@ -143,6 +146,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
         generator,
         blocking,
         receive_buffers,
+        tickets,
         shared,
     } = start;
     if let Some(target) = &plan.target {
@@ -161,6 +165,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
         Role::Local(_) => driver,
     };
     let mut driver = Driver::new(driver).map_err(WorkerError::Driver)?;
+    driver.use_tickets(tickets).map_err(WorkerError::Driver)?;
     if let Some(submitter) = blocking {
         driver.use_blocking(submitter);
     }

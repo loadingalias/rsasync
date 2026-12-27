@@ -65,12 +65,14 @@ impl RingOwner {
         config: Config,
         blocking: Option<crate::blocking::Submitter>,
         buffers: Option<crate::runtime::ReceiveBuffers>,
+        tickets: Option<driver::plan::Tickets>,
     ) -> Result<Self, Error> {
         let local = Local::new(budget, slots, Home::new(thread::current(), None), driver::MESSAGES)?;
         local.lazy.set(Some(super::owner::Lazy {
             config,
             blocking,
             buffers: buffers.map(|buffers| (buffers, budget.clone())),
+            tickets,
         }));
         Ok(Self {
             local: Rc::try_new(local).map_err(|_| Error::Allocation)?,
@@ -592,11 +594,13 @@ impl Local {
             config,
             blocking,
             buffers,
+            tickets,
         }) = self.lazy.take()
         else {
             return;
         };
         let started = Driver::new(config).and_then(|mut driver| {
+            driver.use_tickets(tickets)?;
             // The budget charges the pool, and a refusal fails the owner as its driver would.
             if let Some((buffers, budget)) = buffers {
                 buffers

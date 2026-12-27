@@ -98,8 +98,7 @@ and it removes the registration before the close. A pipe end gets `O_NONBLOCK` a
 When epoll does not take a descriptor, for example at the limit of `fs.epoll.max_user_watches`, the
 adoption refuses with `Reason::Register` and gives the descriptor back, open: `adopt_reader` and
 `adopt_writer` give it in `Refused::into_inner`. An accepted connection that the driver cannot
-register stays with the listener, and the accept gives `OutOfMemory`, as with no free resource
-slot.
+register stays with the listener, and the accept gives `OutOfMemory`.
 
 ## Drive it
 

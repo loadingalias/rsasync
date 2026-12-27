@@ -6,6 +6,7 @@ use core::assert_matches;
 use core::future::{Future, poll_fn};
 use core::mem;
 use core::net::SocketAddr;
+use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -1195,7 +1196,7 @@ fn a_movable_task_that_loops_on_operations_that_end_at_once_yields_its_worker(ba
 /// held, because its close needs no memory. The peer then reads the end of the stream.
 #[cfg(linux_kernel)]
 fn an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held(backend: Backend) {
-    let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
+    let budget = crate::capacity::Budget::new(NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
         .movable_workers(1)
         .driver(Config::new().backend(backend))
@@ -2224,7 +2225,7 @@ fn killed(status: std::process::ExitStatus) -> bool {
 fn a_movable_pipe_budget_refusal_preserves_the_running_child(backend: Backend) {
     #[cfg(target_os = "windows")]
     crate::driver::tests::run_role();
-    let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
+    let budget = crate::capacity::Budget::new(NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
         .budget(budget.clone())
@@ -2559,7 +2560,7 @@ fn a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends(backend
 /// budget held, a connect gives `OutOfMemory` and closes its socket, and after the release the
 /// next connect works. A worker with a budget of its own would admit the connect.
 fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend: Backend) {
-    let budget = crate::capacity::Budget::new(core::num::NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
+    let budget = crate::capacity::Budget::new(NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
         .movable_workers(2)
         .driver(Config::new().backend(backend))
@@ -2625,6 +2626,287 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
     let refused = task.join_blocking();
     drop(drained);
     assert_matches!(refused, Ok(Reason::Budget));
+}
+
+/// A service with its most connections loses no client and gets no error: the accept waits, and it ends when
+/// a connection closes, also one of another worker and of the other mode.
+fn an_accept_waits_until_a_connection_of_another_worker_closes(backend: Backend) {
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .driver(Config::new().backend(backend))
+        .connections(core::num::NonZeroU32::MIN)
+        .build()
+        .unwrap();
+    assert_eq!(runtime.report().connections(), 1);
+    let mut handle = runtime.handle().unwrap();
+    // At each step of its channel, the server accepts a connection or closes the one that it has.
+    macro_rules! server {
+        ($listener:ty, $steps:ident, $facts:ident) => {
+            async move {
+                let mut listener = <$listener>::bind(loopback(), TcpOptions::default())
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                $facts.send(listener.local_addr()).unwrap();
+                while $steps.recv().await.is_ok() {
+                    let (stream, peer) = listener.accept().unwrap().await.unwrap().unwrap();
+                    $facts.send(peer).unwrap();
+                    _ = $steps.recv().await;
+                    drop(stream);
+                }
+            }
+        };
+    }
+    let budget = crate::capacity::Budget::new(NonZeroU64::new(1 << 16).unwrap());
+    let channel = || crate::channel::mpmc::channel::<()>(&budget, 2).unwrap();
+    let (movable, steps) = channel();
+    let (facts, movable_facts) = mpsc::channel();
+    drop(handle.spawn_movable(server!(TcpListener, steps, facts)).unwrap());
+    let (local, steps) = channel();
+    let (facts, local_facts) = mpsc::channel();
+    let server = move || server!(crate::local::TcpListener, steps, facts);
+    drop(handle.spawn_on(WorkerId::new(0), server).unwrap());
+
+    let address = [&movable_facts, &local_facts].map(|facts| facts.recv().unwrap());
+    let peer = |facts: &mpsc::Receiver<SocketAddr>| facts.recv_timeout(Duration::from_secs(20)).unwrap();
+    let first = connect(address[0]);
+    movable.try_send(()).unwrap();
+    assert_eq!(peer(&movable_facts), first.local_addr().unwrap());
+    let sides = [
+        (&local, &local_facts, address[1]),
+        (&movable, &movable_facts, address[0]),
+    ];
+    let mut open = &movable;
+    for (steps, facts, address) in sides {
+        let client = connect(address);
+        steps.try_send(()).unwrap();
+        assert!(
+            facts.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the accept did not wait"
+        );
+        open.try_send(()).unwrap();
+        assert_eq!(peer(facts), client.local_addr().unwrap());
+        open = steps;
+    }
+}
+
+/// A client that resets its connection before the accept ends no service: the accept gives that connection, or
+/// the next client, and no error.
+fn a_client_that_resets_before_the_accept_does_not_fail_it(backend: Backend) {
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    macro_rules! server {
+        ($listener:ty, $stream:ty) => {
+            async {
+                let bound = <$listener>::bind(loopback(), TcpOptions::default()).unwrap();
+                let mut listener = bound.await.unwrap().unwrap();
+                let reset = TcpOptions {
+                    close: Some(Close::Reset),
+                    ..TcpOptions::default()
+                };
+                let gone = <$stream>::connect(listener.local_addr(), reset).unwrap();
+                assert!(gone.await.unwrap().unwrap().close().unwrap().await.is_ok());
+                let client = connect(listener.local_addr());
+                loop {
+                    let (_stream, peer) = listener.accept().unwrap().await.unwrap()?;
+                    if peer == client.local_addr()? {
+                        return Ok::<(), std::io::Error>(());
+                    }
+                }
+            }
+        };
+    }
+    let mut handle = runtime.handle().unwrap();
+    let movable = handle.spawn_movable(server!(TcpListener, TcpStream)).unwrap();
+    assert_matches!(movable.join_blocking(), Ok(Ok(())));
+    let server = || server!(crate::local::TcpListener, crate::local::TcpStream);
+    let local = handle.spawn_on(WorkerId::new(0), server).unwrap();
+    assert_matches!(local.join_blocking(), Ok(Ok(())));
+}
+
+/// A connect never waits for socket memory, because a proxy that waits can end none of its connections: it
+/// refuses with `Reason::Budget`. A connect that failed gives its memory back.
+#[cfg(linux_kernel)]
+fn a_connect_with_no_socket_memory_refuses_and_a_failed_one_gives_its_memory_back(backend: Backend) {
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .driver(Config::new().backend(backend))
+        .socket_memory(NonZeroU64::MIN)
+        .build()
+        .unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let closed = net::TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
+    macro_rules! client {
+        ($stream:ty) => {
+            async move {
+                let connect = |address| <$stream>::connect(address, TcpOptions::default());
+                // The smallest bound has the memory of one accept and of one other connection.
+                for _ in 0..3 {
+                    let error = connect(closed).unwrap().await.unwrap().unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+                }
+                let streams = [
+                    connect(address).unwrap().await.unwrap().unwrap(),
+                    connect(address).unwrap().await.unwrap().unwrap(),
+                ];
+                let refused = connect(address).unwrap_err().reason();
+                for stream in streams {
+                    assert!(stream.close().unwrap().await.is_ok());
+                }
+                refused
+            }
+        };
+    }
+    let mut handle = runtime.handle().unwrap();
+    let refused = handle.spawn_movable(client!(TcpStream)).unwrap().join_blocking();
+    assert_matches!(refused, Ok(Reason::Budget));
+    let local = handle.spawn_on(WorkerId::new(0), move || client!(crate::local::TcpStream));
+    assert_matches!(local.unwrap().join_blocking(), Ok(Reason::Budget));
+}
+
+/// With a bound of the socket memory, the small buffers of a connection wait for no timer of TCP. When a receive
+/// buffer does not hold the window that its listener offered, Linux drops data, and the peer sends it again after
+/// 200 ms. When a segment fills the send buffer, the next one waits 40 ms for the delayed acknowledgment.
+#[cfg(linux_kernel)]
+fn a_large_request_and_its_reply_wait_for_no_timer_of_tcp(backend: Backend) {
+    use std::os::fd::AsFd as _;
+
+    const PART: usize = 16 << 10;
+    const WHOLE: usize = 8 * PART;
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .driver(Config::new().backend(backend))
+        .socket_memory(NonZeroU64::new(1 << 30).unwrap())
+        .build()
+        .unwrap();
+    let handle = runtime.handle().unwrap();
+    let bind = async { TcpListener::bind(loopback(), TcpOptions::default()).unwrap().await };
+    let bound = handle.spawn_movable(bind).unwrap().join_blocking();
+    let mut listener = bound.unwrap().unwrap().unwrap();
+    let mut client = connect(listener.local_addr());
+    client.set_nodelay(true).unwrap();
+    // One half of the request comes before the accept, and one half after it.
+    let mut send = || (0..4).for_each(|_| client.write_all(&[0; PART]).unwrap());
+    send();
+    let accept = async move { listener.accept().unwrap().await };
+    let accepted = handle.spawn_movable(accept).unwrap().join_blocking();
+    let (mut stream, _peer) = accepted.unwrap().unwrap().unwrap();
+    send();
+    let service = async move {
+        let mut left = WHOLE;
+        while left > 0 {
+            let (count, _) = stream.recv(buffer(PART)).unwrap().await.unwrap();
+            left -= count.unwrap();
+        }
+        let reply = Lease::from(numbered(0, WHOLE));
+        stream.send_all(reply).unwrap().await.unwrap().0.unwrap()
+    };
+    let service = handle.spawn_movable(service).unwrap();
+    client.read_exact(&mut numbered(0, WHOLE)).unwrap();
+    assert_matches!(service.join_blocking(), Ok(WHOLE));
+    // `TCP_INFO` is 11. In `struct tcp_info`, `tcpi_rcv_mss` is at byte 20 and `tcpi_total_retrans` at byte 100.
+    let info: [i32; 26] = rssocket::option::get(client.as_fd(), rssocket::sys::IPPROTO_TCP, 11).unwrap();
+    assert_eq!(info[25], 0, "the client sent a segment again");
+    assert!(
+        info[5] <= 16 << 10,
+        "a segment of {} bytes filled the send buffer",
+        info[5]
+    );
+}
+
+/// With a bound of the socket memory, the buffers of a connection start small. A buffer that limits its
+/// stream grows: a buffer that stays small holds a transfer over a long network at 16 KiB for each round trip.
+/// The sizes that the program sets on the listener stay.
+#[cfg(linux_kernel)]
+fn a_buffer_that_limits_its_stream_grows_and_the_size_of_the_program_stays(backend: Backend) {
+    const CHUNK: usize = 64 << 10;
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .movable_workers(1)
+        .driver(Config::new().backend(backend))
+        .socket_memory(NonZeroU64::new(1 << 30).unwrap())
+        .build()
+        .unwrap();
+    macro_rules! server {
+        ($listener:ty, $stream:ty, $program:ident, $address:ident) => {
+            async move {
+                let options = TcpOptions {
+                    send_buffer: $program,
+                    receive_buffer: $program,
+                    ..TcpOptions::default()
+                };
+                let mut listener = <$listener>::bind(loopback(), options)
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                $address.send(listener.local_addr()).unwrap();
+                let (mut stream, _) = listener.accept().unwrap().await.unwrap().unwrap();
+                let sizes = |stream: &$stream| {
+                    let options = stream.options().unwrap();
+                    [options.receive_buffer, options.send_buffer]
+                };
+                // Linux gives the double of each size.
+                let first = [40 << 10, 16 << 10].map(|first| Some(2 * $program.unwrap_or(first)));
+                assert_eq!(sizes(&stream), first);
+                let start = Instant::now();
+                for chunk in 1.. {
+                    let (count, _) = stream.recv(buffer(CHUNK)).unwrap().await.unwrap();
+                    assert!(count.unwrap() > 0);
+                    if sizes(&stream)[0] > first[0] || $program.is_some() && chunk == 64 {
+                        break;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(20),
+                        "the receive buffer did not grow"
+                    );
+                }
+                let sent = Lease::from(numbered(0, CHUNK));
+                for chunk in 1.. {
+                    let (count, _) = stream.send(sent.clone()).unwrap().await.unwrap();
+                    assert!(count.unwrap() > 0);
+                    if sizes(&stream)[1] > first[1] || $program.is_some() && chunk == 64 {
+                        break;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(20),
+                        "the send buffer did not grow"
+                    );
+                }
+                $program.is_none() || sizes(&stream) == first
+            }
+        };
+    }
+    let mut handle = runtime.handle().unwrap();
+    for program in [None, Some(20 << 10)] {
+        for local in [false, true] {
+            let (address, addressed) = mpsc::channel();
+            let server = if local {
+                handle
+                    .spawn_on(WorkerId::new(0), move || {
+                        server!(crate::local::TcpListener, crate::local::TcpStream, program, address)
+                    })
+                    .unwrap()
+            } else {
+                handle
+                    .spawn_movable(server!(TcpListener, TcpStream, program, address))
+                    .unwrap()
+            };
+            let mut reader = client(&addressed);
+            let mut writer = reader.try_clone().unwrap();
+            thread::spawn(move || while writer.write_all(&[0; CHUNK]).is_ok() {});
+            thread::spawn(move || io::copy(&mut reader, &mut io::sink()));
+            assert_matches!(server.join_blocking(), Ok(true), "the size of the program changed");
+        }
+    }
 }
 
 /// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on
@@ -2759,6 +3041,8 @@ backends! {
     a_shutdown_ends_the_receive_of_a_dropped_movable_stream_and_closes_its_socket,
     the_halves_of_a_movable_stream_receive_and_send_and_a_half_close_ends_the_peer_stream,
     the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime,
+    an_accept_waits_until_a_connection_of_another_worker_closes,
+    a_client_that_resets_before_the_accept_does_not_fail_it,
     a_movable_udp_socket_runs_each_call_while_its_task_moves,
     a_datagram_of_a_dropped_receive_goes_to_the_next_receive_on_another_worker,
     a_movable_signal_stream_reports_on_the_other_worker,
@@ -2785,6 +3069,9 @@ backends! {
     an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held,
     a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation,
     a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue,
+    a_connect_with_no_socket_memory_refuses_and_a_failed_one_gives_its_memory_back,
+    a_large_request_and_its_reply_wait_for_no_timer_of_tcp,
+    a_buffer_that_limits_its_stream_grows_and_the_size_of_the_program_stays,
 }
 
 mod surfaces;

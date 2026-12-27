@@ -326,12 +326,11 @@ impl Driver {
     /// gives the identity of its peer. A drop of the future asks for a cancel, and a connection
     /// that the accept took stays with the listener for the next accept. On Windows, the accept is
     /// one overlapped `ConnectNamedPipe` on the instance of the listener, which the stream then
-    /// takes, and the listener makes its next instance.
+    /// takes, and the listener makes its next instance. The accept waits as [`Driver::accept`] does.
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives an error of the
-    /// system, or `OutOfMemory` when each resource slot of the driver is in use.
+    /// As for [`Driver::accept`].
     pub fn accept_ipc<'a>(
         &mut self,
         listener: &'a mut IpcListener,
@@ -493,9 +492,9 @@ use super::iocp::sys::ERROR_NOT_ENOUGH_MEMORY as NOT_ENOUGH_MEMORY;
 /// first instance of the listener has its client: the stream takes the instance, the next waiting
 /// instance becomes the first, and the listener makes a new instance after the others. A failed
 /// accept took no client. An accept with no consumer leaves its client in the first instance, and
-/// the next accept takes it at once. With no free resource slot, or with no instance for the first
-/// place, the client also stays for the next accept, and this accept gives `OutOfMemory`. With no
-/// new instance, the listener waits with one instance fewer, and the next accept makes it again.
+/// the next accept takes it at once. With no instance for the first place, the client also stays for
+/// the next accept, and this accept gives `OutOfMemory`. With no new instance, the listener waits with
+/// one instance fewer, and the next accept makes it again.
 #[cfg(target_os = "windows")]
 pub(super) fn accepted(
     held: &mut Held,
@@ -507,9 +506,6 @@ pub(super) fn accepted(
     let Some(listener) = tag.resource.filter(|_| result >= 0 && !abandoned) else {
         return;
     };
-    if resources.free <= resources.reserved {
-        return;
-    }
     let waiting = resources
         .get(listener)
         .and_then(|owned| owned.listening.as_deref_mut())

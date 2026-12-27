@@ -19,7 +19,6 @@ use crate::capacity::Budget;
 use crate::driver::suite::{self, Backend};
 use crate::driver::{
     Closed, Config, Direction, Driver, PlainFd, QueueHandle, Reason, SendLimits, TcpOptions, TcpStream,
-    adopt_plain_stream,
 };
 use crate::time::Suspend;
 
@@ -55,7 +54,8 @@ impl Stream {
     /// With its peer on `driver`, which has the given receive buffer.
     fn to_a_receiver(driver: &mut Driver, receive_buffer: Option<u32>) -> (Self, TcpStream) {
         let (stream, peer) = stream_to_a_receiver(driver, host(), receive_buffer);
-        let socket = adopt_plain_stream(driver.release_stream(stream).unwrap()).unwrap();
+        let socket = driver.release_stream(stream).unwrap();
+        let socket = driver.adopt_plain_stream(socket).unwrap();
         let queue = QueueHandle::new(SendLimits {
             bytes: NonZeroUsize::new(4 << 20).unwrap(),
             zero_copy_bytes_min: NonZeroUsize::new(LARGE_REGION),

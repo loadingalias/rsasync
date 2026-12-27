@@ -50,10 +50,12 @@ Each setting has a default:
 | --- | --- | --- |
 | `local_workers(n)` | 0 | The local workers. With no worker, the runtime gives only `block_on` |
 | `movable_workers(n)` | 0 | The movable workers, which poll the tasks of one pool. See [Spawn movable work](#spawn-movable-work). The local and the movable workers together are at most `MAX_WORKERS` (4096). Two or more also start the [pool monitor](#the-pool-monitor) |
-| `task_slots(n)` | 1024 (`DEFAULT_TASK_SLOTS`) | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
-| `budget(budget)` | 256 MiB (`DEFAULT_BUDGET`), at most half of the [memory limit](#stay-below-the-memory-limit) | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
+| `task_slots(n)` | 4096 (`DEFAULT_TASK_SLOTS`) | The task slots of each owner: each worker, and each call of `block_on`. From 1 to 2^16. The pool has this number of slots for each movable worker |
+| `budget(budget)` | A quarter of the [memory limit](#stay-below-the-memory-limit) of the container, or half of the memory of the machine. 1 GiB (`DEFAULT_BUDGET`) where the system gives none | The [budget](capacity.md) that each owner charges its tables, its timers, and each task to |
+| `connections(n)` | 1,228 for each GiB of the memory limit of the container, and at most 3,072 for each worker | The most connections that the listeners accept at one time. See [Limit the connections](#limit-the-connections) |
+| `socket_memory(bytes)` | A quarter of the memory limit of the container, or no bound | The [memory of the connections](#stay-below-the-memory-limit) in the kernel |
 | `driver(config)` | `Config::new()` | The limits and the requirements of the driver of each owner |
-| `timers(capacity, resolution)` | 1024 timers (`DEFAULT_TIMERS`), 1 ms (`DEFAULT_TIMER_RESOLUTION`) | The [timers](timers.md) of each owner, on the native clock that pauses while the system is suspended |
+| `timers(capacity, resolution)` | 4096 timers (`DEFAULT_TIMERS`), 1 ms (`DEFAULT_TIMER_RESOLUTION`) | The [timers](timers.md) of each owner, on the native clock that pauses while the system is suspended |
 | `placement(placement, selection)` | `Domain`, `Permissive` | Where the workers run. See [Placement](#placement) |
 | `seed(seed)` or `generator(generator)` | A seed from the operating system | The generator of the runtime. See [Random values](#random-values) |
 | `handles(n)` | 64 (`DEFAULT_HANDLES`) | The handles that can exist at one time |
@@ -87,7 +89,8 @@ The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Ra
 `build()` does these steps, in this order:
 
 1. It validates the settings, and it reads the facts of the host: the CPU set of the process,
-   `/sys/devices/system`, and the CPU and memory limits of the cgroup.
+   `/sys/devices/system`, and the CPU and memory limits of the cgroup. It raises the soft limit of open files
+   for its resource slots.
 2. It resolves the placement of each worker. A strict placement that falls back refuses here.
 3. It reads the seed from the kernel with `getrandom(2)`, unless `seed` or `generator` gives one.
 4. It makes the blocking service, unless `blocking(None)` turns it off, and starts the threads of
@@ -113,7 +116,7 @@ used again.
 - `cleanup()` gives one `Cleanup` for each worker whose thread started, the failed one too. Each
   has its `worker()` and its `outcome()`.
 
-For example, a process whose descriptor limit (`ulimit -n`) leaves worker 2 of 4 too few
+For example, a process whose hard descriptor limit (`ulimit -H -n`) leaves worker 2 of 4 too few
 descriptors for its driver gets this report. The tests of the runtime check this case on Linux and
 macOS:
 
@@ -145,7 +148,7 @@ fn main() {
 
 | `Cause` | When | Recovery |
 | --- | --- | --- |
-| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, the workers and compute threads outnumber the CPUs, or the budget is above the memory limit (`BudgetAboveMemory`). No worker started | Correct the setting. See [Placement](#placement), [Share CPUs](#share-cpus) and [Stay below the memory limit](#stay-below-the-memory-limit) |
+| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, the workers and compute threads outnumber the CPUs, the budget and the socket memory are above the memory limit (`BudgetAboveMemory`), or the process cannot have the connections (`TooManyConnections`). No worker started | Correct the setting. See [Placement](#placement), [Share CPUs](#share-cpus), [Stay below the memory limit](#stay-below-the-memory-limit) and [Limit the connections](#limit-the-connections) |
 | `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
 | `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
 | `Pool(task::Error)` | The budget (`Error::Budget`) or the allocator (`Error::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
@@ -159,7 +162,7 @@ fn main() {
 | --- | --- | --- |
 | `Thread(io::Error)` | The system did not start the thread | Raise the thread limit of the process, or start fewer workers |
 | `Placement(io::Error)` | The system refused a strict placement | Use a CPU of the CPU set of the process, or `Selection::Permissive` |
-| `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -n`, or give smaller driver limits |
+| `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -H -n`, or give smaller driver limits |
 | `Owner(task::Error)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
 | `Inbox(channel::Error)` | The local inbox or the worker's ready report does not fit in the budget | Increase the budget or decrease the number of task slots |
 | `Timers(timer::Error)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
@@ -476,19 +479,22 @@ is a fact of the plan, not of the load: the workers then compete only when both 
 
 ### Stay below the memory limit
 
-Linux kills a process that needs more memory than its container has. So the budget stays below that limit:
+Linux kills a process that needs more memory than its container has. So the runtime plans each part of that memory
+that it can bound:
+
+| Setting | Default share | What it holds | At its end |
+| --- | --- | --- | --- |
+| `budget` | A quarter | Tasks, timers, buffers, and what your code [charges](capacity.md) | A spawn or an operation refuses with its reason. A task can [wait for free units](capacity.md#wait-for-free-units) |
+| `socket_memory` | A quarter, or what the budget leaves | The buffers of the TCP connections in the kernel: 160 KiB for a full connection | An accept waits until a connection closes. A connect refuses with `Reason::Budget` |
+
+The other half is for the heap of your application, the stacks and the rest of the kernel memory. No limit counts it.
 
 - `memory_limit()` gives the smallest of the physical memory and each `memory.max` and `memory.high` on the
   cgroup v2 path of the process. macOS and Windows give `None`.
-- The default budget is at most half of this limit.
-- `build()` refuses a budget above the limit with `PlanError::BudgetAboveMemory { budget, memory }`,
-  before a worker starts. It reads the limit one time.
-
-When the budget is used, a spawn or an operation refuses with its reason, and a task can
-[wait for free units](capacity.md#wait-for-free-units).
-
-The budget does not count the heap of your application, the socket buffers of the kernel and the touched
-stacks. Leave room for them when you give a budget:
+- With no container limit, the default budget is half of the physical memory. Linux then bounds the memory of all
+  TCP sockets itself (`net.ipv4.tcp_mem`).
+- `build()` refuses a budget and a socket memory that together are above the limit, with
+  `PlanError::BudgetAboveMemory { budget, sockets, memory }`. It reads the limit one time.
 
 ```rust
 use core::num::NonZeroU64;
@@ -497,9 +503,9 @@ use rsasync::capacity::Budget;
 use rsasync::runtime::{Runtime, memory_limit};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Three quarters of the memory of the container, or 1 GiB where the system gives no limit.
-    let bytes = memory_limit().map_or(1 << 30, |limit| limit / 4 * 3);
-    let budget = Budget::new(NonZeroU64::new(bytes).ok_or("the limit is 0")?);
+    // A service with much state, in a container or on a machine of 4 GiB.
+    let limit = memory_limit().unwrap_or(4 << 30);
+    let budget = Budget::new(NonZeroU64::new(limit / 2).ok_or("the limit is 0")?);
     // Give a clone to each library and cache, so all charges come from one total.
     let runtime = Runtime::builder().budget(budget.clone()).build()?;
     drop(runtime.shutdown());
@@ -507,10 +513,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A peer that reads no reply fills the socket buffers of its connection. Linux grows them above the limit of the
-container, and then it kills the process. In a container of 256 MiB, 2,000 such peers killed an echo service.
-Set `send_buffer` and `receive_buffer` of the [listener](tcp.md#socket-options), and its connections take both.
-With 32 KiB for each, the same service used at most 133 MiB. Small buffers slow down a transfer over a long network.
+### Limit the connections
+
+A runtime accepts only the connections that it can serve. The next clients wait in the backlog of the system until a
+connection closes. `runtime.report().connections()` gives the limit:
+
+- In a container, the default is the number of full connections that three quarters of the socket memory hold: 307 in
+  256 MiB, and 1,228 in 1 GiB.
+- With no container limit, the default is 3,072 for each worker, and at most three quarters of the open files that the
+  process can have (`ulimit -H -n`).
+- `connections(n)` sets it. The start then gives the workers the slots and the timers for that number, or it refuses
+  with `PlanError::TooManyConnections`.
+
+| Your service | Setting |
+| --- | --- |
+| Many idle connections, such as WebSockets | A larger number, such as `connections(10_000)`. An idle connection takes 4 KiB in the kernel. If more of them are full than the memory holds, Linux can kill the process. With [buffers of 4 KiB](tcp.md#socket-options) on the listener, a full one takes 56 KiB, not 160 KiB |
+| Large transfers over a long network | A smaller number. The socket memory that the accepted connections do not need pays for larger buffers |
+
+- Close a connection that is silent for too long, as the [first service](service.md) does. At the limit, no other
+  client gets a connection, also not a health probe.
+- In a container, a connection starts with a receive buffer of 40 KiB and a send buffer of 16 KiB. A buffer that
+  limits its stream grows while the socket memory pays for it. A size that you set on the
+  [listener](tcp.md#socket-options) stays.
+- The socket memory does not count UDP sockets, pipes, and the IPC connections that the process starts.
 
 ### Read the placement report
 
@@ -539,7 +564,7 @@ restricted set also show this, and only the operator can tell them apart.
 
 ## Random values
 
-The runtime uses `ChaCha20Rng` from rscrypto 0.15. Import it from `rsasync::runtime` to use the same
+The runtime uses `ChaCha20Rng` from rscrypto 0.16. Import it from `rsasync::runtime` to use the same
 type as the runtime. If you pass a generator between crates, use the same rscrypto version and source in both.
 Each owner derives its own generator from the runtime generator. Worker `i` takes the child `worker\0\0` with
 index `i`, and call `n` of `block_on` takes the child `block_on` with index `n`.

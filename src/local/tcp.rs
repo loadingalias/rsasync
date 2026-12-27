@@ -197,8 +197,8 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation, or when no driver runs on this
-    /// thread. The future gives an error of the system.
+    /// As for [`Driver::connect`](crate::driver::Driver::connect), and a refusal when no driver runs on
+    /// this thread.
     pub fn connect(
         address: SocketAddr,
         options: TcpOptions,

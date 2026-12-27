@@ -70,7 +70,7 @@ impl Driver {
             return Refused::err(Reason::Unsupported, ());
         }
         let completion = self.connect_socket(SockAddrStorage::new(address), iocp::registered_socket, |socket| {
-            options.apply(socket)
+            tcp::set_up(socket, options, None)
         })?;
         Ok(Operation::new(completion, |result, held| {
             tcp::connected(result, held).map(|r| r.map(Registered::new))

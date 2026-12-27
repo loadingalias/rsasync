@@ -94,7 +94,7 @@ Measure your workload before you select RIO.
 The driver makes each socket itself, overlapped and with no inheritance
 (`WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT`), and it associates each socket with its port
 when it takes it. A socket stays associated with that port until its close. When the association
-fails, the operation gives `OutOfMemory`, as with no free resource slot, and an accepted connection
+fails, the operation gives `OutOfMemory`, and an accepted connection
 stays with its listener for the next accept.
 
 ## The terminal event

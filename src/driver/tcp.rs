@@ -27,6 +27,7 @@ use rssocket::{AF_INET6, SaFamily, SockAddrStorage, option};
 
 #[cfg(target_os = "windows")]
 use super::iocp::sys::{self, WsaBuf as Region};
+use super::plan::Ticket;
 #[cfg(unix)]
 use super::range::{FileRange, Part, PartSend, Parts};
 #[cfg(unix)]
@@ -35,8 +36,8 @@ use super::udp::{self, Arrivals, Batch};
 #[cfg(linux_kernel)]
 use super::zero_copy::{Detachment, Orphan};
 use super::{
-    Borrowed, Call, Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Operation, Payload, Reason, Refused,
-    Resource, Resources, Route, Shot, Tag, borrow, number, share,
+    Arrival, Borrowed, Call, Completion, Driver, ECANCELED, Handle, Held, Kind, Medium, Operation, Payload, Reason,
+    Refused, Resource, Resources, Route, Shot, Tag, borrow, number, share,
 };
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
@@ -70,6 +71,9 @@ pub(super) const EAGAIN: i32 = 10035;
 const ENOMEM: i32 = 12;
 #[cfg(target_os = "windows")]
 const ENOMEM: i32 = 8;
+/// `TCP_MAXSEG` (`include/uapi/linux/tcp.h`): the longest segment.
+#[cfg(linux_kernel)]
+const TCP_MAXSEG: c_int = 2;
 /// `EINVAL`, on Windows `WSAEINVAL`: an option value that the kernel cannot take.
 #[cfg(unix)]
 const EINVAL: i32 = 22;
@@ -288,15 +292,16 @@ mod sealed {
     }
 }
 
-/// The options of a TCP socket. `None` keeps the value of the system. A release can add an option, so
-/// end a literal with `..TcpOptions::default()`.
+/// The options of a TCP socket. `None` keeps the value of the system, and a new socket has `no_delay`
+/// on. A release can add an option, so end a literal with `..TcpOptions::default()`.
 ///
 /// [`Driver::bind`] and [`Driver::connect`] set them before the bind or the connect, as
 /// `reuse_port` and `only_v6` need. [`Driver::set_options`] sets them on a socket, and
 /// [`Driver::options`] reads each one back, with the value of the kernel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TcpOptions {
-    /// Send small segments at once, with no Nagle delay (`TCP_NODELAY`).
+    /// Send small segments at once (`TCP_NODELAY`). A new socket does so, unless this is `Some(false)`:
+    /// with the Nagle delay, the second part of a message can wait about 40 ms.
     pub no_delay: Option<bool>,
     /// Send keepalive probes on an idle connection (`SO_KEEPALIVE`).
     pub keepalive: Option<bool>,
@@ -305,6 +310,8 @@ pub struct TcpOptions {
     pub only_v6: Option<bool>,
     /// The send buffer size in bytes (`SO_SNDBUF`). Linux takes at most `net.core.wmem_max`, and
     /// it doubles the value, for its own bookkeeping: [`Driver::options`] gives the doubled value.
+    /// There, a new socket sends no longer segment, because a segment that fills the buffer waits
+    /// about 40 ms for its acknowledgment.
     pub send_buffer: Option<u32>,
     /// The receive buffer size in bytes (`SO_RCVBUF`). Linux takes at most `net.core.rmem_max`,
     /// and it doubles the value as for `send_buffer`.
@@ -1241,19 +1248,20 @@ impl Default for Terminal {
 #[derive(Debug)]
 enum Kept {
     /// Received bytes: from `start` to the end of the initialized bytes of `buffer`.
-    Bytes { buffer: Backing, start: usize },
+    Bytes {
+        buffer: Backing,
+        start: usize,
+    },
     /// The error of a receive.
     Error(i32),
     /// A datagram that a receive took, with its facts.
-    Datagram { buffer: Backing, received: Received },
+    Datagram {
+        buffer: Backing,
+        received: Received,
+    },
     /// The datagrams that a batch receive took, in order.
     Arrivals(Arrivals),
-    /// An accepted connection, and the address of its peer.
-    Connection {
-        fd: Handle,
-        peer: SockAddrStorage,
-        peer_len: u32,
-    },
+    Connection(Arrival),
 }
 
 /// The write direction after dropped sends.
@@ -1370,6 +1378,9 @@ pub(super) struct Directions {
     ended: Terminal,
     /// The buffers that `armed` filled and no receive took, after `kept`.
     shelved: Shelved,
+    /// The bytes that the stream receives until the next look at its receive buffer.
+    #[cfg(linux_kernel)]
+    receives: super::plan::Left,
     /// The waiter of the local receive that waits, which a completion of `armed` wakes.
     #[cfg(local_io)]
     reader: super::home::Waiter,
@@ -1835,16 +1846,21 @@ impl Directions {
         self.armed != Armed::No || !self.shelved.is_empty() || self.ended.is_some()
     }
 
+    /// The bytes that the stream receives until the next look at its receive buffer.
+    #[cfg(linux_kernel)]
+    pub(super) const fn receives(&self) -> &super::plan::Left {
+        &self.receives
+    }
+
     /// The listener keeps a connection that no accept took.
-    pub(super) fn keep_connection(&mut self, fd: Handle, peer: SockAddrStorage, peer_len: u32) {
-        self.kept = Some(Kept::Connection { fd, peer, peer_len });
+    pub(super) fn keep_connection(&mut self, arrival: Arrival) {
+        self.kept = Some(Kept::Connection(arrival));
     }
 
     /// Takes the connection that the listener keeps, with the address of its peer.
-    #[cfg(movable_io)]
-    pub(super) fn take_connection(&mut self) -> Option<(Handle, SockAddrStorage, u32)> {
+    pub(super) fn take_connection(&mut self) -> Option<Arrival> {
         match self.kept.take() {
-            Some(Kept::Connection { fd, peer, peer_len }) => Some((fd, peer, peer_len)),
+            Some(Kept::Connection(arrival)) => Some(arrival),
             kept => {
                 self.kept = kept;
                 None
@@ -2084,13 +2100,10 @@ impl Directions {
             },
             // The connection that the accept took stays for the next accept.
             Kind::Accept => {
-                if let Payload::Socket {
-                    peer,
-                    peer_len,
-                    connection: Some(fd),
-                } = held.payload
+                if let Payload::Socket(arrival) = held.payload
+                    && arrival.connection.is_some()
                 {
-                    self.keep_connection(fd, peer, peer_len);
+                    self.keep_connection(arrival);
                 }
             }
             // A dropped datagram send fails no direction. A datagram can be lost.
@@ -2241,7 +2254,7 @@ impl Directions {
             Kind::Recv | Kind::Selected => {
                 self.receives_here() || matches!(self.kept, Some(Kept::Bytes { .. } | Kept::Error(_)))
             }
-            Kind::Accept => matches!(self.kept, Some(Kept::Connection { .. })),
+            Kind::Accept => matches!(self.kept, Some(Kept::Connection(_))),
             Kind::Send | Kind::SendAll | Kind::Vectored | Kind::Shutdown => self.sent != Sent::Ok,
             Kind::RecvFrom | Kind::RecvSelectedFrom | Kind::RecvBatch => {
                 self.receives_here()
@@ -2296,10 +2309,11 @@ pub(super) fn abandon(resources: &mut Resources, tag: Tag, result: i32, mut held
     // A stream that the home gave to a future that dropped before it took it goes back to a
     // descriptor.
     if tag.kind == Kind::Accept
-        && let Payload::Socket { connection, .. } = &mut held.payload
-        && connection.is_none()
+        && let Payload::Socket(arrival) = &mut held.payload
+        && let Some(stream) = held.accepted.take()
     {
-        *connection = held.accepted.take().and_then(|stream| resources.release(stream));
+        arrival.ticket = resources.get(stream).and_then(|owned| owned.ticket.take());
+        arrival.connection = resources.release(stream);
     }
     if let Some(owned) = resources.get(resource) {
         owned.directions.abandon(tag.kind, result, held);
@@ -2461,7 +2475,8 @@ impl Driver {
         address: SocketAddr,
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<TcpListener>>, Refused<()>> {
-        let setup = |socket: Borrowed<'_>| set_up_listener(socket, options);
+        let first = self.resources.first_send();
+        let setup = |socket: Borrowed<'_>| set_up_listener(socket, options, first);
         let completion = self.bind_socket(SockAddrStorage::new(address), true, new_socket, setup)?;
         Ok(Operation::new(completion, bound))
     }
@@ -2550,7 +2565,8 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives the error of the
+    /// A refusal when the driver has no room for the operation, or [`Reason::Budget`] when the runtime has
+    /// no [socket memory](crate::runtime::Builder::socket_memory) for it. The future gives the error of the
     /// system, for example `ConnectionRefused` for a port with no listener, or `OutOfMemory` when
     /// each resource slot of the driver is in use.
     pub fn connect(
@@ -2558,8 +2574,9 @@ impl Driver {
         address: SocketAddr,
         options: TcpOptions,
     ) -> Result<Operation<'static, io::Result<TcpStream>>, Refused<()>> {
+        let first = self.resources.first_send();
         let completion = self.connect_socket(SockAddrStorage::new(address), new_socket, |socket| {
-            options.apply(socket)
+            set_up(socket, options, first)
         })?;
         Ok(Operation::new(completion, connected))
     }
@@ -2572,12 +2589,14 @@ impl Driver {
         make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
+        let ticket = self.resources.own_ticket().map_err(|reason| Refused::new(reason, ()))?;
         let tag = self.tag(None, Kind::Connect);
         let id = self.open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))?;
         let completion = self.completion(id, true);
         match self.socket(id, make(storage.ss_family, sys::SOCK_STREAM), sys::SOCK_STREAM, setup) {
             Err(error) => self.complete_now(id, errno(&error)),
-            Ok((_, fd)) => {
+            Ok((stream, fd)) => {
+                self.resources.slots[stream.index() as usize].ticket = ticket;
                 // SAFETY: the connect names the address in the resources of `id`, which the home
                 // keeps until its terminal event, and the socket, which `id` holds. The queue has
                 // room.
@@ -3274,9 +3293,15 @@ impl Driver {
     /// peer. A drop of the future asks for a cancel, and a connection that the accept took stays
     /// with the listener for the next accept.
     ///
+    /// The accept waits while the driver has no resource slot for the connection, and on a runtime also
+    /// while its accepted connections are at [their bound](crate::runtime::Startup::connections). The
+    /// clients then wait in the backlog of the system.
+    ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation.
+    /// A refusal when the driver has no room for the operation. The future gives an error of the system,
+    /// or `OutOfMemory` when epoll, kqueue or the port refuses the connection, which stays with the
+    /// listener.
     pub fn accept<'a>(
         &mut self,
         listener: &'a mut TcpListener,
@@ -3383,20 +3408,29 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal, with `fd`, that gives [`Reason::NotTcp`] for a descriptor that is not a
-    /// connected TCP socket, [`Reason::Resources`], or [`Reason::Register`].
+    /// connected TCP socket, [`Reason::Resources`], [`Reason::Register`], or [`Reason::Budget`] when the
+    /// runtime has no [socket memory](crate::runtime::Builder::socket_memory) for it.
     pub fn adopt_stream(&mut self, fd: Handle) -> Result<TcpStream, Refused<Handle>> {
         if !adoptable(&fd) {
             return Refused::err(Reason::NotTcp, fd);
         }
+        let ticket = match self.resources.own_ticket() {
+            Ok(ticket) => ticket,
+            Err(reason) => return Refused::err(reason, fd),
+        };
         let resource = cfg_select! {
             unix => self.adopt(fd, Medium::Stream),
             _ => self.resources.adopt_given(fd, Medium::Stream),
         }
         .map_err(|(reason, value)| Refused::new(reason, value))?;
-        // A raw descriptor carries no history of MSG_ZEROCOPY calls on its socket.
-        #[cfg(linux_kernel)]
         if let Some(socket) = self.resources.get(resource) {
-            socket.zero_copy = super::zero_copy::Socket::Unavailable;
+            // A raw descriptor carries no history of MSG_ZEROCOPY calls on its socket.
+            #[cfg(linux_kernel)]
+            {
+                socket.zero_copy = super::zero_copy::Socket::Unavailable;
+            }
+            Ticket::fit(ticket.as_ref(), socket.fd.as_ref());
+            socket.ticket = ticket;
         }
         Ok(TcpStream::new(resource))
     }
@@ -3405,7 +3439,8 @@ impl Driver {
     /// connection that this driver accepted to another driver, which takes it with
     /// [`Driver::adopt_stream`]. The stream must have no state: no operation runs or waits, and no
     /// bytes, error, report, or multishot receive stays from an earlier operation. A stream that
-    /// ran no operation, such as an accepted one, has none.
+    /// ran no operation, such as an accepted one, has none. The system then tunes the buffers of the
+    /// socket, other than those whose size the program set.
     ///
     /// # Errors
     ///
@@ -3424,6 +3459,10 @@ impl Driver {
                     && super::iocp::dissociate(borrow(fd)).is_err()
                 {
                     return Refused::err(Reason::Register, stream);
+                }
+                #[cfg(linux_kernel)]
+                if let (Some(ticket), Some(fd)) = (owned.ticket.take(), &owned.fd) {
+                    ticket.leave(borrow(fd));
                 }
                 None
             }
@@ -3522,10 +3561,11 @@ impl Driver {
             let (Some(resource), kind) = (tag.resource, tag.kind) else {
                 break 'usual;
             };
-            // A multishot receive pushes no entry of its own. macOS has no segmentation offload, so a
-            // send with a segment size ends at its start.
+            // An accept waits for the ticket of its connection, and a multishot receive pushes no entry of its
+            // own. macOS has no segmentation offload, so a send with a segment size ends at its start.
             if entries != 1
                 || kind.batch()
+                || kind == Kind::Accept
                 || self.multishot(kind)
                 || (cfg!(target_vendor = "apple") && kind == Kind::SendTo)
             {
@@ -4008,7 +4048,10 @@ impl Driver {
         {
             return None;
         }
-        send_slices(owned.number()?, owned.path(Kind::Vectored, false), slices)
+        let sent = send_slices(owned.number()?, owned.path(Kind::Vectored, false), slices)?;
+        #[cfg(linux_kernel)]
+        owned.moved(super::Half::Write, *sent.as_ref().unwrap_or(&0));
+        Some(sent)
     }
 
     /// The poll of the send of the record of `resource` ([`Driver::send_record`]): it takes the
@@ -4090,6 +4133,10 @@ impl Driver {
         let Some(slot) = self.shared.entries.get(id.index()) else {
             return true;
         };
+        if kind == Kind::Accept {
+            self.start_accept(id, resource, (fd, path, place));
+            return true;
+        }
         let directions = &mut owned.directions;
         let receive = kind.reads_socket();
         // Only a receive with no entry in the kernel waits: the next attend starts it again.
@@ -4097,30 +4144,8 @@ impl Driver {
         // A batch with no capacity has its result here too.
         let here = receive && (kind == Kind::RecvBatch || !directions.shelved.is_empty() || directions.ended.is_some());
         // The kept state is last in the directions and is large, so the start reads only its
-        // discriminant, and takes it only for an accept that gets its connection.
-        let connection = kind == Kind::Accept && matches!(directions.kept, Some(Kept::Connection { .. }));
-        let result = if connection {
-            if let Some(Kept::Connection { fd, peer, peer_len }) = directions.kept.take() {
-                match self.resources.accept(resource, fd) {
-                    Ok(stream) => slot.update(id, |held| {
-                        if let Some(held) = held {
-                            held.accepted = Some(stream);
-                            if let Some((kept, len)) = held.payload.peer() {
-                                (*kept, *len) = (peer, peer_len);
-                            }
-                        }
-                    }),
-                    // With no free resource slot, or no registration, the listener keeps the
-                    // connection, and this accept gives `OutOfMemory`.
-                    Err((_, fd)) => {
-                        if let Some(listener) = self.resources.get(resource) {
-                            listener.directions.keep_connection(fd, peer, peer_len);
-                        }
-                    }
-                }
-            }
-            Some(0)
-        } else if directions.kept.is_none() && directions.sent == Sent::Ok && !here {
+        // discriminant.
+        let result = if directions.kept.is_none() && directions.sent == Sent::Ok && !here {
             // Nothing kept and no failed send: the operation needs its submission.
             None
         } else {
@@ -4158,6 +4183,51 @@ impl Driver {
             return true;
         }
         self.submit_entry(id, kind, fd, path, place)
+    }
+
+    /// Starts the accept `id` of the listener `resource`: a connection that an earlier accept left comes
+    /// first. While its connection can have no slot or no ticket, the accept waits with no entry in the
+    /// kernel ([`Driver::follow`]), and the connections wait in the backlog of the system.
+    fn start_accept(&mut self, id: OpId, resource: Resource, (fd, path, place): (i32, Path, Option<u32>)) {
+        let resources = &mut self.resources;
+        if resources.free <= resources.reserved {
+            resources.short = true;
+        } else if let Some(arrival) = resources
+            .get(resource)
+            .and_then(|owned| owned.directions.take_connection())
+        {
+            if let Some(slot) = self.shared.entries.get(id.index()) {
+                slot.update(id, |held| {
+                    if let Some(held) = held {
+                        held.payload = Payload::Socket(arrival);
+                        resources.accept(resource, held);
+                    }
+                });
+            }
+            self.complete_now(id, 0);
+            return;
+        } else if self.submit_accept(id, fd, path, place) {
+            self.resources.reserved += 1;
+            return;
+        }
+        self.following.push(id);
+    }
+
+    /// Submits the accept `id` when its connection has a ticket, which the accept then holds. Gives `false`,
+    /// and changes nothing, while it has to wait.
+    pub(super) fn submit_accept(&mut self, id: OpId, fd: i32, path: Path, place: Option<u32>) -> bool {
+        if !self.room(1) {
+            return false;
+        }
+        let Poll::Ready(ticket) = self.resources.poll_ticket(&self.waker) else {
+            return false;
+        };
+        self.hold(id, |held| {
+            if let Payload::Socket(arrival) = &mut held.payload {
+                arrival.ticket = ticket;
+            }
+        });
+        self.submit_entry(id, Kind::Accept, fd, path, place)
     }
 
     /// Submits the operation `id` of `kind` on the descriptor `fd` by `path`, at `place` in the
@@ -4913,7 +4983,7 @@ pub(super) fn submission(held: &mut Held, kind: Kind, fd: i32, path: Path, group
             Sqe::recv_message_selected(fd, message.receive(ptr::null_mut(), slot_len), 0, group)
         }
         (Kind::SendTo, Payload::SendTo { message, datagram }, _) => Sqe::send_message(fd, message.send(datagram)),
-        (Kind::Accept, Payload::Socket { peer, peer_len, .. }, _) => {
+        (Kind::Accept, Payload::Socket(Arrival { peer, peer_len, .. }), _) => {
             Sqe::accept(fd, (&raw mut *peer).cast(), &raw mut *peer_len)
         }
         _ => Sqe::nop(),
@@ -5024,14 +5094,34 @@ const fn running(owned: &super::Owned) -> bool {
     owned.running > 0
 }
 
+/// Sets `options` on the new socket of a connect or a listener. `first` is the send buffer that its
+/// connections get when the options name none and the tickets pay for their buffers.
+pub(super) fn set_up(socket: Borrowed<'_>, options: TcpOptions, first: Option<u32>) -> io::Result<()> {
+    // A segment that fills the send buffer waits for the delayed acknowledgment of the peer, about 40 ms. On
+    // loopback, a segment has 64 KiB. Linux refuses a limit above 32 KiB, and such a buffer needs none.
+    #[cfg(linux_kernel)]
+    if let Some(size) = options.send_buffer.or(first) {
+        drop(option::set(socket, sys::IPPROTO_TCP, TCP_MAXSEG, &size));
+    }
+    #[cfg(not(linux_kernel))]
+    let _ = first;
+    let no_delay = options.no_delay.or(Some(true));
+    TcpOptions { no_delay, ..options }.apply(socket)?;
+    #[cfg(linux_kernel)]
+    if first.is_some() {
+        super::plan::prepare(socket);
+    }
+    Ok(())
+}
+
 /// Sets `options` on the new socket of a listener before its bind. On Linux and macOS, the listener
 /// reuses its address, so it binds again while connections of an earlier one wait in `TIME_WAIT`.
 /// On Windows, `SO_REUSEADDR` lets another socket take a bound port, so the listener does not set
 /// it, as the standard library does.
-fn set_up_listener(socket: Borrowed<'_>, options: TcpOptions) -> io::Result<()> {
+fn set_up_listener(socket: Borrowed<'_>, options: TcpOptions, first: Option<u32>) -> io::Result<()> {
     #[cfg(unix)]
     option::set(socket, sys::SOL_SOCKET, sys::SO_REUSEADDR, &1)?;
-    options.apply(socket)
+    set_up(socket, options, first)
 }
 
 /// A new nonblocking TCP socket that listens at the address `storage` of `len` bytes, with
@@ -5040,9 +5130,10 @@ fn set_up_listener(socket: Borrowed<'_>, options: TcpOptions) -> io::Result<()> 
 pub(super) fn listening(
     (storage, len): (SockAddrStorage, u32),
     options: TcpOptions,
+    first: Option<u32>,
 ) -> io::Result<(Handle, (SockAddrStorage, u32))> {
     let socket = new_socket(storage.ss_family, sys::SOCK_STREAM)?;
-    set_up_listener(borrow(&socket), options)?;
+    set_up_listener(borrow(&socket), options, first)?;
     bind_now(borrow(&socket), &storage, len, true)?;
     let local = local_address(borrow(&socket)).ok_or_else(io::Error::last_os_error)?;
     Ok((socket, local))

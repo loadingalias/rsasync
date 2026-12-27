@@ -21,7 +21,7 @@ use super::*;
 use crate::capacity::Budget;
 use crate::channel::oneshot;
 #[cfg(unix)]
-use crate::driver::plan::{Limit, RLIMIT_NOFILE, getrlimit};
+use crate::driver::plan::{Limit, RLIMIT_NOFILE, getrlimit, setrlimit};
 #[cfg(unix)]
 use crate::driver::tests::pipe;
 use crate::driver::tests::{Log, recorded, taken};
@@ -172,12 +172,6 @@ fn assert_no_new_thread(before: &[(String, String)]) {
     }
 }
 
-#[cfg(unix)]
-#[expect(unsafe_code, reason = "the C library of each target gives this function")]
-unsafe extern "C" {
-    fn setrlimit(resource: c_int, limit: *const Limit) -> c_int;
-}
-
 /// Runs `f` while a new descriptor of this process gets a number below `limit`.
 #[cfg(unix)]
 fn with_descriptor_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
@@ -307,7 +301,16 @@ fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
         .movable_workers(WORKERS - FAILED);
     #[cfg(not(feature = "movable"))]
     let builder = Runtime::builder().local_workers(WORKERS);
-    let failure = with_descriptor_limit(limit, || builder.build()).unwrap_err();
+    // The start raises the soft limit, so the hard one goes down too, for the life of this process.
+    let limit = Limit {
+        current: limit,
+        max: limit,
+    };
+    // SAFETY: `limit` is one readable `rlimit`.
+    #[expect(unsafe_code, reason = "the call names one valid `rlimit`")]
+    let lowered = unsafe { setrlimit(RLIMIT_NOFILE, &raw const limit) };
+    assert_eq!(lowered, 0);
+    let failure = builder.build().unwrap_err();
     assert_matches!(
         failure.cause(),
         Cause::Worker {
@@ -1029,6 +1032,32 @@ fn a_start_that_the_allocator_refuses_gives_allocation() {
     }
 }
 
+/// A service that expects 20,000 connections sets one number, and its worker has the slots, the tasks and the
+/// timers for them. The start refuses a number that the process cannot have: a service that accepts fewer
+/// leaves its clients in the backlog with no error.
+#[test]
+fn a_start_makes_room_for_the_connections_of_the_builder_or_refuses() {
+    let start = |connections| {
+        let connections = NonZeroU32::new(connections).unwrap();
+        Runtime::builder().local_workers(1).connections(connections).build()
+    };
+    let runtime = start(20_000).unwrap();
+    assert_eq!(runtime.report().connections(), 20_000);
+    let spawned = runtime.block_on(async {
+        let spawn = |_| spawn_local(crate::task::sleep(Duration::from_secs(3600)).ok()?).ok();
+        (0..20_000).map_while(spawn).count()
+    });
+    assert_eq!(spawned.unwrap(), 20_000);
+    let failure = start(u32::MAX).unwrap_err();
+    assert_matches!(
+        failure.cause(),
+        Cause::Plan(PlanError::TooManyConnections {
+            connections: u32::MAX,
+            ..
+        })
+    );
+}
+
 /// In a control group with 64 MiB of memory, the default budget refuses work before the kernel kills
 /// the process, and a start refuses a budget above the limit. The child of this test runs in the group.
 #[test]
@@ -1043,7 +1072,7 @@ fn the_default_budget_refuses_work_below_the_memory_limit_of_a_control_group() {
         let failure = Runtime::builder().budget(above).build().unwrap_err();
         assert_matches!(
             failure.cause(),
-            Cause::Plan(PlanError::BudgetAboveMemory { budget, memory: LIMIT }) if *budget == LIMIT + 1
+            Cause::Plan(PlanError::BudgetAboveMemory { budget, memory: LIMIT, .. }) if *budget == LIMIT + 1
         );
         let runtime = Runtime::builder().task_slots(4096).build().unwrap();
         // Without a refusal, the tasks write 256 MiB.
