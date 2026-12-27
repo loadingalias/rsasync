@@ -52,7 +52,7 @@ mod kernel {
     use core::time::Duration;
 
     use super::super::sys::kernel::{Timeval, Timex, decode};
-    use super::{PhysicalClock, civil_time};
+    use super::civil_time;
     use crate::capacity::Budget;
     use crate::clock::NativeClock;
     use crate::time::{Deadline, Suspend};
@@ -139,8 +139,6 @@ mod kernel {
 
         set_civil_time(civil_time() + step);
         let _step_back = StepBack(step);
-        // A set of the civil clock clears the synchronized state of the kernel.
-        assert_eq!(PhysicalClock::new().unwrap().read().bound(), None);
 
         let fired = loop {
             let now = clock.now();

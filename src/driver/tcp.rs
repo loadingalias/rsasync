@@ -2566,9 +2566,9 @@ impl Driver {
     /// # Errors
     ///
     /// A refusal when the driver has no room for the operation, or [`Reason::Budget`] when the runtime has
-    /// no [socket memory](crate::runtime::Builder::socket_memory) for it. The future gives the error of the
-    /// system, for example `ConnectionRefused` for a port with no listener, or `OutOfMemory` when
-    /// each resource slot of the driver is in use.
+    /// no socket memory (`Builder::socket_memory`) for it. The future gives the error of the system, for
+    /// example `ConnectionRefused` for a port with no listener, or `OutOfMemory` when each resource slot of
+    /// the driver is in use.
     pub fn connect(
         &mut self,
         address: SocketAddr,
@@ -3294,8 +3294,8 @@ impl Driver {
     /// with the listener for the next accept.
     ///
     /// The accept waits while the driver has no resource slot for the connection, and on a runtime also
-    /// while its accepted connections are at [their bound](crate::runtime::Startup::connections). The
-    /// clients then wait in the backlog of the system.
+    /// while its accepted connections are at their bound (`Startup::connections`). The clients then wait in
+    /// the backlog of the system.
     ///
     /// # Errors
     ///
@@ -3409,7 +3409,7 @@ impl Driver {
     ///
     /// A refusal, with `fd`, that gives [`Reason::NotTcp`] for a descriptor that is not a
     /// connected TCP socket, [`Reason::Resources`], [`Reason::Register`], or [`Reason::Budget`] when the
-    /// runtime has no [socket memory](crate::runtime::Builder::socket_memory) for it.
+    /// runtime has no socket memory (`Builder::socket_memory`) for it.
     pub fn adopt_stream(&mut self, fd: Handle) -> Result<TcpStream, Refused<Handle>> {
         if !adoptable(&fd) {
             return Refused::err(Reason::NotTcp, fd);

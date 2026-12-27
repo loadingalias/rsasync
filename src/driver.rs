@@ -546,9 +546,9 @@ impl Config {
 
     /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. An accept
     /// waits while none is free. Three quarters of the resources of all workers also bound the accepted
-    /// connections of a runtime ([`Startup::connections`](crate::runtime::Startup::connections)). On
-    /// Linux, each movable worker also adds this number of sockets to the readiness queue that the
-    /// movable workers share. A receive of a socket above that number is an operation of the driver.
+    /// connections of a runtime (`Startup::connections`). On Linux, each movable worker also adds this
+    /// number of sockets to the readiness queue that the movable workers share. A receive of a socket above
+    /// that number is an operation of the driver.
     #[must_use]
     pub const fn resources(self, resources: u32) -> Self {
         Self { resources, ..self }
@@ -1303,9 +1303,8 @@ pub enum Reason {
     /// state that its direction keeps to the budget of the owner of the thread, as each owner of a
     /// runtime charges its memory to the one budget of the runtime, and
     /// [`Driver::set_send_limits`] charges its queue. On Linux and macOS, the first file range or
-    /// record of a queue charges the list of them. On Linux, also the
-    /// [socket memory](crate::runtime::Builder::socket_memory) of the runtime refused a connect or an
-    /// adoption. A later operation can succeed.
+    /// record of a queue charges the list of them. On Linux, also the socket memory of the runtime
+    /// (`Builder::socket_memory`) refused a connect or an adoption. A later operation can succeed.
     Budget,
     /// Each child slot of the driver is in use ([`Config::children`]).
     Children,
