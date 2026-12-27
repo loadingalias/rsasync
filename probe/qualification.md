@@ -430,7 +430,9 @@ A client outside of the group offers 10,000 requests/s on 100 connections, first
 | `state` | 5,000 | Asks for a task that holds 64 KiB for 100 ms |
 
 A kill is the verdict, so one trial for each cell is enough. The kernel must kill no rsasync service.
-The client must get at least 90% of the replies that it gets alone. After each load, the charge returns to its first value.
+The client must get at least 90% of the replies that it gets alone, beside each load and after it.
+After each load, the charge returns to its first value. The group uses at most 144 MiB: the budget and the socket memory,
+each a quarter of the limit, and 16 MiB for the program.
 Then repeat all loads for 8 hours, with silent peers and with a child process for each request.
 The memory at idle can grow by at most 1 MiB for each hour, as the upper bound of its 95% interval.
 

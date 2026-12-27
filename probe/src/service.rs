@@ -1,7 +1,7 @@
 //! The service and the loads of the overload probe (`probe/overload.py`), on Linux.
 //!
 //! `probe service --mode local|movable --workers N --port P [--limit N] [--buffers BYTES] [--epoll]` is an
-//! echo with the default budget, as in the service guide. `--limit` sets the connections, the tasks and the
+//! echo with the default budget, as in the service guide. `--limit` sets the resources, the tasks and the
 //! timers of each owner in place of their defaults, `--buffers` the two socket buffers of each connection, and
 //! `--epoll` the backend that a container without io_uring gets. A connection that sends nothing for 10
 //! seconds closes. A request that starts with `S` gets its reply from a task with 64 KiB of state, which lives
@@ -38,12 +38,14 @@ type Error = Box<dyn core::error::Error + Send + Sync>;
 /// The longest silence of a peer.
 const IDLE: Duration = Duration::from_secs(10);
 
-/// Each refusal and each error of the service, with its count.
+/// Each refusal and each error of the service, with its count. The texts have no digits: a failed write tells its
+/// number of bytes, and one entry for each number would grow for hours.
 static ENDED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 fn count(error: &dyn Display) {
+    let text = error.to_string().replace(|digit: char| digit.is_ascii_digit(), "");
     let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
-    *ended.entry(error.to_string()).or_default() += 1;
+    *ended.entry(text).or_default() += 1;
 }
 
 /// The work of one request: it holds 64 KiB of state for 100 ms.
