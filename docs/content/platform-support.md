@@ -27,8 +27,8 @@ Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steeri
 
 ## Evidence today
 
-The code of 0.1.0 passed on each host, except on Windows 11 ARM64, which CI tests after each push.
-Each run used the pinned nightly and Rust 1.101.0, but on musl only the nightly.
+The code of 0.1.0 passed on each host.
+Each run used the pinned nightly and Rust 1.101.0, but on musl and Windows 11 ARM64 only the nightly.
 The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
 
 | Host | Run | Passed |
@@ -39,7 +39,7 @@ The counts exclude [tests with additional host requirements](#tests-that-need-a-
 | Linux ARM64, `6.1.0-59` (Debian 12) | `20261227T184346Z-62297` | 1,332 tests, 170 doctests |
 | macOS 27.2 ARM64 | Local | 670 tests, 164 doctests |
 | Windows Server 2025 x86_64 | `20261227T184344Z-62405` | 649 tests, 76 doctests |
-| Windows 11 ARM64 | [CI at `3b8ec59`](https://github.com/loadingalias/rsasync/actions/runs/52048958595/job/160935172116) | 642 tests, 75 doctests |
+| Windows 11 ARM64 | [CI at `befb51f`](https://github.com/loadingalias/rsasync/actions/runs/52174681427/job/161337749505) | 649 tests, 76 doctests |
 | WebAssembly in Wasmtime 51.0.0 | Local | 118 tests |
 
 ### Tests that need a host setup
