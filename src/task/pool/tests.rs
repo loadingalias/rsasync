@@ -111,7 +111,7 @@ fn idle_workers_steal_an_imbalanced_load_and_each_poll_runs_at_the_location_of_i
                         // A poll before the spawn stored the slot has no check.
                         let slot = own.load(Ordering::Relaxed);
                         if slot != u32::MAX {
-                            assert_eq!(pool.shared.location[slot as usize].load(Ordering::Relaxed), lane);
+                            assert_eq!(pool.shared.slots[slot].location.load(Ordering::Relaxed), lane);
                             lanes.lock().unwrap().push(lane);
                         }
                         spin(100);

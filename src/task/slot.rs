@@ -411,9 +411,8 @@ pub(super) fn generation(word: &AtomicU64) -> u64 {
 pub(super) fn start_live(word: &AtomicU64) {
     // Ordering: `Relaxed`: the spawn gives the waker of the new task, with its generation, to
     // other threads only after this change, through its own synchronization. The change is a
-    // read-modify-write, so it keeps the order of the word with each stale wake. The spawn then
-    // orders it before its second read-modify-write of the admission of the pool, which the close
-    // reads (`pool`).
+    // read-modify-write, so it keeps the order of the word with each stale wake. A fence of the spawn
+    // orders it before the second read of the admission of the pool (`pool`).
     word.fetch_or(SCHEDULED | LIVE, Ordering::Relaxed);
 }
 
@@ -422,8 +421,8 @@ pub(super) fn start_live(word: &AtomicU64) {
 /// generation, as `wake` does with a cancel. Gives `None` if the slot is free or the cancel was
 /// requested before, and else whether the task was idle: the caller then pushes its entry.
 pub(super) fn cancel_live(word: &AtomicU64) -> Option<bool> {
-    // Ordering: as in `wake`. The close reads the start of each task that it must see through the
-    // admission of the pool, which orders that start before the load of this change.
+    // Ordering: as in `wake`. The fences of the spawn and of the close order the start of each task that
+    // the close must see before the load of this change (`pool`).
     word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
         (word & (LIVE | CANCEL) == LIVE).then_some(word | signal(word) | CANCEL | CLOSING)
     })

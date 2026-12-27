@@ -57,7 +57,7 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
             let (pool, event) = (Arc::clone(&pool), Arc::clone(&event));
             let mut first_poll = Some(first_poll);
             poll_fn(move |cx| {
-                let location = pool.shared.location[0].load(Ordering::Relaxed);
+                let location = pool.shared.slots[0].location.load(Ordering::Relaxed);
                 assert_eq!(location, WORKER.with(Cell::get));
                 match first_poll.take() {
                     Some(first_poll) => {

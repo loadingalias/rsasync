@@ -97,10 +97,10 @@
 //!
 //! One word holds the closed bit and the count of the reserved slots. A spawn reserves a slot with
 //! one read-modify-write that refuses when the bit is set or each slot is reserved. It marks its
-//! slot live and then reads the word again with a read-modify-write: the close sets the bit with a
-//! read-modify-write and then cancels each live slot. So the close cancels a task that started
-//! before that second read, and a spawn that reads the bit cancels its own task. The end of a task
-//! gives its slot back. Each worker ends when the word holds the bit and no reserved slot.
+//! slot live, makes a `SeqCst` fence, and reads the word again. The close sets the bit with a
+//! read-modify-write, makes a `SeqCst` fence, and cancels each live slot. The two fences have one order,
+//! so the close sees the live slot, or the spawn reads the bit and cancels its own task. The end of a
+//! task gives its slot back. Each worker ends when the word holds the bit and no reserved slot.
 
 use alloc::boxed::Box;
 use core::alloc::AllocError;
@@ -121,7 +121,7 @@ use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 #[cfg(local_io)]
 use crate::clock::NativeClock;
-use crate::memory::{self, ArcMemory, items, room, try_uninit};
+use crate::memory::{self, ArcMemory, Groups, items, room, try_uninit};
 use crate::sync::atomic::{self, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, arc_size, park, park_for, thread, thread_waker, try_arc, unpark};
 
@@ -205,9 +205,10 @@ pub(super) fn wake_harvested(task: crate::driver::LocalTask) -> bool {
 /// A live task in its slot: its cell, which holds its waker.
 type Movable = Pin<Box<dyn Task + Send>>;
 
-/// What a spawn reserves before it takes its future: the two ends of the channel of the outcome, the
-/// charge of the task, and the memory of its cell and of its identity.
+/// What a spawn reserves before it takes its future: its slot, the two ends of the channel of the
+/// outcome, the charge of the task, and the memory of its cell and of its identity.
 type Reserved<F> = (
+    u32,
     (
         oneshot::Sender<Outcome<<F as Future>::Output>>,
         oneshot::Receiver<Outcome<<F as Future>::Output>>,
@@ -217,55 +218,77 @@ type Reserved<F> = (
     ArcMemory<MovableRef>,
 );
 
-mod cells {
-    use alloc::boxed::Box;
-    use core::alloc::AllocError;
+/// A value on a cache line of its own.
+#[repr(align(64))]
+struct Line<T>(T);
 
-    use super::Movable;
-    use crate::memory::items;
-    use crate::sync::UnsafeCell;
+mod slots {
+    use super::{END, Movable};
+    use crate::sync::{
+        UnsafeCell,
+        atomic::{AtomicU32, AtomicU64},
+    };
 
-    /// The task of each slot. The thread that holds a slot is its one accessor: the spawn, from its
-    /// pop of the free slot to its start, and the poller, from its poll start to its poll end or to
-    /// the end of the task. The slot word orders each change of holder: the start and the poll end
-    /// publish with `Release`, and the poll start reads with `Acquire`.
-    pub(super) struct Cells(Box<[UnsafeCell<Option<Movable>>]>);
+    /// A task slot. The alignment puts each on a cache line of its own, so the workers that poll two tasks
+    /// change two lines.
+    #[repr(align(64))]
+    pub(super) struct Slot {
+        /// The state of the task ([`slot`](crate::task::slot)).
+        pub(super) word: AtomicU64,
+        /// The next slot in a remote-ready list or in the free list.
+        pub(super) next: AtomicU32,
+        /// The worker that polls the task, or polled it last.
+        pub(super) location: AtomicU32,
+        /// The task. The thread that holds the slot is its one accessor: the spawn, from its take of
+        /// the free slot to its start, and the poller, from its poll start to its poll end or to the end
+        /// of the task. The slot word orders each change of holder: the start and the poll end publish
+        /// with `Release`, and the poll start reads with `Acquire`.
+        task: UnsafeCell<Option<Movable>>,
+    }
 
-    #[expect(unsafe_code, reason = "each cell has one accessor at a time, the holder of its slot")]
-    // SAFETY: a cell is accessed only through `take` and `put`, whose callers hold its slot, so no
-    // two threads access one cell at one time. Its value is `Send`.
-    unsafe impl Sync for Cells {}
+    #[expect(unsafe_code, reason = "the task has one accessor at a time, the holder of its slot")]
+    // SAFETY: the task is accessed only through `take` and `put`, whose callers hold the slot, so no
+    // two threads access it at one time. Its value is `Send`.
+    unsafe impl Sync for Slot {}
 
-    impl Cells {
-        pub(super) fn new(slots: u32) -> Result<Self, AllocError> {
-            Ok(Self(items(slots, |_| UnsafeCell::new(None))?))
+    impl Slot {
+        pub(super) fn new() -> Self {
+            Self {
+                word: AtomicU64::new(0),
+                next: AtomicU32::new(END),
+                location: AtomicU32::new(0),
+                task: UnsafeCell::new(None),
+            }
         }
 
-        /// Takes the task of `slot`.
+        /// Takes the task.
         ///
         /// # Safety
         ///
-        /// The caller holds `slot`.
-        #[expect(unsafe_code, reason = "the caller is the one accessor of the cell")]
-        pub(super) unsafe fn take(&self, slot: u32) -> Option<Movable> {
+        /// The caller holds the slot.
+        #[expect(unsafe_code, reason = "the caller is the one accessor of the task")]
+        pub(super) unsafe fn take(&self) -> Option<Movable> {
             // SAFETY: the caller holds the slot, so no other access runs.
-            self.0[slot as usize].with_mut(|cell| unsafe { (*cell).take() })
+            self.task.with_mut(|task| unsafe { (*task).take() })
         }
 
-        /// Puts `movable` in the cell of `slot`.
+        /// Puts `movable` in the slot.
         ///
         /// # Safety
         ///
-        /// The caller holds `slot`.
-        #[expect(unsafe_code, reason = "the caller is the one accessor of the cell")]
-        pub(super) unsafe fn put(&self, slot: u32, movable: Movable) {
+        /// The caller holds the slot.
+        #[expect(unsafe_code, reason = "the caller is the one accessor of the task")]
+        pub(super) unsafe fn put(&self, movable: Movable) {
             // SAFETY: as in `take`.
-            self.0[slot as usize].with_mut(|cell| unsafe { *cell = Some(movable) });
+            self.task.with_mut(|task| unsafe { *task = Some(movable) });
         }
     }
 }
 
+use slots::Slot;
+
 /// One worker of the pool.
+#[repr(align(64))]
 struct Lane {
     queue: Deque,
     /// The newest push since the last reversal, or `END`.
@@ -344,12 +367,9 @@ impl Lane {
 }
 
 /// The part of the pool that a waker keeps: what a wake changes.
+#[repr(align(64))]
 pub(super) struct Shared {
-    words: Box<[AtomicU64]>,
-    /// The next slot of each slot in a remote-ready list or in the free list.
-    next: Box<[AtomicU32]>,
-    /// The worker that polls the task of each slot, or polled it last.
-    location: Box<[AtomicU32]>,
+    slots: Groups<Slot>,
     lanes: Box<[Lane]>,
     /// The number of lanes.
     count: u32,
@@ -437,7 +457,7 @@ impl Shared {
                 });
             }
         });
-        if slot::wake(&self.words[slot as usize], generation, cancel) {
+        if slot::wake(&self.slots[slot].word, generation, cancel) {
             self.schedule(slot);
         }
     }
@@ -450,7 +470,7 @@ impl Shared {
             None => {
                 // Ordering: `Relaxed`: each worker is a valid place; the location only keeps the
                 // task near its last worker.
-                let lane = self.location[slot as usize].load(Ordering::Relaxed);
+                let lane = self.slots[slot].location.load(Ordering::Relaxed);
                 self.push_list(lane, slot, true);
                 self.balance();
             }
@@ -504,7 +524,7 @@ impl Shared {
         let mut head = target.remote.load(Ordering::Relaxed);
         loop {
             // Ordering: `Relaxed`: the release of the change of the head publishes the link.
-            self.next[slot as usize].store(head, Ordering::Relaxed);
+            self.slots[slot].next.store(head, Ordering::Relaxed);
             // Ordering: `AcqRel`: `Release` publishes the link and the slot word to the taker,
             // which swaps the head with `Acquire`. `Acquire` reads the release of that take.
             match target
@@ -549,8 +569,8 @@ impl Shared {
             // Acquire reads the published links. Producers can push the next group during this reversal.
             let mut head = lane.remote.swap(END, Ordering::AcqRel);
             while head != END {
-                let next = self.next[head as usize].load(Ordering::Relaxed);
-                self.next[head as usize].store(oldest, Ordering::Relaxed);
+                let next = self.slots[head].next.load(Ordering::Relaxed);
+                self.slots[head].next.store(oldest, Ordering::Relaxed);
                 oldest = head;
                 head = next;
             }
@@ -560,7 +580,7 @@ impl Shared {
                 break;
             }
             // A thief of this queue can run the slot as soon as the push publishes it.
-            let next = self.next[oldest as usize].load(Ordering::Relaxed);
+            let next = self.slots[oldest].next.load(Ordering::Relaxed);
             if queue.push(oldest).is_err() {
                 break;
             }
@@ -710,12 +730,14 @@ pub(crate) enum Look {
 /// The side of the pool that its workers and its spawns use.
 pub(crate) struct Pool {
     shared: Arc<Shared>,
-    cells: cells::Cells,
-    /// The free list: a slot in the low half, or `END`, and in the high half a tag that each change
-    /// of the head adds one to, so a head that came back is not the head that a pop read.
-    free: AtomicU64,
+    /// The list of the slots that tasks left: a slot in the low half, or `END`, and in the high half a tag
+    /// that each change of the head adds one to, so a head that came back is not the head that a pop
+    /// read.
+    free: Line<AtomicU64>,
+    /// The first of the slots that no task used yet. The memory of a slot comes at its first use.
+    fresh: AtomicU32,
     /// The closed bit and the count of the reserved slots.
-    admission: AtomicU64,
+    admission: Line<AtomicU64>,
     failed: AtomicU32,
     /// The tasks that a worker dropped because the close cancelled them.
     cancelled: AtomicU32,
@@ -759,20 +781,14 @@ impl Pool {
         super::gate::prepare();
         let lanes = u32::try_from(domains.len()).map_err(|_| Error::Allocation)?;
         assert!(lanes > 0 && slots > 0, "a pool has a worker and a slot");
-        let per_slot = size_of::<AtomicU64>() + 2 * size_of::<AtomicU32>();
-        let shared_size = (per_slot as u64)
+        let shared_size = (size_of::<Slot>() as u64)
             .saturating_mul(u64::from(slots))
             .saturating_add(
                 ((size_of::<Lane>() + deque::SIZE + size_of::<u32>()) as u64).saturating_mul(u64::from(lanes)),
             )
             .saturating_add(arc_size::<Shared>() as u64);
-        let cells = (size_of::<crate::sync::UnsafeCell<Option<Movable>>>() as u64).saturating_mul(u64::from(slots));
         let mut charge = budget
-            .reserve(
-                shared_size
-                    .saturating_add(cells)
-                    .saturating_add(size_of::<Self>() as u64),
-            )
+            .reserve(shared_size.saturating_add(size_of::<Self>() as u64))
             .map_err(Error::Budget)?;
         let shared_charge = charge
             .split(shared_size)
@@ -813,14 +829,8 @@ impl Pool {
                 group: group(lane),
             });
         }
-        let next = items(slots, |slot| {
-            AtomicU32::new(if slot + 1 == slots { END } else { slot + 1 })
-        })
-        .map_err(refused)?;
         let shared = try_arc(Shared {
-            words: items(slots, |_| AtomicU64::new(0)).map_err(refused)?,
-            next,
-            location: items(slots, |_| AtomicU32::new(0)).map_err(refused)?,
+            slots: Groups::new(slots).map_err(refused)?,
             lanes: built.into_boxed_slice(),
             count: lanes,
             order,
@@ -842,9 +852,9 @@ impl Pool {
         .map_err(refused)?;
         Ok(Self {
             shared,
-            cells: cells::Cells::new(slots).map_err(refused)?,
-            free: AtomicU64::new(0),
-            admission: AtomicU64::new(0),
+            free: Line(AtomicU64::new(u64::from(END))),
+            fresh: AtomicU32::new(0),
+            admission: Line(AtomicU64::new(0)),
             failed: AtomicU32::new(0),
             cancelled: AtomicU32::new(0),
             slots,
@@ -978,7 +988,7 @@ impl Pool {
     /// even when other work holds the entire budget.
     fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
         self.admit()?;
-        let slot = core::mem::DropGuard::new(self, Self::release);
+        let admitted = core::mem::DropGuard::new(self, Self::release);
         let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
         let outcome = charge
             .split(oneshot::size::<Outcome<F::Output>>() as u64)
@@ -986,8 +996,9 @@ impl Pool {
         let ends = oneshot::with_charge(outcome).map_err(|_| Reason::Allocation)?;
         let cell = try_uninit().map_err(|_| Reason::Allocation)?;
         let identity = try_uninit().map_err(|_| Reason::Allocation)?;
-        core::mem::DropGuard::dismiss(slot);
-        Ok((ends, charge, cell, identity))
+        let slot = self.pop_free().map_err(|_| Reason::Allocation)?;
+        core::mem::DropGuard::dismiss(admitted);
+        Ok((slot, ends, charge, cell, identity))
     }
 
     /// Spawns `future` in `pool`, from any thread: on the worker of this thread if it is one, else
@@ -1011,15 +1022,15 @@ impl Pool {
         let reserved = pool
             .ok_or(Reason::NoPool)
             .and_then(|pool| Ok((pool, pool.reserve::<F>()?)));
-        let (pool, ((sender, receiver), mut charge, cell, identity)) = match reserved {
+        let (pool, (slot, (sender, receiver), mut charge, cell, identity)) = match reserved {
             Ok(reserved) => reserved,
             Err(reason) => return SpawnRefused::err(reason, future),
         };
-        let slot = pool.pop_free();
         let identity_charge = charge
             .split(IDENTITY as u64)
             .expect("the charge of a task holds its identity");
-        let word = &pool.shared.words[slot as usize];
+        let held = &pool.shared.slots[slot];
+        let word = &held.word;
         let identity = memory::Arc::write(
             identity,
             MovableRef {
@@ -1033,9 +1044,9 @@ impl Pool {
         let task: Movable = TaskCell::write(cell, future, waker, sender, charge);
         #[expect(unsafe_code, reason = "the spawn holds the free slot that it popped")]
         // SAFETY: the slot was free, and this spawn popped it, so it is the one accessor of the
-        // cell until its start publishes the task.
+        // task until its start publishes it.
         unsafe {
-            pool.cells.put(slot, task);
+            held.put(task);
         }
         let lane = pool.shared.lane_of_thread();
         let claimed = lane.filter(|_| place == Place::Spread).and_then(|_| {
@@ -1050,16 +1061,16 @@ impl Pool {
             pool.shared.spread.fetch_add(1, Ordering::Relaxed) % pool.lanes()
         });
         // Ordering: `Relaxed`: the start below publishes it with the task.
-        pool.shared.location[slot as usize].store(target, Ordering::Relaxed);
+        held.location.store(target, Ordering::Relaxed);
         slot::start_live(word);
         hook!(spawn(crate::hook::TaskId {
             home: pool.shared.number,
             slot,
             generation: identity.generation
         }));
-        // Ordering: `AcqRel`: a close whose read-modify-write comes after this one reads the
-        // start above, and cancels the task. Else this read finds the closed bit.
-        if pool.admission.fetch_or(0, Ordering::AcqRel) & CLOSED != 0 {
+        // Ordering: `SeqCst`: the close reads the start above, or this read finds the closed bit.
+        atomic::fence(Ordering::SeqCst);
+        if pool.closed() {
             let _requested = slot::cancel_live(word);
         }
         match (claimed, lane) {
@@ -1088,9 +1099,12 @@ impl Pool {
     fn admit(&self) -> Result<(), Reason> {
         // Ordering: `AcqRel`: the admissions and the close have one order in this word. A closed word is
         // above each number of slots.
-        let admitted = self.admission.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
-            (word < u64::from(self.slots)).then_some(word + 1)
-        });
+        let admitted = self
+            .admission
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+                (word < u64::from(self.slots)).then_some(word + 1)
+            });
         match admitted {
             Ok(_) => Ok(()),
             Err(word) if word & CLOSED == 0 => Err(Reason::NoSlot),
@@ -1105,30 +1119,47 @@ impl Pool {
     /// Gives back a reserved slot. The last one after the close wakes each worker, which ends.
     fn release(&self) {
         // Ordering: `AcqRel`, as in `admit`.
-        if self.admission.fetch_sub(1, Ordering::AcqRel) == CLOSED | 1 {
+        if self.admission.0.fetch_sub(1, Ordering::AcqRel) == CLOSED | 1 {
             self.shared.wake_all();
         }
     }
 
-    /// Pops a free slot. Only a spawn that reserved a slot calls it, so the list holds one: each end
-    /// of a task pushes its slot before it gives its reservation back.
-    fn pop_free(&self) -> u32 {
+    /// Pops a free slot, or takes the next one that no task used yet, whose memory the allocator can
+    /// refuse. Only a spawn that reserved a slot calls it, so one is there: each end of a task pushes its
+    /// slot before it gives its reservation back.
+    fn pop_free(&self) -> Result<u32, AllocError> {
         // Ordering: `Acquire` reads the push of the head and of its link.
-        let mut head = self.free.load(Ordering::Acquire);
+        let mut head = self.free.0.load(Ordering::Acquire);
         loop {
             #[expect(clippy::cast_possible_truncation, reason = "the low half of the head is the slot")]
             let slot = head as u32;
-            assert!(slot != END, "the free list holds a slot for each reservation");
+            if slot == END {
+                // Ordering: `Relaxed`: the exchange gives each new slot to one spawn. Its `Release`
+                // publishes the memory to a close.
+                let fresh = self.fresh.load(Ordering::Relaxed);
+                if fresh < self.slots {
+                    self.shared.slots.reach(fresh, Slot::new).ok_or(AllocError)?;
+                    if (self.fresh)
+                        .compare_exchange(fresh, fresh + 1, Ordering::Release, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        return Ok(fresh);
+                    }
+                }
+                head = self.free.0.load(Ordering::Acquire);
+                continue;
+            }
             // Ordering: `Relaxed`: the `Acquire` of the head read the push of this link. A link
             // that another pop changed meanwhile fails the exchange, because the tag changed.
-            let next = self.shared.next[slot as usize].load(Ordering::Relaxed);
+            let next = self.shared.slots[slot].next.load(Ordering::Relaxed);
             let changed = (((head >> 32) + 1) << 32) | u64::from(next);
             // Ordering: `Acquire` on success reads the push of the next head.
             match self
                 .free
+                .0
                 .compare_exchange_weak(head, changed, Ordering::Acquire, Ordering::Acquire)
             {
-                Ok(_) => return slot,
+                Ok(_) => return Ok(slot),
                 Err(actual) => head = actual,
             }
         }
@@ -1137,16 +1168,17 @@ impl Pool {
     /// Pushes `slot` to the free list.
     fn push_free(&self, slot: u32) {
         // Ordering: `Relaxed`: the exchange below reads the latest head.
-        let mut head = self.free.load(Ordering::Relaxed);
+        let mut head = self.free.0.load(Ordering::Relaxed);
         loop {
             #[expect(clippy::cast_possible_truncation, reason = "the low half of the head is the slot")]
             let next = head as u32;
             // Ordering: `Relaxed`: the release of the exchange publishes it.
-            self.shared.next[slot as usize].store(next, Ordering::Relaxed);
+            self.shared.slots[slot].next.store(next, Ordering::Relaxed);
             let changed = (((head >> 32) + 1) << 32) | u64::from(slot);
             // Ordering: `Release` publishes the link and the end of the task to the next pop.
             match self
                 .free
+                .0
                 .compare_exchange_weak(head, changed, Ordering::Release, Ordering::Relaxed)
             {
                 Ok(_) => return,
@@ -1158,14 +1190,16 @@ impl Pool {
     /// Closes the pool: each spawn refuses from now, and each live task is cancelled. The workers
     /// end when the last task ends.
     pub(crate) fn close(&self) {
-        // Ordering: `AcqRel`: see the admission in the module documentation.
-        let before = self.admission.fetch_or(CLOSED, Ordering::AcqRel);
+        // Ordering: `AcqRel`, as in `admit`. The fence comes before each read of a slot (module docs).
+        let before = self.admission.0.fetch_or(CLOSED, Ordering::AcqRel);
+        atomic::fence(Ordering::SeqCst);
         if before == CLOSED {
             return;
         }
         if before != 0 {
-            for slot in 0..self.slots {
-                if slot::cancel_live(&self.shared.words[slot as usize]) == Some(true) {
+            // Ordering: `Acquire` reads the memory of each slot.
+            for slot in 0..self.fresh.load(Ordering::Acquire) {
+                if slot::cancel_live(&self.shared.slots[slot].word) == Some(true) {
                     self.shared.schedule(slot);
                 }
             }
@@ -1233,13 +1267,13 @@ impl Pool {
 
     /// Read the close that stops admission and wakes the monitor.
     pub(crate) fn closed(&self) -> bool {
-        self.admission.load(Ordering::Acquire) & CLOSED != 0
+        self.admission.0.load(Ordering::Acquire) & CLOSED != 0
     }
 
     /// Whether the pool closed and no task remains.
     fn ended(&self) -> bool {
         // Ordering: `Acquire` reads the release of the end of the last task.
-        self.admission.load(Ordering::Acquire) == CLOSED
+        self.admission.0.load(Ordering::Acquire) == CLOSED
     }
 
     /// Whether the queue or the list of worker `lane` holds a task: its root future then turns with
@@ -1483,7 +1517,8 @@ impl Pool {
         #[cfg(replay_io)]
         crate::replay::step();
         let shared = &*self.shared;
-        let word = &shared.words[slot as usize];
+        let held = &shared.slots[slot];
+        let word = &held.word;
         let cancel = slot::poll_start(word);
         hook!(let id = TaskId {
             home: shared.number,
@@ -1492,16 +1527,13 @@ impl Pool {
         });
         // Ordering: `Relaxed`: the poll start read the release of the end of the last poll, or of
         // the spawn, which stored the location before it.
-        hook!(transfer(
-            id,
-            shared.location[slot as usize].load(Ordering::Relaxed) != lane
-        ));
+        hook!(transfer(id, held.location.load(Ordering::Relaxed) != lane));
         // Ordering: `Relaxed`: a wake reads it as a hint, and this thread reads its own store.
-        shared.location[slot as usize].store(lane, Ordering::Relaxed);
+        held.location.store(lane, Ordering::Relaxed);
         #[expect(unsafe_code, reason = "the poll start made this worker the holder of the slot")]
         // SAFETY: this worker took the one queue entry of the slot, and its poll start made it the
-        // poller, so it is the one accessor of the cell until the poll ends.
-        let mut movable = unsafe { self.cells.take(slot) }.expect("a scheduled slot holds its task");
+        // poller, so it is the one accessor of the task until the poll ends.
+        let mut movable = unsafe { held.take() }.expect("a scheduled slot holds its task");
         if cancel {
             if slot::closing(word) {
                 // Ordering: `Relaxed`: a count, which the join of the worker publishes.
@@ -1519,7 +1551,7 @@ impl Pool {
                 #[expect(unsafe_code, reason = "the poll end has not come, so this worker holds the slot")]
                 // SAFETY: as above. The put comes before the poll end, which publishes it.
                 unsafe {
-                    self.cells.put(slot, movable);
+                    held.put(movable);
                 }
                 if slot::poll_end(word) {
                     shared.queue(lane, slot);
@@ -1540,7 +1572,7 @@ impl Pool {
     /// Ends the task in `slot`: frees its storage, its charge, and its slot, and then shows its
     /// `outcome` to its join handle.
     fn finish(&self, slot: u32, movable: Movable, outcome: Option<Staged>) {
-        slot::end(&self.shared.words[slot as usize]);
+        slot::end(&self.shared.slots[slot].word);
         discard(movable);
         // The slot is free before its reservation is, so each reservation finds a free slot.
         self.push_free(slot);
