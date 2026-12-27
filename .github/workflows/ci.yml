@@ -53,8 +53,11 @@ jobs:
           set -euo pipefail
           sum() { cat "$@" | sha256sum | cut -c1-16; }
           toolchain=$(sum rust-toolchain.toml)
+          stable=$(sed -nE 's/^rust-version = "([^"]+)"/\1/p' Cargo.toml)
+          test -n "$stable"
           {
-            echo "tooling=tooling-$RUNNER_ARCH-$(sum rust-toolchain.toml .config/nextest.toml)"
+            echo "stable=$stable"
+            echo "tooling=tooling-$RUNNER_ARCH-$(sum rust-toolchain.toml .config/nextest.toml)-$stable"
             echo "build=build-$RUNNER_ARCH-$toolchain-$(sum Cargo.lock)"
             echo "build-prefix=build-$RUNNER_ARCH-$toolchain-"
           } >> "$GITHUB_OUTPUT"
@@ -84,16 +87,21 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
 
       # rustup as `machine install` installs it, the toolchain of
-      # rust-toolchain.toml, and cargo-nextest at the version of
-      # .config/nextest.toml from its crates.io source with --locked.
+      # rust-toolchain.toml, the stable release of `rust-version`, and
+      # cargo-nextest at the version of .config/nextest.toml from its crates.io
+      # source with --locked.
       - name: Install Rust and cargo-nextest
         if: steps.tooling.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          STABLE: ${{ steps.keys.outputs.stable }}
         run: |
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
             sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
           rustup toolchain install
+          rustup toolchain install "$STABLE" --profile minimal \
+            --target x86_64-apple-darwin,x86_64-pc-windows-msvc
           version=$(sed -nE 's/^nextest-version = \{ required = "([^"]+)".*/\1/p' .config/nextest.toml)
           test -n "$version"
           # A separate Cargo home keeps the sources of cargo-nextest out of the build cache.
@@ -114,6 +122,15 @@ jobs:
       - name: cargo xtask check
         shell: bash
         run: cargo xtask check
+
+      # The borrow checker of the pinned nightly accepts code that stable Rust refuses.
+      - name: Check the published crates with stable Rust
+        shell: bash
+        env:
+          STABLE: ${{ steps.keys.outputs.stable }}
+        run: |
+          cargo "+$STABLE" check --locked -p rstypes -p rssocket -p rsasync --all-features \
+            --target x86_64-unknown-linux-gnu --target x86_64-apple-darwin --target x86_64-pc-windows-msvc
 
       - name: Check the Intel macOS build
         run: cargo xtask check --target x86_64-apple-darwin

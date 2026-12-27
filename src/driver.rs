@@ -153,7 +153,9 @@ use rssocket::SockAddrStorage;
 
 use crate::buffer::{Arm, Backing, Buffer as _, BufferMut as _, Lease, LocalPool, WriteLoan};
 use crate::capacity::Acquirer;
-use crate::memory::{items, put, room};
+#[cfg(linux_kernel)]
+use crate::memory::try_uninit;
+use crate::memory::{items, put, room, try_box};
 use crate::sync::{Arc, atomic::AtomicBool, try_arc};
 use crate::table::{
     CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
@@ -181,6 +183,8 @@ pub use polled::Polling;
 pub use process::{Child, ChildOptions, ChildPipe, End, SignalChildError, Tree, Wait};
 #[cfg(unix)]
 pub use range::FileRange;
+#[cfg(all(unix, movable_io))]
+pub(crate) use range::RangeFile;
 #[cfg(unix)]
 pub use readiness::Readiness;
 pub use signal::{Escalation, Recv, Signal, SignalError, SignalStream};
@@ -844,7 +848,7 @@ pub(crate) enum Payload {
     /// and the lease of a write command.
     #[cfg(unix)]
     Descriptor {
-        _fd: alloc::sync::Arc<OwnedFd>,
+        _fd: crate::memory::Arc<OwnedFd>,
         lease: Option<Lease>,
     },
     /// What the drain of the send queue of a movable stream sends now, and that queue. The end of
@@ -2335,7 +2339,7 @@ impl Selected {
                     return budget.reserve(amount).ok();
                 };
                 if units.is_none() {
-                    *units = Some(Box::into_pin(Box::try_new(budget.acquirer()).ok()?));
+                    *units = Some(Box::into_pin(try_box(budget.acquirer()).ok()?));
                 }
                 let cx = &mut Context::from_waker(waker);
                 match units.as_mut()?.as_mut().poll_acquire(cx, amount) {
@@ -2990,7 +2994,7 @@ impl Driver {
         }
         #[cfg(linux_kernel)]
         if self.control.is_none() && self.report.probed().contains(Feature::IncrementalBufferRings) {
-            let regions = Box::<StreamRegions>::try_new_uninit().map_err(out_of_memory)?;
+            let regions = try_uninit().map_err(out_of_memory)?;
             let (buffers, shelf) = Selected::new(&mut self.queue, streams, Shot::Single, crate::uring::REGIONS)?;
             if let Err(error) = self.provide(whole) {
                 drop(self.queue.release(buffers.ring));

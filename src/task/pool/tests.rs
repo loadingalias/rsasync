@@ -1,6 +1,5 @@
 //! The movable pool on a runtime: refusals, steals and locations, and the outcomes of its tasks.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::future::{pending, poll_fn};
@@ -17,6 +16,7 @@ use crate::buffer::Backing;
 use crate::capacity::Budget;
 use crate::driver::{Backend, Config, TcpOptions};
 use crate::runtime::{Outcome, Runtime};
+use crate::sync::Arc;
 use crate::task::{JoinError, JoinHandle, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
 
 /// The pool of this thread: a worker of a runtime with movable workers.

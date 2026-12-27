@@ -50,7 +50,7 @@ use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
 use core::slice::{self, SliceIndex};
 
-use crate::sync::Arc;
+use crate::memory::Arc;
 
 /// Bytes whose address stays the same when the value that owns them moves.
 ///
@@ -369,7 +369,7 @@ impl Backing {
     #[must_use]
     pub const fn lease_layout(&self) -> Option<Layout> {
         match self.release.0 {
-            Hook::Vec | Hook::Caller { .. } => Some(const { crate::sync::arc_layout::<Self>() }),
+            Hook::Vec | Hook::Caller { .. } => Some(Arc::<Self>::LAYOUT),
             Hook::Shared(_) => None,
         }
     }
@@ -697,10 +697,8 @@ pub struct Lease {
 enum Owner {
     /// A backing or a pool slot, which the last lease, view, or tail releases or returns.
     Shared(Shared),
-    /// An owner from [`Lease::from_owner`], which the last lease or view drops. Its count is a
-    /// standard `Arc` in each form, because the loom `Arc` cannot hold a trait object. The count
-    /// only drops the owner.
-    Foreign(alloc::sync::Arc<dyn ForeignBytes>),
+    /// An owner from [`Lease::from_owner`], which the last lease or view drops.
+    Foreign(Arc<dyn ForeignBytes>),
     /// A static region, which nothing releases.
     Static,
 }
@@ -777,19 +775,21 @@ impl Lease {
     /// assert_eq!(value.allocation_size(), capacity);
     /// # Ok::<(), core::alloc::AllocError>(())
     /// ```
+    #[expect(unsafe_code, reason = "the coercion keeps the pointer")]
     pub fn from_owner<T>(owner: T, allocation_size: usize) -> Result<Self, core::alloc::AllocError>
     where
         T: AsRef<[u8]> + Send + Sync + 'static,
     {
         // The one allocation, whose layout `owner_layout` gives.
-        let foreign = alloc::sync::Arc::try_new(Foreign { allocation_size, owner })?;
+        let foreign = Arc::try_new(Foreign { allocation_size, owner })?;
         // The owner is at its final address: the `Arc` does not move it, and only its last drop
         // borrows it mutably. Thus `as_ref` runs one time, here, and the lease keeps its address.
         let bytes = foreign.owner.as_ref();
         Ok(Self {
             ptr: NonNull::from(bytes).cast(),
             len: bytes.len(),
-            owner: Owner::Foreign(foreign),
+            // SAFETY: the closure gives its argument back.
+            owner: Owner::Foreign(unsafe { Arc::coerce::<dyn ForeignBytes>(foreign, |foreign| foreign) }),
         })
     }
 
@@ -830,7 +830,7 @@ impl Lease {
     /// ```
     #[must_use]
     pub const fn owner_layout<T>() -> Layout {
-        const { crate::sync::arc_layout::<Foreign<T>>() }
+        Arc::<Foreign<T>>::LAYOUT
     }
 }
 

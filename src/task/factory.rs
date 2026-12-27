@@ -31,6 +31,7 @@ use super::slot::Shared;
 use super::{JoinError, JoinHandle, Outcome, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot;
+use crate::memory::{self, try_uninit};
 use crate::sync::{
     Arc, arc_size,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -102,7 +103,7 @@ impl Placer {
         // A refusal of the allocator frees each part that it allocated, and ends its charge.
         let allocated = (|| -> Result<_, AllocError> {
             let (sender, receiver) = oneshot::with_charge(outcome)?;
-            let remote = alloc::sync::Arc::try_new(Remote {
+            let remote = memory::Arc::try_new(Remote {
                 shared: Arc::clone(&self.shared),
                 requested: AtomicBool::new(false),
                 slot: AtomicU32::new(UNPLACED),
@@ -110,7 +111,7 @@ impl Placer {
                 _charge: remote_charge,
             })?;
             let memory = TaskMemory::<F>::try_new()?;
-            Ok((sender, receiver, remote, memory, Box::<Spawn<Fa, F>>::try_new_uninit()?))
+            Ok((sender, receiver, remote, memory, try_uninit::<Spawn<Fa, F>>()?))
         })();
         let Ok((sender, receiver, remote, memory, spawn)) = allocated else {
             return SpawnRefused::err(Reason::Allocation, factory);
@@ -127,7 +128,7 @@ impl Placer {
                 sender: Some(sender),
                 charge: Some(charge),
                 memory: Some(memory),
-                remote: alloc::sync::Arc::clone(&remote),
+                remote: memory::Arc::clone(&remote),
                 reserved: true,
                 _charge: job_charge,
             },
@@ -174,7 +175,7 @@ struct Spawn<Fa, F: Future> {
     sender: Option<oneshot::Sender<Outcome<F::Output>>>,
     charge: Option<Permit>,
     memory: Option<TaskMemory<F>>,
-    remote: alloc::sync::Arc<Remote>,
+    remote: memory::Arc<Remote>,
     /// The job holds the reservation of a slot, which its drop gives back.
     reserved: bool,
     /// The charge of the box of this job.

@@ -16,7 +16,6 @@
 //! `POLLOUT` for `EVFILT_WRITE`, [`EXITED`] for `EVFILT_PROC`, and [`ELAPSED`] for `EVFILT_TIMER`. The declarations agree with `sys/event.h` and
 //! `sys/_types/_timespec.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
 
-use alloc::sync::Arc;
 use core::ffi::{c_int, c_long, c_uint};
 use core::mem::{offset_of, size_of};
 use core::ptr;
@@ -27,6 +26,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, 
 use super::sys::{F_SETFD, FD_CLOEXEC, fcntl};
 use super::{DEADLINE, ELAPSED, EXITED, POLLIN, POLLOUT, WAKE};
 use crate::driver::{Half, out_of_memory};
+use crate::memory::Arc;
 use crate::time::Suspend;
 
 /// The kqueue of a poller. A clone refers to the same kqueue.

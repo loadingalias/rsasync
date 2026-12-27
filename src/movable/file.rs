@@ -61,7 +61,10 @@ impl File {
     #[cfg(unix)]
     pub fn range(&self, range: core::ops::Range<u64>) -> io::Result<driver::FileRange> {
         match &self.0 {
-            Target::Plain(file, None) => Ok(driver::FileRange::new(file.clone(), range)),
+            Target::Plain(file, None) => {
+                let file = driver::RangeFile::Movable(file.clone());
+                Ok(driver::FileRange::of(file, range))
+            }
             _ => Err(io::ErrorKind::Unsupported.into()),
         }
     }

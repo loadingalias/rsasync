@@ -7,7 +7,6 @@
 #![expect(unsafe_code, reason = "a command names the memory that the device reads or writes")]
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use std::fs::{self, File};
@@ -20,7 +19,7 @@ use super::polled::has_poll_queue;
 use super::{Completion, Device, Driver, Feature, Held, Operation, Payload, Reason, Refused, WriteMode, out_of_memory};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::ioctl::{Request, ioctl};
-use crate::memory::put;
+use crate::memory::{Arc, put};
 use crate::uring::NvmeCommand;
 
 /// `NVME_IOCTL_ID`, `NVME_IOCTL_ADMIN64_CMD`, and `NVME_IOCTL_IO64_CMD`.

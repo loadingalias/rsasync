@@ -40,7 +40,7 @@ use super::{
 };
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
-use crate::memory::put;
+use crate::memory::{put, try_box};
 #[cfg(local_io)]
 use crate::sync::Arc;
 #[cfg(linux_kernel)]
@@ -877,7 +877,7 @@ impl SendQueue {
     /// A queue of `limits`, with the memory that `charge` holds. `None` when the allocator refuses.
     fn new(limits: SendLimits, charge: Permit, #[cfg(unix)] budget: &Budget) -> Option<Box<Self>> {
         let regions = usize::from(limits.regions.get());
-        Box::try_new(Self {
+        try_box(Self {
             waiting: Regions::try_with_capacity(regions)?,
             spare: Regions::try_with_capacity(regions)?,
             #[cfg(unix)]

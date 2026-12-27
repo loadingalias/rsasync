@@ -7,15 +7,6 @@
 //! Run it on Linux or macOS with `cargo run -p process_supervision`. It prints one line for each outcome. It
 //! sends the interrupt to itself with `kill -s INT`, as Ctrl-C at a terminal does.
 
-// `core::future::join!` polls several futures in one task, on the targets of the runtime.
-#![cfg_attr(
-    all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    feature(future_join)
-)]
-
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")

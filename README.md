@@ -17,7 +17,7 @@ A refused spawn returns the future or factory.
 
 ## Run both kinds of task
 
-Use the [pinned nightly](rust-toolchain.toml) and four available CPUs on a [supported host](docs/content/platform-support.md#native-operations).
+Use four available CPUs on a [supported host](docs/content/platform-support.md#native-operations).
 Run the [mixed-mode example](examples/mixed_mode/src/journey.rs) from the repository root.
 
 ```sh
@@ -29,15 +29,14 @@ On Linux or macOS with one CPU, use the [driver example](docs/content/driver-onl
 
 ## Add it to your project
 
-1. Pin the `channel` of [`rust-toolchain.toml`](rust-toolchain.toml) in your project. The crate uses [unstable features](docs/content/unstable-features.md) of this nightly.
-2. Add the crate:
+1. Add the crate. It needs stable Rust 1.101 or later.
 
    ```sh
    cargo add rsasync
    ```
 
-3. [Write a TCP service](docs/content/service.md), or [port a Tokio application](docs/content/tokio-port.md).
-4. [Test your application](docs/content/testing.md) with simulated time and a simulated network. A failure comes back from its seed.
+2. [Write a TCP service](docs/content/service.md), or [port a Tokio application](docs/content/tokio-port.md).
+3. [Test your application](docs/content/testing.md) with simulated time and a simulated network. A failure comes back from its seed.
 
 Each minor version before 1.0 can change the API. Applications supply HTTP and handle TLS handshakes.
 

@@ -20,7 +20,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::cmp::Reverse;
-use core::future::{Future, join, poll_fn};
+use core::future::{Future, poll_fn};
 use core::net::SocketAddr;
 use core::task::{Poll, Waker};
 use core::time::Duration;
@@ -33,7 +33,7 @@ use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rsasync::driver::{Backend, Config, TcpOptions};
 use rsasync::local::{ReadHalf, TcpStream, WriteHalf};
 use rsasync::runtime::{ChaCha20Rng, Placement, Runtime, Selection, WorkerId};
-use rsasync::task;
+use rsasync::task::{self, join};
 
 use crate::histogram::Histogram;
 use crate::value;
@@ -525,11 +525,8 @@ impl Connection {
             let waiting = RefCell::new(VecDeque::new());
             let result = {
                 let (read, write) = stream.split();
-                let (sent, received) = join!(
-                    self.send(write, &mut generator, &waiting, &mut at),
-                    self.receive(read, &waiting),
-                )
-                .await;
+                let send = self.send(write, &mut generator, &waiting, &mut at);
+                let (sent, received) = join(send, self.receive(read, &waiting)).await;
                 sent.and(received)
             };
             if let Ok(close) = stream.close() {

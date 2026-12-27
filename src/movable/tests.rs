@@ -336,8 +336,8 @@ fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: B
 
     struct Waiter(mpsc::Sender<()>, Duration);
 
-    impl alloc::task::Wake for Waiter {
-        fn wake(self: Arc<Self>) {
+    impl crate::memory::Wake for Waiter {
+        fn wake(&self) {
             self.0.send(()).unwrap();
         }
     }
@@ -2330,9 +2330,6 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
             let home = thread::current().id();
             let mut command = child(backend, CASE, "exit");
             command.stdin(Stdio::piped());
-            // The parent end of a pipe of Windows must be open for overlapped I/O.
-            #[cfg(target_os = "windows")]
-            std::os::windows::process::CommandExt::async_pipes(&mut command, true);
             let started = command.spawn().unwrap();
             let mut adopted = Child::adopt(started, ChildOptions::new()).unwrap();
             let stdin = adopted.stdin.take().unwrap().unwrap();

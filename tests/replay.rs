@@ -1,5 +1,8 @@
 //! The replay of `rsasync::replay` as a test of an application uses it.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+// The compiler proves a future `Send` only to a depth of 128. A handle that takes too much of it fails this build,
+// before it fails the build of a user.
+#![recursion_limit = "48"]
 
 use core::fmt::Write as _;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

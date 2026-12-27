@@ -18,7 +18,6 @@
 //! from its start. The owner of `block_on` makes its driver at the first operation that needs a
 //! home, and its home gets its ring then (`slot`).
 
-use alloc::rc::Rc;
 use core::future::Future;
 use core::pin::{Pin, pin};
 use std::io;
@@ -30,6 +29,7 @@ use crate::buffer::LocalPool;
 use crate::capacity::Budget;
 use crate::clock::{NativeClock, Until};
 use crate::driver::{self, Config, Driver};
+use crate::memory::Rc;
 use crate::runtime::Active;
 use crate::sync::{Arc, thread};
 use crate::time::TimeError;

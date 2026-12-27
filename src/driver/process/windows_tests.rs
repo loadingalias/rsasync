@@ -38,10 +38,9 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 const PROCESS_TERMINATE: u32 = 0x1;
 const TH32CS_SNAPTHREAD: u32 = 4;
 const WAIT_OBJECT_0: u32 = 0;
-/// `CREATE_SUSPENDED` (`winbase.h`), `THREAD_SUSPEND_RESUME`, and
+/// `IDLE_PRIORITY_CLASS` (`winbase.h`), a creation flag that a process can read later, and
 /// `PROCESS_QUERY_LIMITED_INFORMATION` (`winnt.h`).
-const CREATE_SUSPENDED: u32 = 0x4;
-const THREAD_SUSPEND_RESUME: u32 = 0x2;
+const IDLE_PRIORITY_CLASS: u32 = 0x40;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 /// `JobObjectExtendedLimitInformation` of `JOBOBJECTINFOCLASS`, and `JOB_OBJECT_LIMIT_JOB_MEMORY`
 /// (`winnt.h`).
@@ -95,7 +94,7 @@ unsafe extern "system" {
     fn TerminateProcess(process: Handle, code: u32) -> i32;
     fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
     fn AllocConsole() -> i32;
-    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    fn GetPriorityClass(process: Handle) -> u32;
     fn SetInformationJobObject(job: Handle, class: u32, information: *const ExtendedLimits, length: u32) -> i32;
     fn QueryInformationJobObject(
         job: Handle,
@@ -104,8 +103,6 @@ unsafe extern "system" {
         length: u32,
         returned: *mut u32,
     ) -> i32;
-    fn OpenThread(access: u32, inherit: i32, thread: u32) -> Handle;
-    fn ResumeThread(thread: Handle) -> u32;
 }
 
 /// Runs the role of this process when it is a child of a test, and then ends the process.
@@ -215,14 +212,9 @@ fn spawn(driver: &mut Driver, command: Command, options: ChildOptions) -> Child 
         .expect("the test host starts the command")
 }
 
-/// The count of the threads of this process.
-fn threads() -> usize {
-    threads_of(std::process::id()).len()
-}
-
-/// The threads of the process `pid`.
+/// The threads of this process.
 #[expect(unsafe_code, reason = "the calls write only the entry that they get")]
-fn threads_of(pid: u32) -> Vec<u32> {
+fn threads() -> Vec<u32> {
     // SAFETY: the call names no memory, and gives a new handle.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     assert!(snapshot.addr() != usize::MAX, "the snapshot of the threads");
@@ -236,7 +228,7 @@ fn threads_of(pid: u32) -> Vec<u32> {
     // SAFETY: the entry has its size, and the calls write only it.
     let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
     while more {
-        if entry.owner == pid {
+        if entry.owner == std::process::id() {
             found.push(entry.thread);
         }
         // SAFETY: as above.
@@ -247,13 +239,10 @@ fn threads_of(pid: u32) -> Vec<u32> {
 
 /// Starts `command` as a caller with a spawn path of its own does: suspended, then in a new Job
 /// Object with a memory limit, then resumed. Gives the child and the job.
-#[expect(
-    unsafe_code,
-    reason = "the calls take open handles and read only the structure that they get"
-)]
+#[expect(unsafe_code, reason = "the call reads only the structure that it gets")]
 fn start_in_job(mut command: Command) -> (std::process::Child, OwnedHandle) {
     let child = command
-        .creation_flags(CREATE_SUSPENDED)
+        .creation_flags(super::sys::CREATE_SUSPENDED)
         .spawn()
         .expect("the test host starts the child");
     let job = super::sys::job().expect("the test host makes a job");
@@ -262,23 +251,10 @@ fn start_in_job(mut command: Command) -> (std::process::Child, OwnedHandle) {
         job_memory: JOB_MEMORY,
         ..ExtendedLimits::default()
     };
-    let first = threads_of(child.id());
-    assert_eq!(first.len(), 1, "a suspended child has its first thread");
-    // SAFETY: the handles are open, the call reads the 144 bytes of `limits`, and `OpenThread`
-    // gives a new handle, which nothing else owns, or null.
-    unsafe {
-        assert!(SetInformationJobObject(job.as_raw_handle(), EXTENDED_LIMITS, &raw const limits, 144) != 0);
-        let joined = AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle());
-        assert!(
-            joined != 0,
-            "the child joins the job: {}",
-            std::io::Error::last_os_error()
-        );
-        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, first[0]);
-        assert!(!thread.is_null(), "the first thread opens");
-        let thread = OwnedHandle::from_raw_handle(thread);
-        assert_eq!(ResumeThread(thread.as_raw_handle()), 1, "the child was suspended once");
-    }
+    // SAFETY: the handle is open, and the call reads the 144 bytes of `limits`.
+    let limited = unsafe { SetInformationJobObject(job.as_raw_handle(), EXTENDED_LIMITS, &raw const limits, 144) };
+    assert!(limited != 0, "the job takes its limit");
+    super::sys::run_in(&job, &child).expect("the child joins the job and runs");
     (child, job)
 }
 
@@ -301,6 +277,15 @@ fn job_memory(job: &OwnedHandle) -> usize {
         "the job has a memory limit"
     );
     limits.job_memory
+}
+
+/// The priority class of the process `pid`.
+#[expect(unsafe_code, reason = "the calls name no memory")]
+fn priority(pid: u32) -> u32 {
+    // SAFETY: the call gives a new handle, which nothing else owns.
+    let process = unsafe { OwnedHandle::from_raw_handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) };
+    // SAFETY: the handle is open.
+    unsafe { GetPriorityClass(process.as_raw_handle()) }
 }
 
 /// Whether the process `pid` ends within `ms` milliseconds. With `kill`, the test ends it first.
@@ -415,7 +400,7 @@ fn a_child_exit_status_is_reported_once_through_the_wait_packet_with_no_thread()
         (report.route(Call::WaitChild), report.helper_threads()),
         (Route::Port, 0)
     );
-    let before = threads();
+    let before = threads().len();
     let mut command = role(
         &name("a_child_exit_status_is_reported_once_through_the_wait_packet_with_no_thread"),
         "exit",
@@ -424,7 +409,7 @@ fn a_child_exit_status_is_reported_once_through_the_wait_packet_with_no_thread()
     let mut child = spawn(&mut driver, command, ChildOptions::new());
     assert!(poll_ready(pin!(child.wait())).is_none(), "the child runs");
     // A loader thread of the process can end meanwhile, so the count can fall.
-    assert!(threads() <= before, "no thread waits for the child");
+    assert!(threads().len() <= before, "no thread waits for the child");
 
     let stdin = child.stdin.take().expect("the command pipes its input").unwrap();
     let close = driver.close_writer(stdin).expect("the test driver has room");
@@ -434,12 +419,13 @@ fn a_child_exit_status_is_reported_once_through_the_wait_packet_with_no_thread()
         .expect("the wait works");
     assert_eq!(status.code(), Some(3));
     assert_matches!(poll_ready(pin!(child.wait())), Some(Ok(Ok(again))) if again == status);
-    assert!(threads() <= before);
+    assert!(threads().len() <= before);
 }
 
 /// The child joins its Job Object before it runs, so a tree kill ends a grandchild that it starts
 /// at once. The test reads the grandchild before the home takes the child: a join after the start
-/// of the child comes too late for that grandchild.
+/// of the child comes too late for that grandchild. The child also has the creation flags of the
+/// caller.
 #[test]
 fn a_tree_kill_ends_a_grandchild_that_the_child_starts_at_once() {
     run_role();
@@ -451,7 +437,10 @@ fn a_tree_kill_ends_a_grandchild_that_the_child_starts_at_once() {
     );
     command.stdout(writer);
     let spawn = driver
-        .spawn(command, ChildOptions::new().tree(Tree::New))
+        .spawn(
+            command,
+            ChildOptions::new().tree(Tree::New).creation_flags(IDLE_PRIORITY_CLASS),
+        )
         .expect("the test driver admits the spawn");
     let grandchild = BufReader::new(reader)
         .lines()
@@ -461,6 +450,7 @@ fn a_tree_kill_ends_a_grandchild_that_the_child_starts_at_once() {
         .expect("the driver runs")
         .expect("the child starts");
     assert!(!ends(grandchild, 0, false), "the grandchild runs before the kill");
+    assert_eq!(priority(child.id()), IDLE_PRIORITY_CLASS);
 
     driver.kill_tree(&child).expect("the child runs");
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
@@ -698,7 +688,7 @@ fn waiting_receives_of_64_children_add_no_thread() {
         receives.push(child.stderr.take().expect("the command pipes its error").unwrap());
     }
     // Process creation can start a system thread. Measure only the threads that the reads add.
-    let before = threads_of(std::process::id());
+    let before = threads();
     let mut waiting = receives
         .iter_mut()
         .map(|reader| {
@@ -708,7 +698,7 @@ fn waiting_receives_of_64_children_add_no_thread() {
         .collect::<Vec<_>>();
     let _turn = driver.turn().expect("a turn works");
     assert!(waiting.iter_mut().all(|receive| poll_ready(receive.as_mut()).is_none()));
-    for thread in threads_of(std::process::id()) {
+    for thread in threads() {
         assert!(before.contains(&thread), "new thread {thread} during the pipe waits");
     }
 

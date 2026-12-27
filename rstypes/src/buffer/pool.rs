@@ -13,6 +13,7 @@ use core::task::Waker;
 
 use super::{Backing, Hook, Release};
 use crate::capacity::{Budget, Exhausted, Permit};
+use crate::memory::try_box;
 use crate::sync::UnsafeCell;
 use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
@@ -502,7 +503,7 @@ impl Pool {
         let arena = owner.memory().cast();
 
         // A refusal drops the shared state, which frees the arena and ends the charge.
-        let shared = Box::try_new(Shared {
+        let shared = try_box(Shared {
             arena,
             stride,
             capacity: slot.size(),
@@ -766,7 +767,7 @@ fn allocated<A: Allocator + Send + 'static>(allocator: A) -> (usize, bool, impl 
             block,
             layout,
         };
-        Box::try_new(owner)
+        try_box(owner)
             .map(|owner| owner as Box<dyn Arena>)
             .map_err(|_| PoolError::Allocation)
     })
@@ -779,7 +780,7 @@ fn charged<A: Arena>(arena: A) -> (usize, bool, impl FnOnce(Layout) -> Owned) {
         if memory.len() < layout.size() || !memory.addr().get().is_multiple_of(layout.align()) {
             return Err(PoolError::Layout);
         }
-        Box::try_new(arena)
+        try_box(arena)
             .map(|owner| owner as Box<dyn Arena>)
             .map_err(|_| PoolError::Allocation)
     })

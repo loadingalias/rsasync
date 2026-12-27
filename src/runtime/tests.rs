@@ -246,23 +246,22 @@ fn a_first_spawn_at_the_file_limit_does_not_disable_later_spawns() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn adoption_at_the_file_limit_takes_the_existing_pidfd_and_pipe() {
-    use std::os::linux::process::{ChildExt as _, CommandExt as _};
+fn an_adoption_at_the_file_limit_gives_the_child_and_its_pipe_back() {
     use std::process::{Command, Stdio};
 
+    use crate::local::Child;
+
     let mut command = Command::new("sh");
-    command
-        .args(["-c", "read line; exit 7"])
-        .stdin(Stdio::piped())
-        .create_pidfd(true);
+    command.args(["-c", "read line; exit 7"]).stdin(Stdio::piped());
     let child = command.spawn().unwrap();
-    child.pidfd().unwrap();
     let runtime = Runtime::builder().build().unwrap();
     runtime
         .block_on(async {
             with_driver((), |_, ()| ()).unwrap();
-            let mut child =
-                with_descriptor_limit(0, || crate::local::Child::adopt(child, driver::ChildOptions::new())).unwrap();
+            let options = driver::ChildOptions::new();
+            let refused = with_descriptor_limit(0, || Child::adopt(child, options).err()).unwrap();
+            assert_eq!(refused.reason(), driver::Reason::Unsupported);
+            let mut child = Child::adopt(refused.into_inner(), options).unwrap();
             drop(child.stdin.take().unwrap().unwrap());
             assert_eq!(child.wait().await.unwrap().unwrap().code(), Some(7));
         })

@@ -153,15 +153,10 @@ async fn send_on(socket: &UdpSocket, transmit: &Transmit<'_>) -> io::Result<usiz
         .await
 }
 
-/// Receives on a Tokio socket: it waits until the socket is readable, then calls `recv`.
+/// Receives on a Tokio socket: it waits until the socket holds a datagram, then calls `recv`.
 async fn recv_on<'a>(socket: &UdpSocket, buffer: &'a mut [MaybeUninit<u8>]) -> (&'a mut [u8], Received) {
-    loop {
-        socket.readable().await.unwrap();
-        match socket.try_io(Interest::READABLE, || recv(socket.handle(), &mut *buffer)) {
-            Ok(datagram) => return datagram,
-            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}"),
-        }
-    }
+    socket.peek_sender().await.unwrap();
+    recv(socket.handle(), buffer).unwrap()
 }
 
 /// `len` bytes that differ from one segment to the next.

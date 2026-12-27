@@ -2,7 +2,8 @@
 //! allocates, and a refusal gives the future back. A spawn that boxes the future before it claims
 //! its slot fails this test. A wake from another thread allocates nothing: the remote-ready list
 //! has one entry for each slot. A wake path that pushes a new node for each wake fails this test.
-//! A refusal and its report complete under an allocator that refuses each request.
+//! A refusal and its report, and the wait of a thread, complete under an allocator that refuses each
+//! request.
 //! It is a test binary of its own, because a binary has one global allocator, and the unit tests
 //! of the crate have theirs.
 #![cfg(feature = "local")]
@@ -21,10 +22,12 @@ use core::fmt::{self, Write as _};
 use core::future::{pending, poll_fn};
 use core::num::NonZeroU64;
 use core::task::Poll;
+use core::time::Duration;
 use std::alloc::System;
 use std::thread;
 
 use rsasync::capacity::Budget;
+use rsasync::channel::oneshot;
 use rsasync::task::{Error, LocalOwner, Reason, spawn_local};
 
 /// Counts the allocations of each thread, and refuses each one while `REFUSE` is set.
@@ -158,6 +161,24 @@ fn a_refusal_report_completes_under_an_allocator_that_refuses_each_request() {
         assert_matches!(&spawned, Err(refused) if refused.reason() == Reason::NoSlot);
         assert_eq!(written, Some(Ok(())));
     });
+}
+
+/// A thread whose waker gets no memory still takes the value that it waits for. A wait that aborts, or
+/// that parks until a wake, fails this test.
+#[test]
+fn a_blocking_receive_ends_under_an_allocator_that_refuses_its_waker() {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let (sender, mut receiver) = oneshot::channel(&budget).unwrap();
+    let waiting = thread::spawn(move || {
+        REFUSE.set(true);
+        let received = receiver.recv_blocking();
+        REFUSE.set(false);
+        received
+    });
+    // The receiver parks meanwhile.
+    thread::sleep(Duration::from_millis(50));
+    sender.send(7).unwrap();
+    assert_eq!(waiting.join().unwrap(), Ok(7));
 }
 
 /// A selected hook adds no allocation: one workload of spawns, polls, wakes, and ends on this

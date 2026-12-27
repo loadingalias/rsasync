@@ -600,7 +600,7 @@ The three local examples run one task on worker 0.
   It shows partial progress, buffer reuse after success and failure, a dropped receive and resource cleanup.
   After the task ends, the example removes its private directory, including the [IPC lock file](ipc-streams.md#the-lock-of-the-path).
 - `cargo run --locked -p standard_futures` combines its I/O with
-  `core::future::join!` and `rsasync::task::select`. Its join borrows data on the stack of the
+  `rsasync::task::join` and `rsasync::task::select`. Its join borrows data on the stack of the
   task, and its select abandons a receive. It shows partial progress, and the reuse of a lease
   after a failure.
 - `cargo run --locked -p movable_only` and `cargo run --locked -p mixed_mode` run movable workers, and a local

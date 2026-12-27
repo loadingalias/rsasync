@@ -16,7 +16,7 @@ use super::{Overlapped, Port, idle, last_error, pointer, ring, sys, u32_len};
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, PoolError};
 use crate::capacity::{Budget, Permit};
 use crate::driver::out_of_memory;
-use crate::memory::items;
+use crate::memory::{items, try_box};
 use crate::uring::Sqe;
 
 const INVALID: usize = 0xffff_ffff;
@@ -190,10 +190,10 @@ impl State {
             offset: 0,
             len: 0,
         };
-        let mut state = Box::try_new(Self {
+        let mut state = try_box(Self {
             functions,
             queue: 0,
-            overlapped: Box::try_new(UnsafeCell::new(idle())).map_err(out_of_memory)?,
+            overlapped: try_box(UnsafeCell::new(idle())).map_err(out_of_memory)?,
             pool,
             base: base.addr(),
             stride,

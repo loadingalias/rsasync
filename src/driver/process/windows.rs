@@ -6,13 +6,14 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::process::ChildExt as _;
+use std::process::Child;
 
 use super::super::iocp::sys::{Handle, WaitForSingleObject};
 use super::{Process, Reason};
 
-/// `PROC_THREAD_ATTRIBUTE_JOB_LIST` (`winbase.h`): the Job Objects that a new process joins when
-/// the system creates it, before its first instruction.
-pub(super) const JOB_LIST: usize = 0x0002_000D;
+/// `CREATE_SUSPENDED` (`winbase.h`): the new process runs no instruction before a `ResumeThread`.
+pub(super) const CREATE_SUSPENDED: u32 = 0x4;
 
 /// The exit code that a kill gives a child, as `std::process::Child::kill` gives it.
 const KILLED: u32 = 1;
@@ -60,6 +61,10 @@ pub(crate) struct SigInfo {
 unsafe extern "system" {
     /// `HANDLE CreateJobObjectW(LPSECURITY_ATTRIBUTES lpJobAttributes, LPCWSTR lpName)`.
     fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+    /// `BOOL AssignProcessToJobObject(HANDLE hJob, HANDLE hProcess)`.
+    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    /// `DWORD ResumeThread(HANDLE hThread)`: `(DWORD) -1` for an error.
+    fn ResumeThread(thread: Handle) -> u32;
     /// `BOOL TerminateJobObject(HANDLE hJob, UINT uExitCode)`.
     fn TerminateJobObject(job: Handle, code: u32) -> i32;
     /// `BOOL TerminateProcess(HANDLE hProcess, UINT uExitCode)`.
@@ -97,6 +102,19 @@ pub(super) fn job() -> io::Result<OwnedHandle> {
     }
     // SAFETY: the call gave a new handle, which nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(job) })
+}
+
+/// Puts `child`, which is suspended, in `job`, and then lets it run.
+#[expect(unsafe_code, reason = "the calls take open handles and name no memory")]
+pub(super) fn run_in(job: &OwnedHandle, child: &Child) -> io::Result<()> {
+    // SAFETY: the handles are open.
+    let joined = unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } != 0;
+    // SAFETY: as above.
+    if joined && unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } != u32::MAX {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Whether `handle` has each access of `access`.

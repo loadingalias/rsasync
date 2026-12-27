@@ -56,27 +56,12 @@
 //! `movable` need one of these but iOS.
 
 #![no_std]
-// `Arc::try_new` and `Box::try_new_uninit`: each allocation on a refusal path refuses, and does
-// not abort (docs/content/unstable-features.md).
-#![feature(allocator_ext)]
-#![cfg_attr(all(feature = "std", not(all(test, loom))), feature(thread_raw))]
-#![cfg_attr(all(target_os = "linux", io_driver), feature(linux_pidfd))]
 #![cfg_attr(
-    all(test, not(loom), target_vendor = "apple", feature = "driver"),
-    feature(setgroups)
-)]
-#![cfg_attr(
-    all(target_os = "android", any(feature = "local", all(test, feature = "std"))),
+    all(target_os = "android", feature = "std"),
     expect(
         clippy::missing_const_for_thread_local,
         reason = "each initializer is const: Clippy misreads the emulated thread-locals of Android"
     )
-)]
-// The spawn of a child on Windows: overlapped parent ends of its pipes, and its Job Object at its
-// creation (docs/content/unstable-features.md).
-#![cfg_attr(
-    all(target_os = "windows", feature = "driver"),
-    feature(windows_process_extensions_async_pipes, windows_process_extensions_raw_attribute)
 )]
 
 extern crate alloc;
@@ -106,8 +91,8 @@ macro_rules! hook {
 /// Implements `Debug` for a type with only its name: its state is not for a reader, or its generic
 /// type need not be `Debug`.
 macro_rules! opaque {
-    (impl $(<$param:ident $(: $bound:ident)?>)? $name:ident $(<$($arg:tt),+>)?) => {
-        impl $(<$param $(: $bound)?>)? core::fmt::Debug for $name $(<$($arg),+>)? {
+    (impl $(<$($param:ident $(: $bound:ident)?),+>)? $name:ident $(<$($arg:tt),+>)?) => {
+        impl $(<$($param $(: $bound)?),+>)? core::fmt::Debug for $name $(<$($arg),+>)? {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 f.debug_struct(stringify!($name)).finish_non_exhaustive()
             }

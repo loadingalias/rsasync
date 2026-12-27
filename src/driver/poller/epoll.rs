@@ -10,7 +10,6 @@
 //! `poll` bits that the poller reads.
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use core::ffi::c_int;
 use core::mem::{offset_of, size_of};
 use core::time::Duration;
@@ -20,6 +19,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, 
 use super::{DEADLINE, ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, WAKE};
 use crate::blocking::alarm::Alarm;
 use crate::driver::{filled, out_of_memory};
+use crate::memory::Rc;
 use crate::time::Suspend;
 use crate::uring::{Sqe, sys::IORING_OP_POLL_ADD};
 

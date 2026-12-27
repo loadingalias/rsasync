@@ -404,20 +404,26 @@ pub(in crate::driver) fn an_accepted_stream_of_a_closed_peer_reports_its_user_an
 /// of the start.
 #[expect(unsafe_code, reason = "the hook of the new process makes only system calls")]
 fn connect_as_nobody(path: &Path) -> io::Result<Connected> {
+    unsafe extern "C" {
+        #[cfg(linux_kernel)]
+        fn setgroups(count: usize, groups: *const u32) -> c_int;
+        #[cfg(target_vendor = "apple")]
+        fn setgroups(count: c_int, groups: *const u32) -> c_int;
+        fn setgid(group: u32) -> c_int;
+        fn setuid(user: u32) -> c_int;
+    }
     assert_eq!(effective_ids().0, 0, "only root can start the second user");
     let (address, len) = super::unix_address(path).map_err(io::Error::from_raw_os_error)?;
     let mut command = Command::new("/bin/sleep");
-    command.arg("60").uid(NOBODY).gid(NOBODY);
-    // Without an explicit list, Command clears the groups after setgid. On macOS that sets the effective group to 0.
-    #[cfg(target_vendor = "apple")]
-    command.groups(&[NOBODY]);
-    // SAFETY: the hook allocates nothing and takes no lock: it makes a socket and connects it with
-    // system calls, in the new process. The address is a copy that the hook owns. The socket has
-    // no close-on-exec flag, so `sleep` keeps the connection.
+    command.arg("60");
+    // SAFETY: the hook allocates nothing and takes no lock: it changes the user, makes a socket and
+    // connects it with system calls, in the new process. The address is a copy that the hook owns. The
+    // socket has no close-on-exec flag, so `sleep` keeps the connection.
     unsafe {
         command.pre_exec(move || {
-            if effective_ids() != (NOBODY, NOBODY) {
-                return Err(io::ErrorKind::InvalidData.into());
+            // Not `Command::uid`: it clears the groups, and macOS then takes 0 as the effective group.
+            if setgroups(1, &NOBODY) < 0 || setgid(NOBODY) < 0 || setuid(NOBODY) < 0 {
+                return Err(io::Error::last_os_error());
             }
             let fd = rssocket::sys::socket(c_int::from(super::sys::AF_UNIX), rssocket::sys::SOCK_STREAM, 0);
             if fd < 0 || super::sys::connect(fd, core::ptr::from_ref(&address).cast(), len) < 0 {

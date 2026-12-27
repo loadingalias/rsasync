@@ -1,7 +1,6 @@
 //! The steps of the example. Each step gives one line for each outcome.
 
 use core::error::Error;
-use core::future::join;
 use core::time::Duration;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt as _;
@@ -11,7 +10,7 @@ use rsasync::buffer::{Backing, Buffer as _, Lease};
 use rsasync::driver::{ChildOptions, End, Escalation, Signal, Tree};
 use rsasync::local::{self, Child, PipeReader, PipeWriter};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::{First, select, sleep};
+use rsasync::task::{First, join, select, sleep};
 
 /// One line of the input of a child: 16 bytes.
 const LINE: &[u8] = b"0123456789abcde\n";
@@ -129,7 +128,8 @@ async fn exchange(child: &mut Child, input: &Lease) -> Result<(Backing, Backing)
     let stdout = child.stdout.take().ok_or("the child has no standard output")??;
     let stderr = child.stderr.take().ok_or("the child has no standard error")??;
     let capacity = input.bytes().len().checked_add(1).ok_or("the input is too large")?;
-    let (fed, stdout, stderr) = join!(feed(stdin, input), drain(stdout, capacity), drain(stderr, capacity)).await;
+    let drained = join(drain(stdout, capacity), drain(stderr, capacity));
+    let (fed, (stdout, stderr)) = join(feed(stdin, input), drained).await;
     fed?;
     Ok((stdout?, stderr?))
 }

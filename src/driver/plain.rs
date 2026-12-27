@@ -39,7 +39,7 @@
 use alloc::boxed::Box;
 #[cfg(linux_kernel)]
 use alloc::vec::Vec;
-use core::mem::{self, MaybeUninit};
+use core::mem;
 use core::net::SocketAddr;
 #[cfg(linux_kernel)]
 use core::num::NonZeroUsize;
@@ -72,6 +72,7 @@ use super::{
 use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use crate::capacity::Permit;
 use crate::completion::Gone;
+use crate::memory::{self, ArcMemory, try_box, try_uninit};
 use crate::sync::{Arc, Mutex};
 use crate::table::{Cause, OpId};
 #[cfg(linux_kernel)]
@@ -122,7 +123,7 @@ impl From<Handles> for Fd {
 /// hold it, so it closes after the resource dropped and each operation ended. It is not the `Arc`
 /// of the `sync` shims: no protocol that loom checks reads its count, and the size of [`Held`] then
 /// does not depend on the build.
-pub(crate) type PlainFd = alloc::sync::Arc<Descriptor>;
+pub(crate) type PlainFd = memory::Arc<Descriptor>;
 
 /// In [`Descriptor::operations`]: the close of the file waits for the last operation.
 const CLOSING: u32 = 1 << 31;
@@ -160,7 +161,7 @@ pub(crate) struct Descriptor {
     registration: std::sync::OnceLock<super::ready::Registration>,
     /// The socket came from the user, who can hold another descriptor of it.
     #[cfg(linux_kernel)]
-    adopted: bool,
+    adopted: AtomicBool,
     /// The driver whose port the socket joined at its first operation, [`UNJOINED`] before it, and
     /// [`NO_PORT`] when that port refused it. The socket stays on that port for its life.
     #[cfg(target_os = "windows")]
@@ -353,7 +354,8 @@ impl Drop for Descriptor {
     /// The socket leaves the readiness queue, and then its descriptor closes.
     fn drop(&mut self) {
         if let Some(registration) = self.registration.take() {
-            registration.remove(self.adopted.then(|| self.fd.as_raw_fd()));
+            let shared = *self.adopted.get_mut();
+            registration.remove(shared.then(|| self.fd.as_raw_fd()));
         }
     }
 }
@@ -375,7 +377,7 @@ fn charge(size: usize) -> Result<Permit, Reason> {
 #[derive(Debug)]
 pub(crate) struct Room {
     charge: Permit,
-    memory: alloc::sync::Arc<MaybeUninit<Descriptor>>,
+    memory: ArcMemory<Descriptor>,
 }
 
 impl Room {
@@ -383,7 +385,7 @@ impl Room {
     /// [`Reason::Allocation`], or [`Reason::NoDriver`] when the thread has no owner.
     pub(crate) fn new() -> Result<Self, Reason> {
         let charge = charge(crate::sync::arc_size::<Descriptor>())?;
-        let memory = alloc::sync::Arc::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        let memory = try_uninit().map_err(|_| Reason::Allocation)?;
         Ok(Self { charge, memory })
     }
 
@@ -405,7 +407,7 @@ impl Room {
             #[cfg(linux_kernel)]
             registration: std::sync::OnceLock::new(),
             #[cfg(linux_kernel)]
-            adopted: false,
+            adopted: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             port: core::sync::atomic::AtomicU64::new(UNJOINED),
             #[cfg(target_os = "windows")]
@@ -414,7 +416,7 @@ impl Room {
             taken: AtomicBool::new(false),
             _charge: self.charge,
         };
-        crate::memory::init(self.memory, descriptor)
+        memory::Arc::write(self.memory, descriptor)
     }
 
     /// The pipe end `fd` in this memory. On Linux and macOS, its home set its `O_NONBLOCK` as the
@@ -458,15 +460,10 @@ pub(crate) fn adopt_stream(fd: Handle) -> Result<PlainFd, Refused<Handle>> {
     if !tcp::adoptable(&fd) {
         return Refused::err(Reason::NotTcp, fd);
     }
-    #[cfg_attr(
-        not(linux_kernel),
-        expect(unused_mut, reason = "only a readiness queue needs the mark")
-    )]
-    let mut stream = room.fill(fd, Medium::Stream, None);
+    let stream = room.fill(fd, Medium::Stream, None);
+    // Ordering: `Relaxed`: no other thread has the stream yet.
     #[cfg(linux_kernel)]
-    if let Some(stream) = PlainFd::get_mut(&mut stream) {
-        stream.adopted = true;
-    }
+    stream.adopted.store(true, Ordering::Relaxed);
     Ok(stream)
 }
 
@@ -503,7 +500,7 @@ pub(crate) fn ipc_peer(socket: &PlainFd) -> io::Result<super::Peer> {
 /// A new chain, with the charge of its memory to the budget of the owner of this thread.
 fn chain() -> Result<Box<Chain>, Reason> {
     let charge = charge(size_of::<Chain>())?;
-    Box::try_new(Chain {
+    try_box(Chain {
         _charge: Some(charge),
         ..Chain::default()
     })

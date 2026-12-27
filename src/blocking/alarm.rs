@@ -4,8 +4,6 @@
 
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::sync::Arc;
-use std::task::Wake;
 
 use crate::time::Suspend;
 
@@ -260,12 +258,8 @@ impl Alarm {
     }
 }
 
-impl Wake for Alarm {
-    fn wake(self: Arc<Self>) {
-        self.ring();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
+impl crate::memory::Wake for Alarm {
+    fn wake(&self) {
         self.ring();
     }
 }

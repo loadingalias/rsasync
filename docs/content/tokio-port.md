@@ -177,7 +177,7 @@ ended
 | `mpsc::unbounded_channel` | A bounded channel. Choose what a full one does: wait with `send`, or refuse with `try_send` |
 | `JoinSet` | The permits of a `Budget`, as in the stop above, or a list of `JoinHandle`s |
 | `interval` | `task::timer` in a loop. Add the period to the last deadline, not to the current time |
-| `join!` | [`core::future::join!`](unstable-features.md), which needs a nightly feature |
+| `join!` | `task::join(left, right)`. For three futures, put a `join` in a `join` |
 | `block_in_place` | The [blocking service](blocking-service.md) |
 | `time::pause`, `time::advance` | [`replay::run(seed, test)`](testing.md) on Linux and macOS: its time jumps over each wait. The example waits for the real expiration in one test |
 

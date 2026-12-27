@@ -91,6 +91,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::capacity::{Budget, Exhausted, Permit};
 use crate::channel::{self, Closed, mpmc, oneshot};
+use crate::memory::try_uninit;
 use crate::sync::thread::{self, JoinHandle};
 use crate::sync::{
     Arc, arc_size,
@@ -780,7 +781,7 @@ impl Submitter {
         let reply = memory.amount().min(Reservation::<J>::REPLY as u64);
         let reply = memory.split(reply).map_err(Reason::Budget)?;
         let (reply, waiter) = oneshot::with_charge(reply).map_err(|_| Reason::Allocation)?;
-        let task = Box::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        let task = try_uninit().map_err(|_| Reason::Allocation)?;
         Ok(Reservation {
             shared: Arc::clone(shared),
             reply,
@@ -884,12 +885,12 @@ impl<R> Waiter<R> {
         }
         let alarm = alarm::Alarm::new(clock.domain().suspend(), deadline.as_nanos())
             .map_err(|error| WaitError::Timer(error.kind()))?;
-        let alarm = std::sync::Arc::try_new(alarm).map_err(|_| WaitError::Timer(io::ErrorKind::OutOfMemory))?;
+        let alarm = crate::memory::Arc::try_new(alarm).map_err(|_| WaitError::Timer(io::ErrorKind::OutOfMemory))?;
         // The alarm is a timer of the system, which has no part in a replay.
         let waker = if crate::sync::replaying() {
-            crate::sync::thread_waker()
+            crate::sync::thread_waker().ok_or(WaitError::Timer(io::ErrorKind::OutOfMemory))?
         } else {
-            std::sync::Arc::clone(&alarm).into()
+            crate::memory::Arc::clone(&alarm).into()
         };
         let cx = Context::from_waker(&waker);
         loop {

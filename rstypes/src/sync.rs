@@ -1,23 +1,23 @@
-//! The memory-model substitution point. Each atomic, reference count, and shared cell of this crate
-//! comes from this module, so one algorithm runs in each form. The exception is the `Arc` of a trait
-//! object, which the loom `Arc` cannot hold: the owner of `Lease::from_owner`.
+//! The memory-model substitution point. Each atomic and shared cell of this crate comes from this module, so
+//! one algorithm runs in each form.
 //!
-//! - Native: the `core` atomics, `alloc::sync::Arc`, and a `core::cell::UnsafeCell` with the access
-//!   API of loom. On a target with one thread, such as `wasm32v1-none`, the atomic operations compile
-//!   to plain memory operations.
+//! - Native: the `core` atomics, and a `core::cell::UnsafeCell` with the access API of loom. On a target
+//!   with one thread, such as `wasm32v1-none`, the atomic operations compile to plain memory operations.
 //! - Verification: with `--cfg loom`, the unit tests use the loom model of each item. Loom runs
 //!   each test in many thread orders, and gives some loads an older value that the memory model
 //!   permits. `cargo xtask explore` runs these tests.
 
 #[cfg(not(all(test, loom)))]
 use alloc::boxed::Box;
-use core::alloc::{AllocError, Layout};
+use core::alloc::AllocError;
+#[cfg(all(test, loom))]
+use core::alloc::Layout;
 use core::ptr::NonNull;
 
 #[cfg(all(test, loom))]
-pub(crate) use loom::{cell::UnsafeCell, sync::Arc};
+pub(crate) use loom::cell::UnsafeCell;
 #[cfg(not(all(test, loom)))]
-pub(crate) use {alloc::sync::Arc, core::sync::atomic, native::UnsafeCell};
+pub(crate) use {core::sync::atomic, native::UnsafeCell};
 
 #[cfg(not(all(test, loom)))]
 mod native {
@@ -54,7 +54,7 @@ pub(crate) mod atomic {
     pub(crate) type AtomicUsize = Raced<atomic::AtomicUsize>;
 
     #[derive(Debug)]
-    pub(crate) struct Raced<A> {
+    pub struct Raced<A> {
         value: A,
         accesses: Condvar,
     }
@@ -91,7 +91,7 @@ pub(crate) mod atomic {
 /// `AllocError`.
 #[cfg(not(all(test, loom)))]
 pub(crate) fn try_box<T>(value: T) -> Result<NonNull<T>, AllocError> {
-    Box::try_new(value).map(Box::into_non_null)
+    crate::memory::try_box(value).map(Box::into_non_null)
 }
 
 /// Moves the value out of the allocation of [`try_box`], and frees the allocation.
@@ -140,9 +140,16 @@ pub(crate) unsafe fn unbox<T>(value: NonNull<T>) -> T {
 /// asks for the line again. When another thread changes the word in between, the exchange fails. The baseline
 /// of x86-64 has no such hint.
 #[inline]
+#[cfg_attr(
+    all(target_arch = "aarch64", not(any(all(test, loom), miri))),
+    expect(unsafe_code, reason = "a prefetch is only a hint")
+)]
 pub(crate) fn load_to_exchange(word: &atomic::AtomicU64) -> u64 {
-    #[cfg(all(target_arch = "aarch64", not(all(test, loom))))]
-    core::hint::prefetch_write(word.as_ptr(), core::hint::Locality::L1);
+    #[cfg(all(target_arch = "aarch64", not(any(all(test, loom), miri))))]
+    // SAFETY: the instruction changes no memory, no register and no flag, and it cannot fault.
+    unsafe {
+        core::arch::asm!("prfm pstl1keep, [{}]", in(reg) word.as_ptr(), options(nostack, preserves_flags));
+    }
     // Ordering: `Relaxed`: the exchange checks the value.
     word.load(atomic::Ordering::Relaxed)
 }
@@ -186,20 +193,6 @@ pub fn pause(round: u32) {
             }
         }
         _ => back_off(round),
-    }
-}
-
-/// The layout of the allocation of a native `Arc<T>`: its two counts, and then `T` at its
-/// alignment. Evaluate it in a `const` block: a `T` too large for an allocation then fails the
-/// build.
-#[expect(
-    clippy::panic,
-    reason = "each caller evaluates it in a `const` block, so a panic is a build error, never a run-time one"
-)]
-pub(crate) const fn arc_layout<T>() -> Layout {
-    match Layout::new::<[usize; 2]>().extend(Layout::new::<T>()) {
-        Ok((inner, _)) => inner.pad_to_align(),
-        Err(_) => panic!("the type is too large for the allocation of an `Arc`"),
     }
 }
 

@@ -9,7 +9,7 @@ use core::ptr::NonNull;
 
 use super::{Backing, Buffer, Lease, Pool, PoolEmpty, Release, WriteLoan};
 use crate::capacity::Budget;
-use crate::sync::Arc;
+use crate::memory::Arc;
 use crate::sync::atomic::{AtomicUsize, Ordering};
 
 /// Checks `f` in each thread order within a preemption bound of 3.

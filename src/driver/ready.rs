@@ -441,7 +441,6 @@ impl Driver {
 #[cfg(test)]
 #[cfg(not(loom))]
 mod tests {
-    use alloc::sync::Arc;
     use core::num::NonZeroU64;
     use core::task::{Context, Poll};
     use core::time::Duration;
@@ -450,6 +449,7 @@ mod tests {
 
     use super::{Events, ReadyQueue, Registration};
     use crate::capacity::Budget;
+    use crate::sync::Arc;
     use crate::wait::tests::counter;
 
     /// Whether a receive of the stream calls its socket now.

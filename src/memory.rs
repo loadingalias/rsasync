@@ -6,6 +6,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::AllocError;
 
+pub(crate) use rstypes::memory::*;
+
 /// An empty vector with room for exactly `count` items.
 pub(crate) fn room<T>(count: usize) -> Result<Vec<T>, AllocError> {
     let mut items = Vec::new();
@@ -42,19 +44,4 @@ pub(crate) fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), AllocError> {
     items.try_reserve(1).map_err(|_| AllocError)?;
     items.push(item);
     Ok(())
-}
-
-/// Writes `value` into `memory`, a new `Arc` with one count, which an allocation before the value
-/// existed made, so that a refusal of the allocator could give the value back.
-#[cfg_attr(
-    not(feature = "local"),
-    expect(dead_code, reason = "only the task owners and the movable types write a new `Arc`")
-)]
-#[expect(unsafe_code, reason = "the write initializes the value of the new `Arc`")]
-pub(crate) fn init<T>(mut memory: alloc::sync::Arc<core::mem::MaybeUninit<T>>, value: T) -> alloc::sync::Arc<T> {
-    alloc::sync::Arc::get_mut(&mut memory)
-        .expect("the memory is a new `Arc`, with one count")
-        .write(value);
-    // SAFETY: the write above initialized the value.
-    unsafe { memory.assume_init() }
 }

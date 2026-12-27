@@ -100,7 +100,6 @@
 //! gives its slot back. Each worker ends when the word holds the bit and no reserved slot.
 
 use alloc::boxed::Box;
-use alloc::task::Wake;
 use core::alloc::AllocError;
 use core::cell::Cell;
 use core::future::Future;
@@ -119,10 +118,9 @@ use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 #[cfg(local_io)]
 use crate::clock::NativeClock;
-use crate::memory::init;
-use crate::memory::{items, room};
+use crate::memory::{self, ArcMemory, items, room, try_uninit};
 use crate::sync::atomic::{self, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use crate::sync::{Arc, arc_size, park, thread, thread_waker, try_arc, unpark};
+use crate::sync::{Arc, arc_size, park, park_for, thread, thread_waker, try_arc, unpark};
 
 /// The link that ends a list of slots.
 const END: u32 = u32::MAX;
@@ -213,7 +211,7 @@ type Reserved<F> = (
     ),
     Permit,
     Box<MaybeUninit<TaskCell<F>>>,
-    alloc::sync::Arc<MaybeUninit<MovableRef>>,
+    ArcMemory<MovableRef>,
 );
 
 mod cells {
@@ -403,12 +401,8 @@ impl MovableRef {
     }
 }
 
-impl Wake for MovableRef {
-    fn wake(self: alloc::sync::Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+impl memory::Wake for MovableRef {
+    fn wake(&self) {
         self.shared.wake(self.slot, self.generation, false);
     }
 }
@@ -986,8 +980,8 @@ impl Pool {
             .split(oneshot::size::<Outcome<F::Output>>() as u64)
             .map_err(Reason::Budget)?;
         let ends = oneshot::with_charge(outcome).map_err(|_| Reason::Allocation)?;
-        let cell = Box::try_new_uninit().map_err(|_| Reason::Allocation)?;
-        let identity = alloc::sync::Arc::try_new_uninit().map_err(|_| Reason::Allocation)?;
+        let cell = try_uninit().map_err(|_| Reason::Allocation)?;
+        let identity = try_uninit().map_err(|_| Reason::Allocation)?;
         core::mem::DropGuard::dismiss(slot);
         Ok((ends, charge, cell, identity))
     }
@@ -1022,7 +1016,7 @@ impl Pool {
             .split(IDENTITY as u64)
             .expect("the charge of a task holds its identity");
         let word = &pool.shared.words[slot as usize];
-        let identity = init(
+        let identity = memory::Arc::write(
             identity,
             MovableRef {
                 shared: Arc::clone(&pool.shared),
@@ -1031,7 +1025,7 @@ impl Pool {
                 _charge: identity_charge,
             },
         );
-        let waker = Waker::from(alloc::sync::Arc::clone(&identity));
+        let waker = Waker::from(memory::Arc::clone(&identity));
         let task: Movable = TaskCell::write(cell, future, waker, sender, charge);
         #[expect(unsafe_code, reason = "the spawn holds the free slot that it popped")]
         // SAFETY: the slot was free, and this spawn popped it, so it is the one accessor of the
@@ -1207,13 +1201,16 @@ impl Pool {
             return;
         }
         self.close();
+        let waker = thread_waker();
         while !self.ended() {
-            shared.cleanup.register(&thread_waker());
+            if let Some(waker) = &waker {
+                shared.cleanup.register(waker);
+            }
             if let Some(slot) = (0..self.lanes()).find_map(|index| shared.take_list(index, None)) {
                 self.run(lane, slot);
             } else if !self.ended() {
                 // A concurrent admission or wake still has to publish its entry or release its slot.
-                park(None);
+                park_for(waker.as_ref());
             }
         }
         shared.cleanup.cancel();

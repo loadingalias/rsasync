@@ -62,7 +62,10 @@ fn word(id: OpId, phase: u64) -> u64 {
 }
 
 impl<T> Entry<T> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new() -> Self
+    where
+        T: Send,
+    {
         Self {
             state: AtomicU64::new(EMPTY),
             result: AtomicI32::new(0),
@@ -270,8 +273,18 @@ impl<T> core::fmt::Debug for Entry<T> {
     }
 }
 
+// `Entry::new` asks for `T: Send`, so these two do not. The compiler proves the future of a user `Send` only to a
+// limited depth, and each movable handle holds the entries of its driver.
+#[expect(
+    unsafe_code,
+    clippy::non_send_fields_in_send_ty,
+    reason = "the only constructor takes a `T` that is `Send`"
+)]
+// SAFETY: the cell holds a `T`, which is `Send`. The other fields are atomics and a waiter, which are `Send`.
+unsafe impl<T> Send for Entry<T> {}
+
 #[expect(unsafe_code, reason = "the phase word gives the cell to one owner at a time")]
 // SAFETY: the cell holds a `T`, which is `Send`, and each access to it holds the phase that the
 // module docs give: the home while `RUNNING`, and the one whose change from `READY` succeeded. The
 // other fields are atomics and a waiter, which are `Sync`.
-unsafe impl<T: Send> Sync for Entry<T> {}
+unsafe impl<T> Sync for Entry<T> {}

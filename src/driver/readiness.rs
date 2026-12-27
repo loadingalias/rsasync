@@ -1,10 +1,10 @@
 //! The wait for the readiness of a descriptor that no resource of the driver owns.
 
-use alloc::sync::Arc;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd as _, OwnedFd, RawFd};
 
 use super::{Driver, Kind, Operation, Payload, Refused, Tag, out_of_memory, tcp};
+use crate::memory::Arc;
 use crate::uring::Sqe;
 
 /// The waits for a descriptor that you read and write yourself: a socket of another crate, an

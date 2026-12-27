@@ -23,7 +23,7 @@ use core::fmt;
 use core::ops::Range;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
-use std::os::fd::{AsFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 
 #[cfg(target_vendor = "apple")]
 use super::poller::send_file;
@@ -35,7 +35,7 @@ use crate::buffer::{Buffer as _, Lease};
 use crate::capacity::{Acquirer, Permit};
 #[cfg(ktls_io)]
 use crate::ktls::ContentType;
-use crate::memory::room;
+use crate::memory::{self, room, try_box};
 use crate::table::Event;
 use crate::uring::{Cqe, Sqe};
 
@@ -84,9 +84,29 @@ const ENODATA: i32 = 96;
 /// ```
 #[derive(Clone)]
 pub struct FileRange {
-    file: Arc<dyn AsFd + Send + Sync>,
+    file: RangeFile,
     offset: u64,
     len: u64,
+}
+
+/// The shared descriptor of a [`FileRange`].
+#[derive(Clone)]
+pub(crate) enum RangeFile {
+    Caller(Arc<dyn AsFd + Send + Sync>),
+    Local(memory::Arc<OwnedFd>),
+    #[cfg(movable_io)]
+    Movable(super::plain::PlainFd),
+}
+
+impl AsFd for RangeFile {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Caller(file) => file.as_fd(),
+            Self::Local(file) => file.as_fd(),
+            #[cfg(movable_io)]
+            Self::Movable(file) => file.as_fd(),
+        }
+    }
 }
 
 impl FileRange {
@@ -97,6 +117,10 @@ impl FileRange {
     /// when the range goes, and that error fails the write direction of the stream.
     #[must_use]
     pub fn new(file: Arc<impl AsFd + Send + Sync + 'static>, range: Range<u64>) -> Self {
+        Self::of(RangeFile::Caller(file), range)
+    }
+
+    pub(crate) const fn of(file: RangeFile, range: Range<u64>) -> Self {
         Self {
             file,
             offset: range.start,
@@ -325,7 +349,7 @@ impl Sends {
         Ok(Self {
             ready: room(operations)?.into(),
             started: 0,
-            slots: Box::into_pin(Box::try_new(None)?),
+            slots: Box::into_pin(try_box(None)?),
         })
     }
 

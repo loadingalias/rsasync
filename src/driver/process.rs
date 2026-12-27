@@ -67,7 +67,7 @@ use crate::blocking::{Failed, Job};
 #[cfg(linux_kernel)]
 use crate::clock::NativeClock;
 use crate::driver::out_of_memory;
-use crate::memory::{items, room};
+use crate::memory::{Arc, items, room};
 use crate::table::OpId;
 #[cfg(linux_kernel)]
 use crate::time::{Instant, Suspend};
@@ -181,9 +181,10 @@ pub enum Tree {
     #[default]
     Alone,
     /// The spawn makes the child lead a new process group (`setpgid(0, 0)`), or on Windows join a
-    /// new Job Object when the system creates it (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), so its first
-    /// grandchild is in the tree too. A spawn whose child cannot join the job fails with the error
-    /// of the system, and no child runs. An adoption refuses this tree with
+    /// new Job Object before its first instruction, so its first grandchild is in the tree too. A spawn
+    /// whose child cannot join the job fails with the error of the system, and no child runs. The child
+    /// starts suspended for this, which replaces the creation flags of the command: give them to
+    /// `ChildOptions::creation_flags`. An adoption refuses this tree with
     /// [`Reason::Unsupported`]: a child that runs already cannot get a new group or join the job
     /// before its first instruction.
     New,
@@ -202,6 +203,8 @@ pub enum Tree {
 pub struct ChildOptions {
     tree: Tree,
     end: End,
+    #[cfg(target_os = "windows")]
+    flags: u32,
 }
 
 impl ChildOptions {
@@ -211,6 +214,8 @@ impl ChildOptions {
         Self {
             tree: Tree::Alone,
             end: End::Keep,
+            #[cfg(target_os = "windows")]
+            flags: 0,
         }
     }
 
@@ -224,6 +229,14 @@ impl ChildOptions {
     #[must_use]
     pub const fn end(self, end: End) -> Self {
         Self { end, ..self }
+    }
+
+    /// The flags of `CreateProcessW` for a spawn, for example `CREATE_NO_WINDOW`. They replace the
+    /// [`creation_flags`](std::os::windows::process::CommandExt::creation_flags) of the command.
+    #[cfg(target_os = "windows")]
+    #[must_use]
+    pub const fn creation_flags(self, flags: u32) -> Self {
+        Self { flags, ..self }
     }
 }
 
@@ -465,38 +478,22 @@ pub(crate) struct Spawned {
     pipes: [Option<PipeEnd>; 3],
 }
 
-/// Take an existing pidfd before trying to open another descriptor at the file limit.
-#[cfg(unix)]
-fn take_process(child: std::process::Child) -> Result<Process, (io::Error, std::process::Child)> {
-    #[cfg(target_os = "linux")]
-    let child = match std::os::linux::process::ChildExt::into_pidfd(child) {
-        Ok(fd) => return Ok(fd.into()),
-        Err(child) => child,
-    };
-    unsafe_call::open(child.id()).map_err(|error| (error, child))
-}
-
-/// Taking a pidfd consumes the child. Keep its pipes and restore them on refusal.
+/// What the driver takes of `child`, which runs unreaped: its handle, and the parent ends of its piped
+/// standard streams. A refusal gives the child back with them.
 #[cfg(unix)]
 fn spawned(mut child: std::process::Child) -> Result<Spawned, (io::Error, std::process::Child)> {
-    let pid = child.id();
-    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let process = match take_process(child) {
-        Ok(process) => process,
-        Err((error, mut child)) => {
-            (child.stdin, child.stdout, child.stderr) = (stdin, stdout, stderr);
-            return Err((error, child));
-        }
-    };
-    Ok(Spawned {
-        process,
-        pid,
-        pipes: [
-            stdin.map(PipeEnd::from),
-            stdout.map(PipeEnd::from),
-            stderr.map(PipeEnd::from),
-        ],
-    })
+    match unsafe_call::open(child.id()) {
+        Ok(process) => Ok(Spawned {
+            process,
+            pid: child.id(),
+            pipes: [
+                child.stdin.take().map(PipeEnd::from),
+                child.stdout.take().map(PipeEnd::from),
+                child.stderr.take().map(PipeEnd::from),
+            ],
+        }),
+        Err(error) => Err((error, child)),
+    }
 }
 
 /// What the driver takes of `child`, which runs unreaped: its process handle, with `job`, the Job
@@ -521,7 +518,7 @@ fn spawned(mut child: std::process::Child, job: Option<OwnedHandle>) -> Spawned 
 /// The job of a spawn on the blocking service. A refusal gives it back, with its command.
 struct SpawnJob {
     command: Command,
-    tree: Tree,
+    options: ChildOptions,
 }
 
 impl Job for SpawnJob {
@@ -529,12 +526,12 @@ impl Job for SpawnJob {
 
     #[cfg(unix)]
     fn run(mut self) -> io::Result<Spawned> {
-        if self.tree == Tree::New {
+        if self.options.tree == Tree::New {
             self.command.process_group(0);
         }
         let child = self.command.spawn()?;
         // The spawn returns after the exec of the child, so its hook ran.
-        let opened = if self.tree == Tree::Made && unsafe_call::leads_group(child.id()).is_none() {
+        let opened = if self.options.tree == Tree::Made && unsafe_call::leads_group(child.id()).is_none() {
             Err((io::Error::from_raw_os_error(EINVAL), child))
         } else {
             spawned(child)
@@ -549,20 +546,20 @@ impl Job for SpawnJob {
 
     #[cfg(target_os = "windows")]
     fn run(mut self) -> io::Result<Spawned> {
-        use std::os::windows::process::{CommandExt as _, ProcThreadAttributeList};
-        // A wait of a pipe end on the port needs a handle open for overlapped I/O.
-        self.command.async_pipes(true);
-        let job = (self.tree == Tree::New).then(unsafe_call::job).transpose()?;
-        let child = match &job {
-            Some(job) => {
-                let job = job.as_raw_handle();
-                let attributes = ProcThreadAttributeList::build()
-                    .attribute(sys::JOB_LIST, &job)
-                    .finish()?;
-                self.command.spawn_with_attributes(&attributes)?
-            }
-            None => self.command.spawn()?,
-        };
+        use std::os::windows::process::CommandExt as _;
+        let job = (self.options.tree == Tree::New).then(unsafe_call::job).transpose()?;
+        let flags = self.options.flags | if job.is_some() { sys::CREATE_SUSPENDED } else { 0 };
+        if flags != 0 {
+            self.command.creation_flags(flags);
+        }
+        let mut child = self.command.spawn()?;
+        if let Some(job) = &job
+            && let Err(error) = unsafe_call::run_in(job, &child)
+        {
+            // The child ran no instruction.
+            drop(child.kill());
+            return Err(error);
+        }
         Ok(spawned(child, job))
     }
 }
@@ -662,7 +659,7 @@ pub(crate) struct Unreaped {
 }
 
 /// The [`Unreaped`] of each child slot of a driver, which the movable children of the driver share.
-pub(crate) type Locks = alloc::sync::Arc<Box<[Mutex<Unreaped>]>>;
+pub(crate) type Locks = Arc<Box<[Mutex<Unreaped>]>>;
 
 /// Takes the lock of `unreaped`. A poisoned lock is used as is: each change of it is one step.
 fn lock(unreaped: &Mutex<Unreaped>) -> MutexGuard<'_, Unreaped> {
@@ -744,10 +741,8 @@ impl Children {
             driver,
             slots: items(children, |index| Entry::Free(index + 1)).map_err(out_of_memory)?,
             first_free: 0,
-            unreaped: alloc::sync::Arc::try_new(
-                items(children, |_| Mutex::new(Unreaped::default())).map_err(out_of_memory)?,
-            )
-            .map_err(out_of_memory)?,
+            unreaped: Arc::try_new(items(children, |_| Mutex::new(Unreaped::default())).map_err(out_of_memory)?)
+                .map_err(out_of_memory)?,
             #[cfg(linux_kernel)]
             can_open_pidfd: false,
             again: room(children as usize).map_err(out_of_memory)?,
@@ -1494,9 +1489,8 @@ impl Driver {
                 return Refused::err(reason, command);
             }
         };
-        let tree = options.tree;
         let fill = |command, held: &mut Held| {
-            let waiter = reservation.send(SpawnJob { command, tree });
+            let waiter = reservation.send(SpawnJob { command, options });
             held.payload = Payload::Spawn { waiter, child: None };
         };
         match self.open(self.tag(None, Kind::Spawn(index)), 0, command, fill) {
@@ -1817,7 +1811,7 @@ impl Driver {
         MovableChild {
             pid: registration.pid,
             exit: MovableExit {
-                locks: alloc::sync::Arc::clone(&self.children.unreaped),
+                locks: Arc::clone(&self.children.unreaped),
                 index: registration.id.index,
                 exit: registration.exit,
             },

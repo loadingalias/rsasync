@@ -458,7 +458,7 @@ impl Driver {
         let result = made.and_then(|(file, listening)| {
             // The box comes before the adoption, so a refusal of the allocator adopts nothing.
             let listening = listening
-                .map(alloc::boxed::Box::try_new)
+                .map(crate::memory::try_box)
                 .transpose()
                 .map_err(|_| NOT_ENOUGH_MEMORY.saturating_neg())?;
             // The instances that wait after the first share its association.
@@ -748,7 +748,7 @@ impl Driver {
         // No pipe name is stale, so the mode changes nothing.
         self.made_plain(Kind::Bind, || {
             let (first, listening) = windows::name(path).and_then(windows::listen)?;
-            let listening = alloc::boxed::Box::try_new(listening).map_err(|_| NOT_ENOUGH_MEMORY.saturating_neg())?;
+            let listening = crate::memory::try_box(listening).map_err(|_| NOT_ENOUGH_MEMORY.saturating_neg())?;
             Ok((first, Some(listening)))
         })
     }

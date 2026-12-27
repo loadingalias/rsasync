@@ -123,13 +123,13 @@ use core::task::{Context, Poll};
 use core::time::Duration;
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 
 use crate::capacity::{Budget, Exhausted};
 use crate::channel::{Closed, oneshot};
 use crate::clock::NativeClock;
 #[cfg(local_io)]
 use crate::driver::{Control, ControlError};
+use crate::memory::{self, Rc};
 use crate::time::{Deadline, TimeError};
 use crate::timer::{self, Timer, Timers};
 
@@ -139,6 +139,7 @@ mod deque;
 mod factory;
 #[cfg(any(all(test, loom), movable_io))]
 mod gate;
+mod join;
 #[cfg(any(all(test, loom), local_io))]
 mod late;
 mod owner;
@@ -152,6 +153,7 @@ mod waiting;
 
 #[cfg(local_io)]
 pub(crate) use factory::{Job, Placer};
+pub use join::{Join, join};
 #[cfg(local_io)]
 pub(crate) use owner::MAX_SLOTS;
 #[cfg(movable_io)]
@@ -935,13 +937,13 @@ pub struct CancelHandle(Target);
 #[derive(Clone)]
 enum Target {
     /// A task that a spawn on its owner made.
-    Local(alloc::sync::Arc<TaskRef>),
+    Local(memory::Arc<TaskRef>),
     /// A task that a factory spawn from another thread makes on its owner.
     #[cfg(local_io)]
-    Remote(alloc::sync::Arc<factory::Remote>),
+    Remote(memory::Arc<factory::Remote>),
     /// A task of the movable pool.
     #[cfg(any(all(test, loom), movable_io))]
-    Movable(alloc::sync::Arc<pool::MovableRef>),
+    Movable(memory::Arc<pool::MovableRef>),
 }
 
 impl CancelHandle {

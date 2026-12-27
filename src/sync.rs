@@ -7,7 +7,7 @@
 //! `std::sync::Mutex`, which the handler never takes. The value of a once-cell is in a
 //! `std::sync::OnceLock`, and its event orders each write of it.
 //!
-//! - Native: the `core` atomics, `alloc::sync::Arc`, a `core::cell::UnsafeCell`, `core::hint`, the
+//! - Native: the `core` atomics, the `Arc` of `rstypes`, a `core::cell::UnsafeCell`, `core::hint`, the
 //!   lock of this module, and, with the `std` feature, `std::thread` for parking.
 //! - Without `std`: the same items with no thread. Thus a wait in this build is asynchronous. A thread
 //!   that waits for the lock then only spins, so this build is for targets on which nothing preempts
@@ -19,7 +19,7 @@
 //!   `cargo xtask explore` runs these tests.
 
 #[cfg(feature = "std")]
-use core::task::Poll;
+use core::task::{Poll, Waker};
 #[cfg(feature = "std")]
 use core::time::Duration;
 #[cfg(feature = "std")]
@@ -33,11 +33,10 @@ pub(crate) use loom::{cell::UnsafeCell, hint, sync::Arc};
 pub(crate) use std::thread;
 #[cfg(not(all(test, loom)))]
 pub(crate) use {
-    alloc::sync::Arc,
     core::hint,
     core::sync::atomic,
     native::{Guard, Mutex, UnsafeCell},
-    rstypes::pause,
+    rstypes::{memory::Arc, pause},
 };
 
 #[cfg(all(test, loom, feature = "driver"))]
@@ -88,32 +87,43 @@ pub(crate) mod atomic {
     }
 }
 
-/// The waker of the current thread: a wake unparks it. It is the handle of the thread, so it allocates
-/// nothing.
-#[cfg(all(not(all(test, loom)), feature = "std"))]
-#[expect(
-    unsafe_code,
-    reason = "the data of each waker is a handle of the thread, which it owns"
-)]
-pub(crate) fn thread_waker() -> core::task::Waker {
-    use core::mem::ManuallyDrop;
-    use core::task::{RawWaker, RawWakerVTable, Waker};
-    use thread::Thread;
+/// The waker of the current thread: a wake unparks it. Each thread makes it one time. `None` when the allocator
+/// refuses it.
+#[cfg(feature = "std")]
+pub(crate) fn thread_waker() -> Option<Waker> {
+    struct Unpark(thread::Thread);
 
-    /// The handle of the waker with `data`, which only the end of the waker drops.
-    fn handle(data: *const ()) -> ManuallyDrop<Thread> {
-        // SAFETY: only the table calls this, with the data of a waker, which is from `into_raw`.
-        ManuallyDrop::new(unsafe { Thread::from_raw(data) })
+    impl crate::memory::Wake for Unpark {
+        fn wake(&self) {
+            unpark(&self.0);
+        }
     }
 
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(
-        |data| RawWaker::new(Thread::clone(&handle(data)).into_raw(), &VTABLE),
-        |data| unpark(&ManuallyDrop::into_inner(handle(data))),
-        |data| unpark(&handle(data)),
-        |data| drop(ManuallyDrop::into_inner(handle(data))),
-    );
-    // SAFETY: each function of the table is safe on each thread, and each waker drops its handle once.
-    unsafe { Waker::new(thread::current().into_raw(), &VTABLE) }
+    let new = || {
+        let waker = crate::memory::Arc::try_new(Unpark(thread::current()));
+        waker.map(Waker::from).ok()
+    };
+    cfg_select! {
+        all(test, loom) => new(),
+        _ => {
+            std::thread_local! {
+                static WAKER: core::cell::Cell<Option<Waker>> = const { core::cell::Cell::new(None) };
+            }
+            let kept = WAKER.try_with(|kept| {
+                let waker = kept.take().or_else(new);
+                kept.set(waker.clone());
+                waker
+            });
+            // The destructor of another thread-local value can wait after the end of this one.
+            kept.unwrap_or_else(|_| new())
+        }
+    }
+}
+
+/// Parks this thread until a wake of its `waker`. With no waker, no wake comes, so the park is short.
+#[cfg(feature = "std")]
+pub(crate) fn park_for(waker: Option<&Waker>) {
+    park(waker.is_none().then_some(Duration::from_millis(1)));
 }
 
 /// Runs `look` until it is ready, for at most about the time that a park and its wake take. So a short
@@ -136,20 +146,6 @@ pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
             hint::spin_loop();
         }
     }
-}
-
-/// See the native form. The handle of a loom thread has no raw form.
-#[cfg(all(test, loom, feature = "std"))]
-pub(crate) fn thread_waker() -> core::task::Waker {
-    struct Unpark(thread::Thread);
-
-    impl alloc::task::Wake for Unpark {
-        fn wake(self: alloc::sync::Arc<Self>) {
-            unpark(&self.0);
-        }
-    }
-
-    alloc::sync::Arc::new(Unpark(thread::current())).into()
 }
 
 /// Parks this thread until an [`unpark`], or for `timeout` at most. A model has no timed park.
@@ -246,8 +242,7 @@ macro_rules! const_fn {
 }
 pub(crate) use const_fn;
 
-/// `Arc::try_new` in each form: a refusal of the allocator gives `AllocError`. The loom `Arc` has no
-/// fallible form, so its allocation never fails.
+/// `Arc::try_new` in each form. The loom `Arc` has no fallible form, so its allocation never fails.
 #[cfg(not(all(test, loom)))]
 pub(crate) fn try_arc<T>(value: T) -> Result<Arc<T>, core::alloc::AllocError> {
     Arc::try_new(value)
@@ -259,14 +254,9 @@ pub(crate) fn try_arc<T>(value: T) -> Result<Arc<T>, core::alloc::AllocError> {
     Ok(Arc::new(value))
 }
 
-/// The size of the allocation of a native `Arc<T>`, or of an `Rc<T>`: its two counts, and then `T`
-/// at its alignment. A charge of a shared state counts it. A layout too large for an allocation gives
-/// `usize::MAX`, so the charge is too large for each budget.
+/// The size of the allocation of a native `Arc<T>`, or of an `Rc<T>`. A charge of a shared state counts it.
 pub(crate) const fn arc_size<T>() -> usize {
-    match core::alloc::Layout::new::<[usize; 2]>().extend(core::alloc::Layout::new::<T>()) {
-        Ok((inner, _)) => inner.pad_to_align().size(),
-        Err(_) => usize::MAX,
-    }
+    rstypes::memory::Arc::<T>::LAYOUT.size()
 }
 
 #[cfg(not(all(test, loom)))]

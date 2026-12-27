@@ -764,19 +764,16 @@ fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream(backend: Back
                 stream.set_options(options).unwrap();
             }
             let (_read, mut write) = stream.split();
-            let (mut sent, mut waits) = (0, None);
-            for _ in 0..16 {
+            let mut sent = 0;
+            let send = loop {
+                assert!(sent < 16 * FILL, "a send waits in the kernel");
                 let mut send = write.send(Lease::from(vec![7; FILL])).unwrap();
                 until_window_closes(&peer).await;
                 match poll_fn(|cx| Poll::Ready(Pin::new(&mut send).poll(cx))).await {
                     Poll::Ready(output) => sent += output.unwrap().0.unwrap(),
-                    Poll::Pending => {
-                        waits = Some(send);
-                        break;
-                    }
+                    Poll::Pending => break send,
                 }
-            }
-            let send = waits.expect("a send waits in the kernel");
+            };
             send.cancel();
             // The bytes that the peer read already.
             let read = if cfg!(target_os = "windows") {

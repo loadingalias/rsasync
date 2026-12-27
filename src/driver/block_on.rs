@@ -1,13 +1,12 @@
 //! The loop of a program that waits for one future at a time, and its waker.
 
-use alloc::sync::Arc;
-use alloc::task::Wake;
 use core::pin::pin;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 use std::io;
 
 use super::{Driver, Shared};
+use crate::memory::{Arc, Wake};
 
 /// [`Driver::block_on`] does not wait, and its future did not wake since the last poll.
 const RUNS: u8 = 0;
@@ -19,11 +18,7 @@ const WAITS: u8 = 2;
 /// The waker of the future of [`Driver::block_on`]. A wake outside the wait, such as that of a
 /// completion that a turn takes, makes no system call.
 impl Wake for Shared {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
+    fn wake(&self) {
         // Ordering: `Release`: the next poll sees what happened before this wake.
         if self.blocked.swap(WOKEN, Ordering::Release) == WAITS {
             // Not the method of the trait: this one writes the wake descriptor.

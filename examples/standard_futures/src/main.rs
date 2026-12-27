@@ -1,18 +1,9 @@
 //! The standard-futures example of rsasync. A task on one local worker combines its I/O with
-//! `core::future::join!` and `rsasync::task::select`. Its joins borrow data on the stack of the task.
+//! `rsasync::task::join` and `rsasync::task::select`. Its joins borrow data on the stack of the task.
 //! It shows partial progress, the reuse of a buffer after a success and of a lease after a failure, and
 //! a receive that a select abandons. Then a shutdown reports no live debt.
 //!
 //! Run it on Linux, macOS, or Windows with `cargo run -p standard_futures`. It prints one line for each outcome.
-
-// `core::future::join!` polls several futures in one task, on the targets of the runtime.
-#![cfg_attr(
-    all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    feature(future_join)
-)]
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),

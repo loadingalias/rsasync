@@ -355,7 +355,7 @@ impl<T> Receiver<T> {
     }
 
     fn with_charge(charge: Permit) -> Result<Self, AllocError> {
-        let shared = Box::leak(Box::try_new(Shared {
+        let shared = Box::leak(crate::memory::try_box(Shared {
             state: AtomicU32::new(ENDED),
             waker: UnsafeCell::new(None),
             slot: UnsafeCell::new(MaybeUninit::uninit()),

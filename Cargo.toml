@@ -135,9 +135,7 @@ workspace = true
 resolver = "3"
 members = [".", "examples/driver_only", "examples/hook", "examples/local_only", "examples/mixed_mode", "examples/movable_only", "examples/process_supervision", "examples/standard_futures", "examples/tokio_port", "probe", "rssocket", "rstypes", "xtask"]
 
-# `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
-# refuses an older toolchain with one message. A crate that turns on an unstable feature also needs
-# that nightly. Set it again when the pin moves.
+# `rust-version` is the oldest stable release that builds the published crates. CI builds them with it.
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
@@ -161,6 +159,8 @@ invalid_runtime_symbol_definitions = "deny"
 raw_borrows_via_references = "deny"
 suspicious_runtime_symbol_definitions = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+# The published crates build with stable Rust.
+unstable_features = "deny"
 # `--cfg loom` selects the verification form of each `sync` module.
 unexpected_cfgs = { level = "deny", check-cfg = ["cfg(loom)", "cfg(linux_kernel)"] }
 # Unsafe code is denied everywhere. Each necessary unsafe region is the

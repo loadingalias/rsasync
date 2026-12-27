@@ -7,7 +7,6 @@
 //! `Local::next_ready`.
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::alloc::AllocError;
 use core::any::Any;
@@ -26,7 +25,7 @@ use crate::capacity::{Budget, Permit};
 use crate::channel::oneshot::{self, Staged};
 use crate::clock::{NativeClock, Until};
 use crate::coop;
-use crate::memory::{init, items, room};
+use crate::memory::{self, ArcMemory, Rc, items, room, try_uninit};
 use crate::sync::{
     Arc, arc_size,
     atomic::{AtomicU32, AtomicU64},
@@ -362,14 +361,14 @@ type Reserved<F> = (
 /// value until `Local::place` writes it.
 pub(super) struct TaskMemory<F: Future> {
     cell: Box<MaybeUninit<TaskCell<F>>>,
-    identity: alloc::sync::Arc<MaybeUninit<TaskRef>>,
+    identity: ArcMemory<TaskRef>,
 }
 
 impl<F: Future> TaskMemory<F> {
     pub(super) fn try_new() -> Result<Self, AllocError> {
         Ok(Self {
-            cell: Box::try_new_uninit()?,
-            identity: alloc::sync::Arc::try_new_uninit()?,
+            cell: try_uninit()?,
+            identity: try_uninit()?,
         })
     }
 }
@@ -513,7 +512,7 @@ impl Local {
         #[cfg(local_io)]
         let outbox = RefCell::new(room(outbox).map_err(refused)?);
         let shared = try_arc(Shared::new(words, next, home, shared_charge)).map_err(refused)?;
-        let root = alloc::sync::Arc::try_new(RootRef {
+        let root = memory::Arc::try_new(RootRef {
             shared: Arc::clone(&shared),
             _charge: root_charge,
         })
@@ -609,7 +608,7 @@ impl Local {
         sender: oneshot::Sender<Outcome<F::Output>>,
         mut charge: Permit,
         memory: TaskMemory<F>,
-    ) -> alloc::sync::Arc<TaskRef>
+    ) -> memory::Arc<TaskRef>
     where
         F: Future + 'static,
     {
@@ -625,7 +624,7 @@ impl Local {
         let state = &self.state[slot as usize];
         // A free slot holds the generation of its next task, and no bit.
         let generation = state.get() >> GENERATION_SHIFT;
-        let identity = init(
+        let identity = memory::Arc::write(
             identity,
             TaskRef {
                 shared: Arc::clone(&self.shared),
@@ -634,7 +633,7 @@ impl Local {
                 _charge: identity_charge,
             },
         );
-        let waker = Waker::from(alloc::sync::Arc::clone(&identity));
+        let waker = Waker::from(memory::Arc::clone(&identity));
         #[cfg(local_io)]
         let waker_identity = (waker.data(), core::ptr::from_ref(waker.vtable()));
         let task: Entry = TaskCell::write(cell, future, waker, sender, charge);

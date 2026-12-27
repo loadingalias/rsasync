@@ -1,7 +1,6 @@
 //! The steps of the example. Each step gives one line for each outcome.
 
 use core::error::Error;
-use core::future::join;
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io::Write;
@@ -10,7 +9,7 @@ use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::{Runtime, WorkerId};
-use rsasync::task::{First, select, sleep};
+use rsasync::task::{First, join, select, sleep};
 
 /// Runs the task on worker 0, prints its lines, and stops the runtime with a report.
 pub(crate) fn run(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -62,7 +61,7 @@ async fn steps() -> Result<Vec<String>, Box<dyn Error>> {
     let greeting = String::from("hello");
     let send = client.send_all(Lease::from(greeting.as_bytes().to_vec()))?;
     let receive = server.recv(Backing::from(Vec::with_capacity(16)))?;
-    let (sent, received) = join!(send, receive).await;
+    let (sent, received) = join(send, receive).await;
     sent?.0?;
     let (received, buffer) = received?;
     received?;

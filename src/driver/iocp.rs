@@ -97,7 +97,6 @@ pub(crate) mod sys;
 mod tests;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
@@ -116,7 +115,7 @@ use sys::{Overlapped, OverlappedEntry};
 
 use super::queue::Queues;
 use crate::driver::{Delivery, filled, out_of_memory};
-use crate::memory::room;
+use crate::memory::{Arc, room};
 use crate::uring::sys as ring;
 use crate::uring::{Cqe, Sqe};
 

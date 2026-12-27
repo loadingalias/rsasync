@@ -24,7 +24,8 @@ Another free worker can take the job. Do not depend on a specific worker for con
 
 `ChildOptions::new()` has no process tree (`Tree::Alone`) and `End::Keep`. `.tree(Tree::New)` makes
 the child lead a new process tree, `.tree(Tree::Made)` on Linux and macOS takes a tree that your own
-hook made (see [Process tree](#process-tree)), and `.end(End::Kill)` sets the end policy.
+hook made (see [Process tree](#process-tree)), and `.end(End::Kill)` sets the end policy. On Windows,
+`.creation_flags(flags)` gives the flags of `CreateProcessW`, for example `CREATE_NO_WINDOW`.
 
 A spawn refuses, gives the command back in its `Refused`, and changes nothing:
 
@@ -89,13 +90,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 If you start the child yourself, give the `std::process::Child` to `Driver::adopt_child(child, options)`.
 The driver takes the piped standard streams as pipe ends.
-On Linux, it takes the pidfd if the child already has one. Otherwise it opens one.
-If that fails, the refusal returns the child with all its pipes.
+On Linux, it opens a pidfd. If that fails, for example at the file limit, the refusal returns the child
+with all its pipes.
 On Unix, the [pipe backend](pipes.md#backends) determines the mode of each end.
 The driver sets `O_NONBLOCK` for readiness polling and clears it for direct io_uring reads and writes.
-On Windows, the driver requests overlapped I/O when it starts a command.
-When you give it an existing child, the driver checks each pipe handle.
-It closes an end that cannot use overlapped I/O. That [stream](#standard-streams) reports `Reason::Unsupported`.
+On Windows, the driver checks that each pipe handle is open for overlapped I/O, as the standard library opens it.
+It closes another handle. That [stream](#standard-streams) reports `Reason::Unsupported`.
 Use `Tree::Alone` or, on Linux and macOS, `Tree::Made` if your hook made the child lead a group.
 
 An adoption refuses, gives the `std::process::Child` back, and changes nothing:
@@ -150,8 +150,7 @@ reap.
 
 1. Start the child, and keep its process handle, an `OwnedHandle`. The handle needs `SYNCHRONIZE`,
    `PROCESS_QUERY_LIMITED_INFORMATION`, and `PROCESS_TERMINATE`. For a `std::process::Child`, take its
-   piped streams, and then call `OwnedHandle::from(child)`. `CommandExt::async_pipes(true)` opens those
-   streams for overlapped I/O, which step 4 needs.
+   piped streams, and then call `OwnedHandle::from(child)`.
 2. For a tree, give the Job Object that holds the child as `job`. Its handle needs
    `JOB_OBJECT_QUERY` and `JOB_OBJECT_TERMINATE`. To keep a handle of the job, give a duplicate
    (`OwnedHandle::try_clone`).
@@ -272,13 +271,14 @@ child of `Tree::New` already leads a group, and `setsid` then fails.
 
 ### A tree on Windows
 
-With `Tree::New`, the spawn makes a new Job Object, and the child joins it when the system creates
-the child, before its first instruction (`PROC_THREAD_ATTRIBUTE_JOB_LIST`). So a grandchild that the
-child starts at once is in the tree too. Each process that a process of the job starts joins the
-job, unless the job lets it leave. `Driver::kill_tree` and `End::Kill` end the job. The spawn keeps
-the creation flags of your `Command`. A child that cannot join the job does not run, and the future
-of the spawn gives the error of the system. An adoption refuses `Tree::New` with
-`Reason::Unsupported`.
+With `Tree::New`, the spawn makes a new Job Object. The child starts suspended and joins the job before
+its first instruction. So a grandchild that the child starts at once is in the tree too. Each process
+that a process of the job starts joins the job, unless the job lets it leave. `Driver::kill_tree` and
+`End::Kill` end the job. A child that cannot join the job does not run, and the future of the spawn
+gives the error of the system. An adoption refuses `Tree::New` with `Reason::Unsupported`.
+
+The suspended start replaces the creation flags of your `Command`. Give them to
+`ChildOptions::creation_flags(flags)`.
 
 `Tree::Made` is for Linux and macOS. On Windows, give your own Job Object to
 `Driver::adopt_process`: `Driver::kill_tree` and `End::Kill` then end that job. The driver changes

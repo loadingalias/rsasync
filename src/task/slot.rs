@@ -517,12 +517,8 @@ pub(super) struct TaskRef {
     pub(super) _charge: Permit,
 }
 
-impl alloc::task::Wake for TaskRef {
-    fn wake(self: alloc::sync::Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+impl crate::memory::Wake for TaskRef {
+    fn wake(&self) {
         super::wake_task(&self.shared, self.slot, self.generation);
     }
 }
@@ -534,12 +530,8 @@ pub(super) struct RootRef {
     pub(super) _charge: Permit,
 }
 
-impl alloc::task::Wake for RootRef {
-    fn wake(self: alloc::sync::Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+impl crate::memory::Wake for RootRef {
+    fn wake(&self) {
         self.shared.wake_root();
     }
 }

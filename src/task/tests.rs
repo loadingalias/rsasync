@@ -618,7 +618,7 @@ fn the_owner_parks_at_most_until_the_deadline_and_the_coarsening_of_the_next_tim
         #[cfg(local_io)]
         None,
     );
-    let local = Rc::new(super::owner::Local::new(&budget, 1, home, 0).unwrap());
+    let local = crate::memory::Rc::new(super::owner::Local::new(&budget, 1, home, 0).unwrap());
     local.use_timers(timers, clock).unwrap();
     let waiting = Rc::new(Cell::new(None));
     let mut home = Record {

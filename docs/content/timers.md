@@ -193,8 +193,8 @@ A drop of a `Timer` also cancels it. `cancel` is for a caller that must know wha
   storage first frees the places of the dropped timers, so `Reason::Full` tells that `capacity`
   timers were live when the insert ran.
 - The storage allocates one time, in `Timers::new`. It reserves `Timers::memory(capacity)` bytes
-  from the budget before it allocates. On a 64-bit target such as aarch64 macOS, this is 56 bytes
-  and 64 bytes for each timer.
+  from the budget before it allocates. On a 64-bit target such as aarch64 macOS, this is 48 bytes
+  and 56 bytes for each timer.
 - The charge stays until the storage and each of its timers have dropped, because the timers
   share that memory.
 

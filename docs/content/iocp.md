@@ -260,7 +260,7 @@ stream (`ERROR_BROKEN_PIPE`), and a write that moved bytes before it failed give
   no overlapped I/O, such as an end of `std::io::pipe()`, with `Reason::Unsupported`.
 - A wait completion packet watches the [child](processes.md#wait-for-the-exit) process handle directly.
   Exit queues one packet. The wait needs no separate event handle or waiting thread.
-  A kill uses `TerminateProcess`. The child joins its [Job Object](processes.md#a-tree-on-windows) at creation when you request a tree.
+  A kill uses `TerminateProcess`. When you request a tree, the child joins its [Job Object](processes.md#a-tree-on-windows) before it runs.
 - A [signal stream](signals.md) takes a console control event. The console control handler posts
   a wake packet to the port of the home of each stream of the event.
 

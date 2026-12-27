@@ -33,15 +33,6 @@
 //! `probe send` sends one payload size to a `probe sink` on another host with a copy send or a
 //! zero-copy send, and prints the bytes and the busy time of its host (`probe/run-send.sh`).
 
-// `core::future::join!` sends and receives on one connection at one time.
-#![cfg_attr(
-    all(
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    feature(future_join)
-)]
-
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")

@@ -2,7 +2,7 @@
 
 Start with [a TCP service](service.md), or [port a Tokio application](tokio-port.md).
 You can also run [local and movable tasks together](../../README.md#run-both-kinds-of-task) or [drive I/O in your own loop](driver-only.md#run-the-example).
-Check [platform support](platform-support.md) and [nightly Rust requirements](unstable-features.md).
+Check [platform support](platform-support.md). The crates need stable Rust 1.101 or later.
 Each Rust example is a whole program for `src/main.rs`, or a function. `cargo xtask test` compiles them all.
 
 ## Run work

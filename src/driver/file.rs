@@ -64,7 +64,7 @@ use super::{
 use crate::blocking::Reservation;
 use crate::blocking::{Job, Submitter};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
-use crate::memory::put;
+use crate::memory::{self, put};
 use crate::sync::Arc;
 use crate::uring::Sqe;
 use crate::uring::sys::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, IORING_FSYNC_DATASYNC, ORDERED, RWF_DSYNC};
@@ -109,7 +109,7 @@ pub(crate) type Name = Vec<u16>;
 
 /// The driver and its blocking jobs keep one descriptor open until the last user drops it.
 #[cfg(target_vendor = "apple")]
-pub(super) type Handles = alloc::sync::Arc<OwnedFd>;
+pub(super) type Handles = memory::Arc<OwnedFd>;
 
 #[cfg(target_vendor = "apple")]
 enum JobFile {
@@ -1280,7 +1280,7 @@ pub(super) fn driver_waker(
     shared: &Arc<super::Shared>,
     #[cfg(target_vendor = "apple")] Queue::Soft(poller): &Queue,
 ) -> Result<core::task::Waker, AllocError> {
-    let waker = alloc::sync::Arc::try_new(DriverWaker {
+    let waker = memory::Arc::try_new(DriverWaker {
         wake: super::WakeHandle(Arc::clone(shared)),
         #[cfg(target_vendor = "apple")]
         registrar: poller.registrar(),
@@ -1288,12 +1288,8 @@ pub(super) fn driver_waker(
     Ok(core::task::Waker::from(waker))
 }
 
-impl alloc::task::Wake for DriverWaker {
-    fn wake(self: alloc::sync::Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+impl memory::Wake for DriverWaker {
+    fn wake(&self) {
         // Release each reply before the wake. The read-modify-write keeps the release
         // sequence of other jobs that finished before the same check.
         self.wake.0.jobs_woken.fetch_or(true, Ordering::Release);
@@ -1373,10 +1369,11 @@ impl Driver {
         let shared = self
             .duplicate(file.resource)
             .transpose()?
-            .map(alloc::sync::Arc::try_new)
+            .map(memory::Arc::try_new)
             .transpose()
             .map_err(super::out_of_memory)?;
-        Ok(super::FileRange::new(shared.ok_or(io::ErrorKind::NotFound)?, range))
+        let shared = shared.ok_or(io::ErrorKind::NotFound)?;
+        Ok(super::FileRange::of(super::range::RangeFile::Local(shared), range))
     }
 
     /// Opens the file at `path` with `options` (`IORING_OP_OPENAT`). The descriptor closes on
