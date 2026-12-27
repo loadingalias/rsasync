@@ -16,10 +16,11 @@
 //! `--record` listens on loopback, and gives the charged bytes of the runtime for each byte of its
 //! standard input (`probe/record.py`).
 //!
-//! With `--movable N`, the runtime also has N movable workers, and `--bursts` gives them work in
-//! bursts of 100 ms, with 100 ms between two bursts: tasks that use the CPU, tasks that send
-//! 128 KiB blocks over loopback TCP to other movable tasks, or both. The echo path stays on the
-//! local workers, so a client measures what the bursts cost it.
+//! With `--movable N`, the runtime also has N movable workers, and each worker runs on the CPU of its number.
+//! `--bursts` gives the movable workers the same work every 200 ms: tasks that use the CPU, tasks that send blocks
+//! of 128 KiB over loopback TCP to other movable tasks, or half of each. The echo path stays on the local workers, so
+//! a client measures what the bursts cost it. The server prints the time of each burst. While these times are below
+//! 200 ms, two servers do equal work.
 //!
 //! `--echo movable` serves the echo from the movable workers instead: one movable listener, and one
 //! movable task for each connection, with a buffer pool of its own. `--echo plain` serves it from
@@ -55,11 +56,18 @@ use crate::value;
 const BUFFER: usize = 16 << 10;
 /// The connections of each worker: 10,000 connections on 2 workers, with room.
 const CONNECTIONS: u32 = 8192;
-/// The time of a burst of the movable work, and of the pause after it.
-const BURST: Duration = Duration::from_millis(100);
-/// The streams of one I/O burst, and the bytes of each of their sends.
-const FLOODS: u32 = 32;
-const FLOOD_BYTES: usize = 128 << 10;
+/// The time from one burst of the movable work to the next.
+const PERIOD: Duration = Duration::from_millis(200);
+/// The tasks of one burst of each kind.
+const BURST_TASKS: u32 = 32;
+/// The steps of each CPU task, with a yield after each one, and the blocks that each stream sends. One burst takes
+/// seven workers about 100 ms.
+const STEPS: u32 = 4000;
+const BLOCKS: u32 = 200;
+const BLOCK_BYTES: usize = 128 << 10;
+
+/// Why a burst ended.
+type Failure = Box<dyn core::error::Error + Send + Sync>;
 
 /// The provided buffers of each worker for `recv_selected`: 4096 slots of 4 KiB.
 const PROVIDED: u32 = 4096;
@@ -78,10 +86,11 @@ enum Receive {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bursts {
     None,
-    /// One task for each movable worker, which uses the CPU and yields.
+    /// Tasks that use the CPU and yield.
     Cpu,
-    /// `FLOODS` tasks, which each send blocks of `FLOOD_BYTES` over loopback TCP to a movable task.
+    /// Tasks that send blocks over loopback TCP to other movable tasks.
     Io,
+    /// Half of each.
     Both,
 }
 
@@ -242,10 +251,15 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     if let Some(backend) = plan.backend {
         driver = driver.backend(backend);
     }
+    let placement = if plan.workers > 0 && plan.movable > 0 {
+        Placement::Exact((0..plan.workers + plan.movable).collect())
+    } else {
+        Placement::Dedicated
+    };
     let mut builder = Runtime::builder()
         .local_workers(plan.workers)
         .movable_workers(plan.movable)
-        .placement(Placement::Dedicated, Selection::Permissive)
+        .placement(placement, Selection::Permissive)
         .task_slots(slots)
         .driver(driver);
     #[cfg(unix)]
@@ -333,7 +347,10 @@ fn serve_local(
     }
     drop(output);
     if plan.bursts != Bursts::None {
-        return burst(&runtime.handle().map_err(|error| format!("handle: {error:?}"))?, plan);
+        return background(
+            &runtime.handle().map_err(|error| format!("handle: {error:?}"))?,
+            plan.bursts,
+        );
     }
     for member in group.into_tasks() {
         if let Ok(Err(error)) = member.join_blocking() {
@@ -365,7 +382,7 @@ fn serve_local(
     writeln!(output, "listening on {local}").map_err(|error| format!("output: {error}"))?;
     drop(output);
     if plan.bursts != Bursts::None {
-        return burst(&handle, plan);
+        return background(&handle, plan.bursts);
     }
     acceptor
         .join_blocking()
@@ -565,113 +582,86 @@ async fn echo(mut stream: TcpStream, pool: Rc<RefCell<LocalPool>>) {
     }
 }
 
-/// Gives the movable workers the bursts of `plan` until the process ends: this thread starts the
-/// tasks of each burst, which end by themselves, and sleeps to the next burst. A refused spawn
-/// leaves that task out of its burst.
-fn burst(handle: &Handle, plan: &Plan) -> Result<(), String> {
-    let sink = if plan.bursts == Bursts::Cpu {
-        None
-    } else {
-        let (addressed, address) = mpsc::channel();
-        drop(
-            handle
-                .spawn_movable(sink(addressed))
-                .map_err(|refused| format!("spawn: {:?}", refused.reason()))?,
-        );
-        Some(address.recv().map_err(|_| "the sink did not start")??)
-    };
+/// Gives the movable workers the bursts of `bursts` until the process ends.
+fn background(handle: &Handle, bursts: Bursts) -> Result<(), String> {
+    let task = handle
+        .spawn_movable(burst(bursts))
+        .map_err(|refused| refused.to_string())?;
+    task.join_blocking()
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("a burst: {error}"))
+}
+
+/// Starts the tasks of a burst each `PERIOD`, waits for them, and prints the time of the burst.
+async fn burst(bursts: Bursts) -> Result<(), Failure> {
+    let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut listener = movable::TcpListener::bind(loopback, TcpOptions::default())?.await??;
+    let address = listener.local_addr();
+    let _sink = task::spawn_movable(async move {
+        while let Ok(accept) = listener.accept()
+            && let Ok(Ok((stream, _peer))) = accept.await
+        {
+            // A refused spawn closes the stream, and the send of its flood then fails.
+            drop(task::spawn_movable_spread(drain(stream)));
+        }
+    });
+    let part = if bursts == Bursts::Both { 2 } else { 1 };
+    let mut start = Instant::now();
     loop {
-        let until = Instant::now() + BURST;
-        if plan.bursts != Bursts::Io {
-            for _ in 0..plan.movable {
-                drop(handle.spawn_movable(spin(until)));
+        let mut tasks = Vec::new();
+        for _ in 0..BURST_TASKS {
+            if bursts != Bursts::Io {
+                tasks.push(task::spawn_movable_spread(spin(STEPS / part)).map_err(|refused| refused.to_string())?);
+            }
+            if bursts != Bursts::Cpu {
+                tasks.push(
+                    task::spawn_movable_spread(flood(address, BLOCKS / part)).map_err(|refused| refused.to_string())?,
+                );
             }
         }
-        if let Some(address) = sink {
-            for _ in 0..FLOODS {
-                drop(handle.spawn_movable(flood(address, until)));
-            }
+        for task in tasks {
+            task.await??;
         }
-        std::thread::sleep(2 * BURST);
+        writeln!(std::io::stdout(), "burst: {} ms", start.elapsed().as_millis())?;
+        start += PERIOD;
+        task::sleep(start.saturating_duration_since(Instant::now()))?.await?;
     }
 }
 
-/// Uses the CPU until `until`, and yields to the pool after each 10,000 numbers.
-async fn spin(until: Instant) -> u64 {
+/// Uses the CPU for `steps` steps of 10,000 numbers, and yields to the pool after each one.
+async fn spin(steps: u32) -> Result<(), Failure> {
     let mut total = 0_u64;
-    while Instant::now() < until {
+    for _ in 0..steps {
         for number in 0..10_000_u64 {
             total = total.wrapping_add(core::hint::black_box(number).wrapping_mul(number));
         }
         task::yield_now().await;
     }
-    total
+    core::hint::black_box(total);
+    Ok(())
 }
 
-/// Accepts each stream of a flood on a loopback listener, whose address it gives first, and
-/// starts a movable task that receives the bytes of the stream.
-async fn sink(addressed: mpsc::Sender<Result<SocketAddr, String>>) {
-    let bound = async {
-        movable::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), TcpOptions::default())
-            .map_err(|refused| format!("bind: {:?}", refused.reason()))?
-            .await
-            .map_err(|_| "the bind ended".to_owned())?
-            .map_err(|error| format!("bind: {error}"))
-    };
-    let mut listener = match bound.await {
-        Ok(listener) => listener,
-        Err(error) => {
-            drop(addressed.send(Err(error)));
-            return;
-        }
-    };
-    if addressed.send(Ok(listener.local_addr())).is_err() {
-        return;
-    }
-    loop {
-        let Ok(accept) = listener.accept() else { return };
-        let Ok(Ok((stream, _peer))) = accept.await else { return };
-        // A refused spawn gives the future back, and its drop closes the stream.
-        drop(task::spawn_movable(drain(stream)));
-    }
-}
-
-/// Receives each byte of `stream` until its end, and closes it.
+/// Receives each byte of `stream` until its end.
 async fn drain(mut stream: movable::TcpStream) {
-    let mut buffer = Backing::from(Vec::with_capacity(FLOOD_BYTES));
-    loop {
-        let Ok(receive) = stream.recv(buffer) else { break };
-        let Ok((Ok(count), mut received)) = receive.await else {
-            break;
-        };
-        if count == 0 {
-            break;
-        }
+    let mut buffer = Backing::from(Vec::with_capacity(BLOCK_BYTES));
+    while let Ok(receive) = stream.recv(buffer)
+        && let Ok((Ok(1..), mut received)) = receive.await
+    {
         rsasync::buffer::BufferMut::truncate(&mut received, 0);
         buffer = received;
     }
-    if let Ok(close) = stream.close() {
-        let _closed = close.await;
-    }
 }
 
-/// Connects to the sink at `address`, sends blocks of `FLOOD_BYTES` until `until`, and closes.
-async fn flood(address: SocketAddr, until: Instant) {
-    let Ok(connect) = movable::TcpStream::connect(address, TcpOptions::default()) else {
-        return;
-    };
-    let Ok(Ok(mut stream)) = connect.await else { return };
-    let mut lease = Lease::from(vec![0x5a_u8; FLOOD_BYTES]);
-    while Instant::now() < until {
-        let Ok(send) = stream.send(lease) else { break };
-        match send.await {
-            Ok((Ok(_), sent)) => lease = sent,
-            _ => break,
-        }
+/// Connects to the sink at `address` and sends it `blocks` blocks.
+async fn flood(address: SocketAddr, blocks: u32) -> Result<(), Failure> {
+    let mut stream = movable::TcpStream::connect(address, TcpOptions::default())?.await??;
+    let mut lease = Lease::from(vec![0x5a_u8; BLOCK_BYTES]);
+    for _ in 0..blocks {
+        let (sent, returned) = stream.send_all(lease)?.await?;
+        sent?;
+        lease = returned;
     }
-    if let Ok(close) = stream.close() {
-        let _closed = close.await;
-    }
+    Ok(())
 }
 
 /// Accepts each connection on a movable listener at `address`, whose address it gives first, and

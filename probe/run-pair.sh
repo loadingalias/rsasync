@@ -18,6 +18,12 @@
 # wait behind a long poll (R432). This script builds the Tokio server outside the repository with the
 # same compiler and profile. A request has 1,024 bytes, or 16 to 4096 with `PROBE_BYTES`.
 #
+# `mixed` has one local worker for the echo on CPU 0 and seven movable workers on CPUs 1 to 7. Its fourth field gives
+# the bursts of these seven: none, cpu, io or both (`probe server --bursts`). The network gets one queue, with its
+# interrupt on CPU 0. Each other name with such a field is a server of `probe/rivals` in the commit `PROBE_RIVALS`,
+# which starts as `rivals <server> <bursts> <port>` on the same CPUs. A window is valid only when each burst ended
+# before the next one, so all servers did equal work (R803).
+#
 # With `saturate` in place of the rate, a case has two windows on one server, and it needs `PROBE_BYTES`
 # or `PROBE_BURST`. In the first, each connection always has one request outstanding, which gives the rate at
 # saturation. The second offers 70% of the lowest rate that a round before the first found for the cases with
@@ -49,6 +55,8 @@ warmup="${PROBE_WARMUP:-1}"
 window="${PROBE_WINDOW:-4}"
 bytes="${PROBE_BYTES:-}"
 server_cpus="0-$((${PROBE_CPUS:-4} - 1))"
+slices=
+[[ "$cases" != *mixed:* ]] || slices='--slice 20'
 build_env='CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1'
 [ -z "${PROBE_PROFILE:-}" ] || build_env+=' CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes"'
 
@@ -77,7 +85,18 @@ cpus="$(on "$server" nproc)"
 # A new connection can take such a port after 1 ms, and the range has room for each run of 10,000.
 on "$client" 'sudo sysctl -q -w net.ipv4.tcp_tw_reuse=1 net.ipv4.tcp_tw_reuse_delay=1 net.ipv4.ip_local_port_range="1024 65535"'
 
+if [[ "$cases" == *mixed:* ]]; then
+    on "$server" 'interface=$(awk "\$2 == \"00000000\" { print \$1; exit }" /proc/net/route)
+        sudo systemctl stop irqbalance; sudo ethtool -L "$interface" combined 1; sleep 1
+        for irq in $(ls "/sys/class/net/$interface/device/msi_irqs"); do
+            echo 0 | sudo tee "/proc/irq/$irq/smp_affinity_list" > /dev/null
+        done
+        grep "$interface" /proc/interrupts; lscpu -e=CPU,CORE'
+fi
+
 echo "== build"
+[ -z "${PROBE_RIVALS:-}" ] || git archive "$PROBE_RIVALS" probe/rivals | on "$server" "mkdir -p rivals && tar -x --strip-components 2 -C rivals
+    cp rsasync/rust-toolchain.toml rivals/ && cd rivals && cargo build --quiet --release --locked"
 on "$server" "cd ~/rsasync && $build_env cargo build --quiet --release --locked -p probe"
 on "$client" 'cd ~/rsasync && cargo build --quiet --release --locked -p probe'
 on "$server" 'cd ~/rsasync && cargo test --quiet --release --locked -p probe 2>&1 | tail -3'
@@ -199,12 +218,18 @@ def server(process):
     return (int(used[11]) + int(used[12])) / tick, switches
 
 
+def bursts():
+    """The milliseconds of each burst so far."""
+    return [int(time) for time in re.findall(r'burst: (\d+) ms', open('server.log').read())]
+
+
 held = held_back()
 if command:
     until(instant - float(first))
     client = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
 until(instant)
 work = None if command else server(first)
+burst = None if command else len(bursts())
 now, idle, processes = snapshot()
 time.sleep(seconds)
 later, idle_later, processes_later = snapshot()
@@ -221,14 +246,14 @@ else:
     cpus = [f'cpu{cpu}' for cpu in os.sched_getaffinity(int(first))]
     counts |= {'host_cpu_s': round((later - now) * os.cpu_count() - idled['cpu'], 3), 'server_cpu_s': round(used, 2),
                'server_idle': round(sum(idled[cpu] for cpu in cpus) / len(cpus) / (later - now), 3),
-               'switches': switches, 'held_back': held_back() - held,
+               'switches': switches, 'held_back': held_back() - held, 'burst_ms': bursts()[burst:],
                'pss_kib': int(re.search(r'Pss: +(\d+)', open(f'/proc/{first}/smaps_rollup').read())[1]),
                'tcp_pages': int(re.search(r'TCP:.* mem (\d+)', open('/proc/net/sockstat').read())[1])}
 print(json.dumps(counts))
 EOF
 done
 
-# Starts server `$1`, whose handler takes `$2` µs, on node 1 in place of the server before it, and
+# Starts server `$1` with the fourth field `$2` of its case, on node 1 in place of the server before it, and
 # prints its process ID.
 start_server() {
     local command probe=rsasync/target/release/probe tokio=tokio-echo/target/release/tokio-echo
@@ -237,6 +262,8 @@ start_server() {
         tokio) command="taskset -c $server_cpus $tokio $((${server_cpus#0-} + 1)) $port" ;;
         movable) command="$probe server --workers 0 --movable $cpus --echo movable --port $port --completions 64${2:+ --stall $2:1}" ;;
         tokio-mt) command="$tokio $cpus $port ${2:-0}" ;;
+        mixed) command="taskset -c 0-7 $probe server --workers 1 --movable 7 --bursts $2 --port $port --completions 64 --receives multi" ;;
+        *) command="taskset -c 0-7 rivals/target/release/rivals $1 $2 $port" ;;
     esac
     on "$server" "cd ~; ulimit -n 65536
         if [ -e server.pid ]; then kill \$(cat server.pid); while kill -0 \$(cat server.pid) 2> /dev/null; do sleep 0.05; done; fi
@@ -248,12 +275,12 @@ start_server() {
 # `$4` s. Its schedule starts 3 s after the client starts.
 client_command() {
     echo "rsasync/target/release/probe client --target $address:$port --connections $1 --rate $2 \
-        --workers $client_workers --warmup $3 --window $4 --seed 1 ${bytes:+--bytes $bytes} ${PROBE_BURST:+--connect-burst $PROBE_BURST}"
+        --workers $client_workers --warmup $3 --window $4 --seed 1 ${bytes:+--bytes $bytes} ${PROBE_BURST:+--connect-burst $PROBE_BURST} $slices"
 }
 
-# One window of the server `$1`, process `$5`, with `$2` connections at rate `$3` and a handler of `$4`
-# µs, for the load `$6` of the report. A window that a login disturbed runs again, at most two times. It
-# fails when none of the three is valid, and the case then has no result in this round.
+# One window of the server `$1`, process `$5`, with `$2` connections at rate `$3` and the fourth field `$4`,
+# for the load `$6` of the report. A window that a login disturbed or a long burst runs again, at most two times.
+# It fails when none of the three is valid, and the case then has no result in this round.
 measure() {
     local instant
     for _ in 1 2 3; do
@@ -263,10 +290,10 @@ measure() {
         on "$client" "ulimit -n 65536; python3 window.py $instant $window $((3 + warmup)) $(client_command "$2" "$3" "$warmup" "$window")" \
             > "$files/client" || { wait || true; continue; }
         wait "$!" || continue
-        jq -cs --arg server "$1" --arg load "$6" --argjson handler "${4:-0}" --argjson round "$round" \
-            '{server: $server, load: $load, handler_us: $handler, round: $round} + .[0] + .[1]' \
+        jq -cs --arg server "$1" --arg load "$6" --arg work "${4:-0}" --argjson round "$round" \
+            '{server: $server, load: $load, work: $work, round: $round} + .[0] + .[1]' \
             "$files/server" "$files/client" | tee "$files/window"
-        jq -e '.processes <= 8 and .client_processes <= 8' "$files/window" > /dev/null || continue
+        jq -e '.processes <= 8 and .client_processes <= 8 and all(.burst_ms[]; . < 200)' "$files/window" > /dev/null || continue
         cat "$files/window" >> "$files/windows"
         return
     done
@@ -300,30 +327,30 @@ profile() {
 trap 'on "$server" "kill \$(cat server.pid); rm server.pid" || true; rm -r "$files"' EXIT
 if [ -n "${PROBE_PROFILE:-}" ]; then
     for case in $cases; do
-        IFS=: read -r kind connections rate handler <<<"$case"
-        echo "== $kind, $connections connections, $rate requests/s, handler ${handler:-0} µs"
-        profile "$kind" "$connections" "$rate" "$(start_server "$kind" "$handler")"
+        IFS=: read -r kind connections rate work <<<"$case"
+        echo "== $kind, $connections connections, $rate requests/s, work ${work:-0}"
+        profile "$kind" "$connections" "$rate" "$(start_server "$kind" "$work")"
     done
     exit
 fi
 declare -A rates
 for round in $(seq 0 "${PROBE_ROUNDS:-12}"); do
     for case in $cases; do
-        IFS=: read -r kind connections rate handler <<<"$case"
+        IFS=: read -r kind connections rate work <<<"$case"
         [ "$round" != 0 ] || [ "$rate" = saturate ] || continue
-        pid="$(start_server "$kind" "$handler")"
+        pid="$(start_server "$kind" "$work")"
         if [ "$rate" != saturate ]; then
-            measure "$kind" "$connections" "$rate" "$handler" "$pid" "$rate/s" || true
+            measure "$kind" "$connections" "$rate" "$work" "$pid" "$rate/s" || true
             continue
         fi
-        measure "$kind" "$connections" saturate "$handler" "$pid" saturation || continue
-        load="$connections:$handler"
+        measure "$kind" "$connections" saturate "$work" "$pid" saturation || continue
+        load="$connections:$work"
         if [ "$round" = 0 ]; then
             found="$(jq '.achieved * 0.7 | floor' "$files/window")"
             [ "${rates[$load]:-$found}" -lt "$found" ] || rates[$load]="$found"
             continue
         fi
-        measure "$kind" "$connections" "${rates[$load]}" "$handler" "$pid" "${rates[$load]}/s, 70% of the lowest saturation" || true
+        measure "$kind" "$connections" "${rates[$load]}" "$work" "$pid" "${rates[$load]}/s, 70% of the lowest saturation" || true
     done
     cases="$(tr ' ' '\n' <<<"$cases" | tail -r | paste -sd' ' -)"
 done
@@ -336,7 +363,7 @@ for line in open(sys.argv[1]):
         continue
     if window['requests'] != window['scheduled']:
         sys.exit(f'a window has missing replies: {line}')
-    load = f"{window['connections']} connections at {window['load']}, handler {window['handler_us']} µs"
+    load = f"{window['connections']} connections at {window['load']}, work {window['work']}"
     loads.setdefault(load, {}).setdefault(window['server'], {})[window['round']] = window
 # Each cost is in µs: the CPU for each reply, and the latency. At saturation, the CPU of the host gives the
 # requests for each core.
@@ -345,16 +372,18 @@ costs = {
     'p99': lambda window: window['latency_ns']['p99'] / 1e3,
     'p99.9': lambda window: window['latency_ns']['p999'] / 1e3,
 }
+if 'slices' in window:
+    costs['p99.9 of 99% of the slices'] = lambda window: window['slices']['p999_ns']['p99'] / 1e3
 for load, servers in loads.items():
     print(f'== {load}')
     for name, windows in servers.items():
         median = lambda value: statistics.median(map(value, windows.values()))
-        cpu, p99, tail = map(median, costs.values())
-        print(f"{name}: {median(lambda window: window['achieved']):.0f} requests/s, {1e6 / cpu:.0f} for each core, host CPU {cpu:.2f} µs, "
-              f"p99 {p99:.0f} µs, p99.9 {tail:.0f} µs, idle {median(lambda window: window['server_idle']):.1%}, "
+        print(f"{name}: {median(lambda window: window['achieved']):.0f} requests/s, {1e6 / median(costs['host CPU']):.0f} for each core, "
+              + ''.join(f'{cost} {median(value):.2f} µs, ' for cost, value in costs.items())
+              + f"idle {median(lambda window: window['server_idle']):.1%}, longest burst {max(max(window['burst_ms'], default=0) for window in windows.values())} ms, "
               f"held back {sum(window['held_back'] + window['client_held_back'] for window in windows.values())}, "
               f"PSS {median(lambda window: window['pss_kib']):.0f} KiB, TCP {median(lambda window: window['tcp_pages']):.0f} pages")
-    for ours, rival in (('rsasync', 'tokio'), ('movable', 'tokio-mt')):
+    for ours, rival in [('rsasync', 'tokio'), ('movable', 'tokio-mt')] + [('mixed', name) for name in servers if name != 'mixed']:
         own, theirs = servers.get(ours, {}), servers.get(rival, {})
         rounds = own.keys() & theirs.keys()
         for name, cost in costs.items() if rounds else ():

@@ -3,7 +3,7 @@
 //!
 //! `probe server` runs an echo server on local workers, one reuse-port listener on each worker.
 //! With movable workers, it gives them bursts of CPU work, of loopback TCP work, or of both, for
-//! the mixed-mode probe (`probe/run-mixed.sh`).
+//! the mixed mode (`probe/run-pair.sh`).
 //! `probe client` offers an open-loop load to a server and prints one JSON line: the offered and
 //! the achieved rate, and the latency and the send lag at the 50th, 99th, and 99.9th percentiles.
 //! The same client measures each server, so a ratio of two servers comes from one method.
@@ -12,9 +12,9 @@
 //! probe server --workers 4 --port 7000 --completions 64
 //! probe client --target 10.0.0.2:7000 --connections 1024 --rate 1000 --workers 8 \
 //!     --warmup 5 --window 30 --seed 1 --connect-burst 32
-//! probe server --workers 1 --port 7000 --completions 64 --movable 8 --bursts both
-//! probe client --target 10.0.0.2:7000 --connections 1000 --rate 200000 --workers 15 \
-//!     --warmup 10 --window 60 --seed 1 --slice 20
+//! probe server --workers 1 --port 7000 --completions 64 --movable 7 --bursts both
+//! probe client --target 10.0.0.2:7000 --connections 1000 --rate 60000 --workers 15 \
+//!     --warmup 1 --window 10 --seed 1 --slice 20
 //! probe file --path /mnt/probe/data --block 4096 --size 4294967296 --count 40000 --seed 1 --depth 32
 //! ```
 //!

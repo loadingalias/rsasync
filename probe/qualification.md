@@ -51,14 +51,26 @@ Allow 4 KiB per connection after worker warmup.
 
 ## R803 — Mixed mode
 
-Measure a local 1 KiB TCP path and a separate 4 KiB direct-read path.
-Use RT-M1 with 120 s per phase and 20 ms slices. Measure alone, with CPU work, with I/O and with both.
-Alternate 100 ms of CPU work and 100 ms idle. Use 128 KiB sequential reads at depth 32 for storage interference.
-Match completed background bytes and compute work, foreground rate and CPU limits across implementations.
-Compare total CPU and foreground p999 against Tokio alone and split, Compio plus Tokio and Monoio plus Tokio under equal load.
-Require both named wins. Report the change from each foreground-only run separately.
-RT-M2 uses Broadwell and memcached. RT-M3 measures a kernel hazard. Neither decides this comparison.
-Allow 4 KiB per connection or outstanding read. Report worker cost separately.
+One local worker serves an echo while seven movable workers get bursts of work. Compare one rsasync runtime with one
+Tokio runtime for both, and with Tokio, Monoio or Compio for the echo next to a Tokio runtime for the bursts.
+The commit `PROBE_RIVALS` holds these servers:
+
+```sh
+export PROBE_TARGET=aws-pair-arm64 PROBE_RIVALS=evidence/R803 PROBE_WINDOW=10
+export PROBE_CASES="$(for bursts in none cpu io both; do
+  for server in mixed tokio-one tokio-split monoio-tokio compio-tokio; do echo "$server:1000:60000:$bursts"; done
+done | paste -sd' ' -)"
+DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> \
+  ~/dev-machines/dev-machine run rsasync $PROBE_TARGET --ephemeral --execute --local bash probe/run-pair.sh
+```
+
+1. Each server gets CPUs 0 to 7. The echo and the one queue of the network use CPU 0, and the bursts use the others.
+2. A burst starts every 200 ms and has a fixed amount of work. A window counts only when each burst ended before the next.
+   Set the work in `probe/src/server.rs` and in the rivals so that a burst takes about 100 ms.
+3. Send 60,000 requests of 1 KiB each second on 1,000 connections, in windows of 10 s with slices of 20 ms.
+4. The three loads with bursts decide: 1.25 for p99.9 and 1.10 for the CPU of the host. Report `none` separately.
+   All servers do the same work in the bursts, so also report the CPU above that of `none`.
+5. RT-M2 uses Broadwell and memcached. RT-M3 measures a hazard of the kernel. Neither decides this comparison.
 
 ## R804 — Random reads
 
