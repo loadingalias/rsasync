@@ -262,9 +262,9 @@ dependencies = [
 
 [[package]]
 name = "rscrypto"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f761a7e78f29ea5e01ec4e910ae3c665f32f62869ff4327fdff5398f1682cb60"
+checksum = "1e8662130f1b199332fc8a85037bdbccee0ecd9fa7faf4e91d7e9dc9b5084d5e"
 
 [[package]]
 name = "rssocket"
