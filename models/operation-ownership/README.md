@@ -666,13 +666,14 @@ A job calls a socket that does not block, so the job ends with no wait for the p
 
 The driver admits each region on its owner. The movable path holds the queue lock in
 `QueueHandle::admit` in `src/driver/plain.rs`. A refusal transfers nothing.
-On an idle local stream, `Driver::admit` can call `poller::send_now` with exclusive access.
-No competing admission or close can observe the interval between the call and its accounting.
+With the queue at rest, `send_at_once` in [`tcp.rs`](../../src/driver/tcp.rs) sends the regions of one admission with
+calls of `poller::send_now`. It has exclusive access to a local stream, and it holds the queue lock of a movable one.
+No competing admission or close can observe the interval between a call and its accounting.
 
 | Action | Production transition |
 | --- | --- |
 | `Admit` | Queue a region, including a nonblocking call with zero progress or a retryable error. |
-| `SendNow(n)` | Admit and count the first `n` bytes once. Only the suffix waits. A full send releases the lease. Here `n = 0` represents a permanent failure. The owner drops the lease and keeps the error. |
+| `SendNow(k, n)` | One call of `send_at_once` admits the `k` regions that fit together, and counts the first `n` bytes once. It releases each region that went in full. Only the suffix waits. After a full send, the next regions of the admission are one more `SendNow`. Here `n = 0` represents a permanent failure. The owner drops the leases and keeps the error. |
 | `Submit` | `record_send` takes one region or `Driver::drain` starts a queued operation. A movable stream starts one drain under its lock. The send ends before the next file range, or it is the rest of one range. |
 | `Complete(s)` | `Directions::record_sent`, `Directions::queued` or `plain::drained` adds the accepted prefix. A short send leaves the first unsent byte at the head. |
 | `StartJob(s)` | `Driver::send_files` starts the job of a range in [`range.rs`](../../src/driver/range.rs). Before this action, the send waits for room in the socket or for a job slot. A cancel ends it there. |
@@ -715,6 +716,7 @@ The limit of the bytes of one job is a short count here. The limit of the jobs o
 | `SendQueue.ByteRoom_reach.cfg` | A short send frees exactly enough room for the next region. |
 | `SendQueue.WaitForPeer_bad.cfg` | Waiting for the peer instead of cancelling a pending send violates `CloseEnds`. |
 | `DirectShort_reach`, `DirectFull_reach`, `DirectError_reach` | Admission can send a prefix, send everything or report a permanent failure. |
+| `DirectGather_reach` | One admission can send a whole region and a prefix of the next one. |
 | `SendQueue.PassFile_bad.cfg` | Regions that pass a file range violate `InOrderOnce`. |
 | `SendQueue.DropCount_bad.cfg` | A job that fails after some bytes and drops their count violates `ExactPrefix`. |
 | `SendQueue.JobWaits_bad.cfg` | A job on a socket that blocks violates `CloseEnds`. |
@@ -765,13 +767,13 @@ A permanent removal error is outside the progress claim.
 
 ## Evidence record
 
-### Send queue checks on 2026-12-24
+### Send queue checks on 2026-12-27
 
-The Mac ran all 25 `SendQueue*.cfg` profiles with Temurin 21.0.13.1+2 and TLC 1.8.0+7c00e6c4f31e.
-The 103 inputs gave `sha256:fbdaf9bcd5a0b18bf983f2ea66ff2a47eeb429115a64eb6047eebd5e6cbe767c`.
+The Mac ran all 26 `SendQueue*.cfg` profiles with Temurin 21.0.13.1+2 and TLC 1.8.0+cc8aa015febd.
+The 104 inputs gave `sha256:c1cb1bea6fc49e8c27e94aec9fc4e963dffac0691971d1d73ce04cc63c7b6b41`.
 The two searches finished with empty queues and no violation.
-`SendQueue.cfg` reached 10,062 distinct states at depth 17. `SendQueue.Wide.cfg` reached 99,834 at depth 21.
-All 13 faults violated the named property. All ten witnesses reached their targets.
+`SendQueue.cfg` reached 10,110 distinct states at depth 17. `SendQueue.Wide.cfg` reached 100,150 at depth 21.
+All 13 faults violated the named property. All 11 witnesses reached their targets.
 The other two modules and their 75 profiles share no inputs with this module. Their results below still apply.
 
 ### Registered send checks on 2026-12-20

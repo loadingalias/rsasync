@@ -59,6 +59,16 @@ impl UdpSocket {
         self.local
     }
 
+    /// Turns the coalesced receive on or off, as
+    /// [`local::UdpSocket::set_gro`](crate::local::UdpSocket::set_gro) does. It needs no driver.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when macOS turns it on, or an error of the system.
+    pub fn set_gro(&self, on: bool) -> io::Result<()> {
+        driver::set_plain_gro(&self.socket, on)
+    }
+
     /// The read half and the write half, so that a receive and a send run at one time.
     pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
         let Self {

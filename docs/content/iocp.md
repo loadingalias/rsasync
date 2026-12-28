@@ -119,7 +119,7 @@ messages of [datagram I/O](datagram-io.md#windows):
 
 | Operation | On IOCP |
 | --- | --- |
-| Bind (`Driver::bind_udp`) | System calls on the thread of the driver. `UdpOptions::gro` turns on coalesced receive (URO) with `UDP_RECV_MAX_COALESCED_SIZE` |
+| Bind (`Driver::bind_udp`) | System calls on the thread of the driver. `UdpOptions::gro` and `Driver::set_gro` set coalesced receive (URO) with `UDP_RECV_MAX_COALESCED_SIZE` |
 | One datagram, with its metadata and segment size (USO) | One overlapped `WSASendMsg` or `WSARecvMsg`, with the control messages of `rssocket` |
 | Receive into a selected buffer | A receive of zero bytes with `MSG_PEEK`, which waits for a datagram and holds no buffer. When one waits, one nonblocking `WSARecvMsg` reads it into a free buffer |
 | Batches: `send_batch` and `recv_batch` | One call for each datagram, one at a time. A send that the stack refuses ends the batch, and the report counts the datagrams before it. A batch receive waits for its first datagram, and then takes only the datagrams that wait |

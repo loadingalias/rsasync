@@ -6,8 +6,9 @@
 //! on the worker that it left: the path where a movable resource differs from a resource of a
 //! driver. Its law code is that of the driver (`tcp::Directions`). The cases after `unix:` hold on
 //! Linux and macOS only: on Windows a send goes whole or fails, and a close of a send that runs
-//! aborts the connection with no count. The cases after `ktls:` need the `tls` module of Linux. Their
-//! peer is a plain socket, whose records the test opens and seals itself ([`records`]).
+//! aborts the connection with no count. The cases after `linux:` read counts that only Linux gives. The
+//! cases after `ktls:` need the `tls` module of Linux. Their peer is a plain socket, whose records the
+//! test opens and seals itself ([`records`]).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -20,10 +21,10 @@ use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
-#[cfg(ktls_io)]
-use std::io::ErrorKind;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net;
+#[cfg(linux_kernel)]
+use std::os::fd::AsFd as _;
 use std::thread;
 
 use crate::buffer::{Backing, Buffer as _, Lease};
@@ -37,12 +38,14 @@ use crate::driver::SendCount;
 #[cfg(unix)]
 use crate::driver::tests::{FILL, unnamed_file, until_window_closes};
 use crate::driver::tests::{Log, numbered, recorded, taken};
-use crate::driver::{Backend, Config, Delivery, OperationId, Reason, SendLimits, TcpOptions};
+use crate::driver::{Backend, Config, Datagram, Delivery, OperationId, Reason, SendLimits, TcpOptions, UdpOptions};
 #[cfg(unix)]
 use crate::runtime::Shutdown;
 use crate::runtime::{ReceiveBuffers, Runtime};
+use crate::table::tests::allocations::count;
 use crate::task::control;
 use crate::task::tests::wake_after;
+use crate::udp::Received;
 
 #[cfg(ktls_io)]
 #[path = "../../../rssocket/src/ktls/tests/records.rs"]
@@ -127,12 +130,13 @@ fn sent(report: &Shutdown) -> u64 {
 /// Gives the cases of `$case`, with their bodies `$body`, a module for each surface, and in each one
 /// a test for each backend of the target.
 macro_rules! surfaces {
-    ([$($case:ident),* $(,)?] unix: [$($unix:ident),* $(,)?] ktls: [$($ktls:ident),* $(,)?] $($body:item)*) => {
+    ([$($case:ident),* $(,)?] unix: [$($unix:ident),* $(,)?] linux: [$($linux:ident),* $(,)?]
+        ktls: [$($ktls:ident),* $(,)?] $($body:item)*) => {
         /// The local types, in the root of `block_on` on the thread of the test, or on a local
         /// worker.
         mod local {
             use super::*;
-            use crate::local::{TcpListener, TcpStream};
+            use crate::local::{TcpListener, TcpStream, UdpSocket};
             #[cfg(unix)]
             use crate::runtime::WorkerId;
 
@@ -171,7 +175,7 @@ macro_rules! surfaces {
 
             $($body)*
 
-            backends! { $($case),* ; unix: $($unix),* }
+            backends! { $($case),* ; unix: $($unix),* ; alone: ; linux: $($linux),* }
 
             #[cfg(ktls_io)]
             mod kernel_tls {
@@ -184,7 +188,7 @@ macro_rules! surfaces {
         /// The movable types, in a movable task of a runtime with two movable workers.
         mod movable {
             use super::*;
-            use crate::movable::{TcpListener, TcpStream};
+            use crate::movable::{TcpListener, TcpStream, UdpSocket};
 
             /// The task goes to the other worker, and the worker that it left stays blocked until
             /// the result drops: the operations that the task started there wait at their home.
@@ -243,7 +247,7 @@ macro_rules! surfaces {
 
             $($body)*
 
-            backends! { $($case),* ; unix: $($unix),* }
+            backends! { $($case),* ; unix: $($unix),* ; alone: ; linux: $($linux),* }
 
             #[cfg(ktls_io)]
             mod kernel_tls {
@@ -260,9 +264,12 @@ surfaces! {
         a_close_releases_the_bytes_and_the_connection_that_no_operation_took,
         an_injected_accept_error_closes_the_connection_that_the_kernel_accepted,
         a_send_queue_sends_more_regions_than_one_kernel_send_takes_each_once_and_in_order,
+        a_send_queue_takes_the_regions_of_one_call_in_order_and_leaves_those_with_no_room,
+        a_send_queue_admits_behind_a_dropped_send_after_its_end,
         a_polled_receive_takes_the_bytes_of_its_buffer_and_loses_none_to_another_receive,
         a_receive_of_an_exact_size_after_a_selected_receive_takes_no_later_byte,
         a_selected_receive_with_no_free_buffer_waits_for_a_buffer_or_for_the_budget,
+        a_bound_udp_socket_turns_its_coalesced_receive_on_and_off,
     ]
     unix: [
         a_close_cancels_a_forgotten_receive_and_a_dropped_send_that_waits_in_the_kernel_and_reports_the_send,
@@ -272,6 +279,9 @@ surfaces! {
         a_file_range_between_two_regions_reaches_the_peer_once_and_in_order,
         a_file_that_ends_before_its_range_fails_the_queue_after_its_bytes,
         a_close_with_queued_file_ranges_ends_and_lets_go_of_the_file,
+    ]
+    linux: [
+        the_regions_of_one_call_reach_the_peer_in_one_segment,
     ]
     ktls: [
         records_keep_their_type_and_their_order_and_a_key_update_gives_its_probed_result,
@@ -508,6 +518,152 @@ surfaces! {
             reader.join().unwrap().unwrap()
         });
         assert!(received == numbered(0, total), "the peer read other bytes");
+    }
+
+    /// One call admits more regions than the queue has room for, with empty ones between them. The peer
+    /// reads nothing, so the socket takes a region and only a part of the next one at once. The queue
+    /// takes as many as it has room for, and leaves the others as they are. The same call then goes on
+    /// with them, and it allocates nothing.
+    fn a_send_queue_takes_the_regions_of_one_call_in_order_and_leaves_those_with_no_room(backend: Backend) {
+        const FIRST: usize = 3;
+        const LENS: [usize; 8] = [7, 0, AHEAD, 5, 0, 11, 13, 17];
+        let total = FIRST + LENS.iter().sum::<usize>();
+        let received = run(Config::new().backend(backend), move || async move {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(4)).unwrap();
+            let mut start = FIRST;
+            let mut regions = LENS.map(|len| {
+                start += len;
+                Lease::from(numbered(start - len, len))
+            });
+            // The first send of a driver makes its room.
+            stream.admit(Lease::from(numbered(0, FIRST))).unwrap();
+            let before = count();
+            let refused = stream.admit_vectored(&mut regions).unwrap_err();
+            assert_eq!(count(), before);
+            assert_eq!(refused.reason(), Reason::Full);
+            let left = refused.into_inner();
+            // The queue has room for four regions, and on Windows the first send still holds one place.
+            assert!(left >= 5, "the queue took only the first {left} regions");
+            let lens = regions.each_ref().map(Lease::initialized);
+            assert_eq!((&lens[..left], &lens[left..]), (&[0; 8][..left], &LENS[left..]));
+
+            let reader = thread::spawn(move || {
+                let mut bytes = alloc::vec![0; total];
+                peer.read_exact(&mut bytes).map(|()| bytes)
+            });
+            let end = loop {
+                match stream.admit_vectored(&mut regions) {
+                    Ok(end) => break end,
+                    Err(refused) => {
+                        assert_eq!(refused.reason(), Reason::Full);
+                        let next = regions[refused.into_inner()].initialized();
+                        stream.room(next).await.unwrap();
+                    }
+                }
+            };
+            assert_eq!(end, total as u64);
+            stream.settled(end).await.unwrap();
+            reader.join().unwrap().unwrap()
+        });
+        assert!(received == numbered(0, total), "the peer read other bytes");
+    }
+
+    /// A queue at rest sends the regions of one call with one call of the system. So a head and a short
+    /// body reach the peer in one segment, and not in one for each region. This also holds for more
+    /// regions than a send in the call of the caller takes.
+    #[cfg(linux_kernel)]
+    fn the_regions_of_one_call_reach_the_peer_in_one_segment(backend: Backend) {
+        let segments = run(Config::new().backend(backend), move || async move {
+            let (_listener, mut stream, mut peer) = connected().await;
+            stream.set_send_limits(limits(64)).unwrap();
+            let mut segments = Vec::new();
+            for regions in [2, 12, 40] {
+                let mut response = alloc::vec![Lease::from(alloc::vec![7; 100]); regions];
+                let end = stream.admit_vectored(&mut response).unwrap();
+                stream.settled(end).await.unwrap();
+                peer.read_exact(&mut alloc::vec![0; 100 * regions]).unwrap();
+                // `TCP_INFO` is 11. In `struct tcp_info`, `tcpi_data_segs_in` is at byte 152.
+                let info: [u32; 39] = rssocket::option::get(peer.as_fd(), rssocket::sys::IPPROTO_TCP, 11).unwrap();
+                segments.push(info[38]);
+            }
+            segments
+        });
+        assert_eq!(segments, [1, 2, 3]);
+    }
+
+    /// A send whose future dropped runs on, and the queue refuses a region until that send ended. Then the
+    /// region goes behind its bytes. After a cancel that left a part of the bytes, the queue takes none. On
+    /// Windows, a cancel does not stop a send that runs.
+    fn a_send_queue_admits_behind_a_dropped_send_after_its_end(backend: Backend) {
+        run(Config::new().backend(backend), || async {
+            for cancels in [false, true] {
+                let (_listener, mut stream, mut peer) = connected().await;
+                stream.set_send_limits(SendLimits::default()).unwrap();
+                let mut send = stream.send_all(Lease::from(alloc::vec![7; AHEAD])).unwrap();
+                assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut send).poll(cx))).await.is_pending());
+                if cancels {
+                    send.cancel();
+                }
+                drop(send);
+                let refused = stream.admit(Lease::from(numbered(0, 10))).unwrap_err();
+                assert_eq!(refused.reason(), Reason::Busy);
+                let reader = thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    peer.read_to_end(&mut bytes).map(|_| bytes)
+                });
+                let mut region = refused.into_inner();
+                let admitted = loop {
+                    match stream.admit(region) {
+                        Err(refused) if refused.reason() == Reason::Busy => region = refused.into_inner(),
+                        admitted => break admitted.map_err(|refused| refused.reason()),
+                    }
+                    wake_after(Duration::from_millis(1)).await;
+                };
+                if cancels && cfg!(unix) {
+                    assert_eq!(admitted, Err(Reason::Failed));
+                    continue;
+                }
+                stream.settled(admitted.unwrap()).await.unwrap();
+                stream.shutdown_write().unwrap().await.unwrap().unwrap();
+                let bytes = reader.join().unwrap().unwrap();
+                assert!(bytes.len() == AHEAD + 10 && bytes.ends_with(&numbered(0, 10)), "other bytes came");
+            }
+        });
+    }
+
+    /// A socket with no coalesced receive gets each datagram in its own receive, also after it had one:
+    /// a transport turns it off when a network driver combines datagrams with no segment size. macOS has
+    /// none to turn on.
+    fn a_bound_udp_socket_turns_its_coalesced_receive_on_and_off(backend: Backend) {
+        const SEGMENT: usize = 1000;
+        run(Config::new().backend(backend), move || async move {
+            let bind = || UdpSocket::bind(loopback(), UdpOptions::default()).unwrap();
+            let mut sender = bind().await.unwrap().unwrap();
+            let mut receiver = bind().await.unwrap().unwrap();
+            for on in [false, true, false] {
+                let set = receiver.set_gro(on);
+                if cfg!(target_vendor = "apple") {
+                    assert_eq!(set.err().map(|error| error.kind()), on.then_some(ErrorKind::Unsupported));
+                    continue;
+                }
+                set.unwrap();
+                let datagram = Datagram {
+                    segment_size: Some(SEGMENT.try_into().unwrap()),
+                    ..Datagram::new(Lease::from(numbered(0, 4 * SEGMENT)), receiver.local_addr())
+                };
+                sender.send_to(datagram).unwrap().await.unwrap().0.unwrap();
+                let mut bytes = Vec::new();
+                while bytes.len() < 4 * SEGMENT {
+                    let (received, part) = receiver.recv_from(buffer(8 * SEGMENT)).unwrap().await.unwrap();
+                    let Received { len, metadata, .. } = received.unwrap();
+                    assert!(on || len == SEGMENT, "{len} bytes in one receive with no coalescing");
+                    assert_eq!(metadata.segment_size, (len > SEGMENT).then_some(SEGMENT));
+                    bytes.extend_from_slice(part.bytes());
+                }
+                assert!(bytes == numbered(0, 4 * SEGMENT), "other bytes came");
+            }
+        });
     }
 
     /// A range of 64 MiB from the middle of a file goes after the region before it, which waits for the

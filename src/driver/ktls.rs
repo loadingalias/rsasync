@@ -255,7 +255,7 @@ impl QueueHandle {
         &self,
         driver: &mut Driver,
         socket: &PlainFd,
-        write: &plain::Direction,
+        write: &mut plain::Direction,
         (content_type, lease): (ContentType, Lease),
     ) -> Result<u64, Refused<Lease>> {
         if !seals(socket.as_fd()) {

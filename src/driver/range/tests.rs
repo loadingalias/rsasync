@@ -263,9 +263,9 @@ fn a_close_of_a_movable_stream_waits_for_the_job_of_a_range_and_not_for_a_job_sl
             let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let fd = driver.adopt_plain_stream(listener.accept().unwrap().0.into()).unwrap();
             let queue = QueueHandle::new(QUEUE).unwrap();
-            let write = Direction::default();
+            let mut write = Direction::default();
             let range = FileRange::new(Arc::clone(&file), 0..RANGE as u64);
-            queue.admit_file(&mut driver, &fd, &write, range).unwrap();
+            queue.admit_file(&mut driver, &fd, &mut write, range).unwrap();
             turn_a_while(&mut driver);
             ((fd, Direction::default(), write, Some(queue)), peer)
         };

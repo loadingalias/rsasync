@@ -524,16 +524,7 @@ impl Regions {
 
     /// Give each backing of the accepted prefix to its release. Only a split needs a new view.
     pub(super) fn take_prefix(&mut self, sent: usize, mut keep: impl FnMut(Lease)) {
-        let mut rest = sent;
-        let mut done = 0;
-        for lease in &self.leases {
-            let len = lease.initialized();
-            if rest < len {
-                break;
-            }
-            rest -= len;
-            done += 1;
-        }
+        let (done, rest) = went(&self.leases, sent);
         self.leases.drain(..done).for_each(&mut keep);
         if rest > 0
             && let Some(first) = self.leases.first_mut()
@@ -546,6 +537,15 @@ impl Regions {
     /// Takes away each region.
     pub fn clear(&mut self) {
         self.leases.clear();
+    }
+
+    /// Moves each lease of `leases` that has bytes after the other regions, and leaves an empty lease in
+    /// its place. Gives their number. It allocates only when the regions have no room.
+    pub(super) fn take(&mut self, leases: &mut [Lease]) -> usize {
+        let before = self.leases.len();
+        let full = leases.iter_mut().filter(|lease| lease.initialized() > 0);
+        self.leases.extend(full.map(core::mem::take));
+        self.leases.len() - before
     }
 
     /// Moves the first `count` regions of `other` after the regions of this one. It allocates only
@@ -567,12 +567,6 @@ impl Regions {
                 more
             })
             .count()
-    }
-
-    /// Takes away the last region.
-    #[cfg(movable_io)]
-    pub(super) fn pop_last(&mut self) -> Option<Lease> {
-        self.leases.pop()
     }
 
     /// The regions, in order.
@@ -628,18 +622,109 @@ fn message(vectors: *mut IoVec, count: usize) -> MsgHdr {
     }
 }
 
+/// The number of the first `leases` that `sent` bytes hold in full, and the bytes of the next lease that
+/// they hold.
+fn went(leases: &[Lease], sent: usize) -> (usize, usize) {
+    let (mut rest, mut done) = (sent, 0);
+    for lease in leases {
+        let len = lease.initialized();
+        if rest < len {
+            break;
+        }
+        rest -= len;
+        done += 1;
+    }
+    (done, rest)
+}
+
+/// The refusal of `leases` for `reason`: the index of the first one that has bytes.
+pub(crate) fn refuse_leases(reason: Reason, leases: &[Lease]) -> Refused<usize> {
+    Refused::new(reason, went(leases, 0).0)
+}
+
+/// The most regions of one call of a send queue at rest, whose array is on the stack. More of them go
+/// in one operation.
+#[cfg(unix)]
+const AT_ONCE_MAX: usize = 16;
+
+/// Sends the first of `leases` on the stream socket `fd` by `path`, whose send queue is at rest, in calls
+/// with no wait, while the queue has room for them and the socket takes each byte. Counts the bytes in
+/// `progress`. A lease that went in part keeps its rest. Gives the number of the leases that went in full,
+/// which the caller drops, and the error number of the socket if a call failed. The others need an
+/// operation: a lease for a zero-copy send, and more than [`AT_ONCE_MAX`] leases.
+#[cfg(unix)]
+#[inline(always)]
+pub(super) fn send_at_once(
+    (fd, path): (std::os::fd::RawFd, Path),
+    progress: &mut SendProgress,
+    limits: SendLimits,
+    leases: &mut [Lease],
+) -> (usize, Option<i32>) {
+    let copied = |lease: &&Lease| {
+        let large = limits.zero_copy_bytes_min;
+        large.is_none_or(|min| lease.initialized() < min.get())
+    };
+    // A lease with no byte needs no call.
+    let mut gone = went(leases, 0).0;
+    while gone < leases.len() {
+        let left = &mut leases[gone..];
+        let (room, _) = progress.fit(limits, left);
+        let group = left[..room].iter().take_while(copied).count();
+        let sent = match &left[..group] {
+            [] => None,
+            [one] => send_slices(fd, path, &[io::IoSlice::new(one.bytes())]),
+            many => {
+                let mut slices = [io::IoSlice::new(&[]); AT_ONCE_MAX];
+                slices.get_mut(..many.len()).and_then(|slices| {
+                    for (slice, lease) in slices.iter_mut().zip(many) {
+                        *slice = io::IoSlice::new(lease.bytes());
+                    }
+                    send_slices(fd, path, slices)
+                })
+            }
+        };
+        let sent = match sent {
+            None | Some(Ok(0)) => return (gone, None),
+            Some(Err(errno)) => return (gone, Some(errno)),
+            Some(Ok(sent)) => sent,
+        };
+        progress.admitted += sent as u64;
+        progress.accepted += sent as u64;
+        let (done, part) = went(left, sent);
+        gone += done;
+        if done < group {
+            left[done].narrow(part..).expect("the send fits the lease");
+            break;
+        }
+    }
+    (gone, None)
+}
+
 /// Sends the bytes of `slices` in order from the memory of the caller, as many as the stream socket
-/// `fd` takes by `path` with no wait. Gives `None` when it takes none now.
-#[cfg(all(unix, adapter_io))]
-pub(super) fn send_slices(fd: std::os::fd::RawFd, path: Path, slices: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
-    // An `IoSlice` has the layout of an `iovec` (its documentation), and a send writes none.
-    let regions = slices.as_ptr().cast::<IoVec>().cast_mut();
-    let header = message(regions, slices.len().min(GATHER_MAX));
-    let sent = super::poller::send_now(&path.send(Sqe::send_message(fd, &raw const header)))?;
-    Some(
-        sent.map(|sent| sent.cast_unsigned() as usize)
-            .map_err(io::Error::from_raw_os_error),
-    )
+/// `fd` takes by `path` with no wait. Gives their count or the error number of the socket, or `None`
+/// when it takes none now.
+#[cfg(unix)]
+pub(super) fn send_slices(
+    fd: std::os::fd::RawFd,
+    path: Path,
+    slices: &[io::IoSlice<'_>],
+) -> Option<Result<usize, i32>> {
+    let header;
+    let send = match slices {
+        // At most `i32::MAX` bytes, so that the count fits the result of the call.
+        [one] => {
+            let len = i32::try_from(one.len()).unwrap_or(i32::MAX);
+            Sqe::send(fd, one.as_ptr(), len.cast_unsigned())
+        }
+        // An `IoSlice` has the layout of an `iovec` (its documentation), and a send writes none.
+        _ => {
+            let regions = slices.as_ptr().cast::<IoVec>().cast_mut();
+            header = message(regions, slices.len().min(GATHER_MAX));
+            Sqe::send_message(fd, &raw const header)
+        }
+    };
+    let sent = super::poller::send_now(&path.send(send))?;
+    Some(sent.map(|sent| sent.cast_unsigned() as usize))
 }
 
 impl From<Vec<Lease>> for Regions {
@@ -923,7 +1008,7 @@ pub(crate) enum Want {
 }
 
 /// The driver and the movable queue use the same offsets and limits.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct SendProgress {
     pub(super) admitted: u64,
     pub(super) accepted: u64,
@@ -947,6 +1032,23 @@ impl SendProgress {
         (self.regions < usize::from(limits.regions.get())
             && end - self.accepted - self.files <= limits.bytes.get() as u64)
             .then_some(Ok(end))
+    }
+
+    /// The number of the first `leases` that the queue has room for now, and the offset after their last
+    /// byte. A lease with no byte needs no room.
+    #[inline]
+    pub(super) fn fit(&self, limits: SendLimits, leases: &[Lease]) -> (usize, u64) {
+        let mut next = *self;
+        let fits = |lease: &&Lease| match lease.initialized() {
+            0 => true,
+            len => next.room(limits, len).and_then(Result::ok).is_some_and(|end| {
+                next.admitted = end;
+                next.regions += 1;
+                true
+            }),
+        };
+        let count = leases.iter().take_while(fits).count();
+        (count, next.admitted)
     }
 
     /// The offset after the last byte of `part`, when the queue admits it now, or the reason of its
@@ -1875,6 +1977,12 @@ impl Directions {
         self.kept.is_none() && self.sent == Sent::Ok && self.unreported == 0
     }
 
+    /// Whether no send failed the write direction.
+    #[cfg(movable_io)]
+    pub(super) fn sends(&self) -> bool {
+        self.sent == Sent::Ok
+    }
+
     /// Takes from `earlier` the state of the direction of an operation of `kind`: what its receives
     /// or accepts keep, or the progress of its sends.
     #[cfg(movable_io)]
@@ -2744,84 +2852,89 @@ impl Driver {
     /// Another send or a close in progress gives [`Reason::Busy`]. A stream without a queue
     /// gives [`Reason::Unsupported`]. A stream of another driver gives [`Reason::Resource`].
     #[inline]
-    pub fn admit<W: AsMut<WriteHalf> + ?Sized>(&mut self, writer: &mut W, lease: Lease) -> Result<u64, Refused<Lease>> {
-        let resource = writer.as_mut().resource;
+    pub fn admit<W: AsMut<WriteHalf> + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        mut lease: Lease,
+    ) -> Result<u64, Refused<Lease>> {
+        self.admit_leases(writer.as_mut().resource, core::slice::from_mut(&mut lease))
+            .map_err(|refused| refused.map(|_| lease))
+    }
+
+    /// Admits `leases` to the send queue of `writer` in their order, as [`Driver::admit`] admits one: a
+    /// queue at rest sends them with one call of the system, for example the head and the body of a
+    /// response. The queue takes the first leases that it has room for, and leaves an empty lease in the
+    /// place of each one. Gives the offset after the last byte of all of them. The call allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// A refusal gives the reason, as [`Driver::admit`] does, and the index of the first lease that the
+    /// queue did not take. That lease and the ones after it stay in `leases`. After [`Reason::Full`],
+    /// wait for the room of that lease ([`Driver::poll_room`]), and then make the same call again: it
+    /// passes over the empty leases.
+    #[inline]
+    pub fn admit_vectored<W: AsMut<WriteHalf> + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        leases: &mut [Lease],
+    ) -> Result<u64, Refused<usize>> {
+        self.admit_leases(writer.as_mut().resource, leases)
+    }
+
+    // Inline, so that the code of `admit`, for one lease, has no loop.
+    #[inline(always)]
+    fn admit_leases(&mut self, resource: Resource, leases: &mut [Lease]) -> Result<u64, Refused<usize>> {
         let Some(owned) = self.resources.get(resource) else {
-            return Refused::err(Reason::Resource, lease);
+            return Err(refuse_leases(Reason::Resource, leases));
         };
         let limits = match owned.directions.admits(&self.table) {
             Ok(limits) => limits,
-            Err(reason) => return Refused::err(reason, lease),
+            Err(reason) => return Err(refuse_leases(reason, leases)),
         };
-        let head = &mut owned.directions.head;
-        let len = lease.initialized();
-        let Some(Ok(end)) = head.progress.room(limits, len) else {
-            return Refused::err(Reason::Full, lease);
-        };
-        if len == 0 {
-            return Ok(end);
-        }
-        #[cfg(local_io)]
-        let idle = head.progress.regions == 0;
-        // A large region goes with a zero-copy send of the queue, not at once with a copy.
-        #[cfg(all(linux_kernel, local_io))]
-        let idle = idle && head.large().is_none_or(|min| len < min.get());
-        head.progress.admitted = end;
-        // A full send on an idle stream needs no entry or completion. After a short send
-        // only the suffix enters the queue. Controlled delivery holds the whole send.
-        #[cfg(all(linux_kernel, local_io))]
-        let mut lease = lease;
-        #[cfg(all(linux_kernel, local_io))]
-        if idle
+        // A queue at rest sends in this call, with no entry and no completion. Only the bytes that the
+        // socket does not take enter the queue. Controlled delivery holds the whole send.
+        #[cfg(unix)]
+        let (gone, error) = if owned.directions.head.progress.regions == 0
             && self.control.is_none()
-            && self.queue.is_ring()
             && owned.medium == Medium::Stream
             && let Some(fd) = owned.number()
         {
-            let bytes = u32::try_from(len).unwrap_or(u32::MAX);
-            match super::poller::send_now(&Sqe::send(fd, lease.as_ptr(), bytes)) {
-                None | Some(Ok(0)) => {}
-                Some(Ok(sent)) => {
-                    let sent = sent.cast_unsigned() as usize;
-                    owned.directions.head.progress.accepted += sent as u64;
-                    if sent == len {
-                        return Ok(end);
-                    }
-                    lease.narrow(sent..).expect("the send fits the lease");
-                }
-                Some(Err(errno)) => {
-                    owned.directions.head.error = NonZeroI32::new(errno);
-                    owned.directions.sent = Sent::Reported;
-                    return Ok(end);
-                }
-            }
-        }
-        owned.directions.head.progress.regions += 1;
-        owned.directions.sent = Sent::Queued;
-        // A queue at rest sends the region at once, in the record of the stream on io_uring.
-        #[cfg(local_io)]
-        let lease = if idle {
-            match record_send(&mut self.queue, owned, resource, lease, Kind::SendAll, Taker::Queue) {
-                Ok(()) => {
-                    owned.directions.head.runs = true;
-                    self.resources.in_flight += 1;
-                    return Ok(end);
-                }
-                Err(lease) => lease,
-            }
+            let socket = (fd, owned.path(Kind::Queued, false));
+            let progress = &mut owned.directions.head.progress;
+            #[cfg(linux_kernel)]
+            let before = progress.accepted;
+            let sent = send_at_once(socket, progress, limits, leases);
+            #[cfg(linux_kernel)]
+            owned.moved(super::Half::Write, owned.directions.head.progress.accepted - before);
+            sent
         } else {
-            lease
+            (0, None)
         };
-        // The capacity of the regions is the limit, which `room` checked.
-        if let Some(queue) = self
-            .resources
-            .get(resource)
-            .and_then(|owned| owned.directions.queue.as_deref_mut())
-        {
-            queue.waiting.leases.push(lease);
+        #[cfg(not(unix))]
+        let (gone, error) = (0, None);
+        let directions = &mut owned.directions;
+        let (mut taken, mut end) = (gone, directions.head.progress.admitted);
+        if gone < leases.len() {
+            let (room, last) = directions.head.progress.fit(limits, &leases[gone..]);
+            let queues = last > end;
+            (taken, end) = (gone + room, last);
+            directions.head.progress.admitted = end;
+            if let Some(errno) = error {
+                directions.head.error = NonZeroI32::new(errno);
+                directions.sent = Sent::Reported;
+            } else if queues && let Some(queue) = directions.queue.as_deref_mut() {
+                // The capacity of the regions is the limit, which `fit` checked.
+                directions.head.progress.regions += queue.waiting.take(&mut leases[gone..taken]);
+                directions.sent = Sent::Queued;
+                self.drain(resource);
+            }
         }
-        self.drain(resource);
-        Ok(end)
+        leases[..taken].fill_with(Lease::default);
+        if taken == leases.len() {
+            Ok(end)
+        } else {
+            Refused::err(Reason::Full, taken)
+        }
     }
 
     /// Admits `range` to the send queue of `writer`, as [`Driver::admit`] admits a lease: the bytes
@@ -4050,8 +4163,8 @@ impl Driver {
         }
         let sent = send_slices(owned.number()?, owned.path(Kind::Vectored, false), slices)?;
         #[cfg(linux_kernel)]
-        owned.moved(super::Half::Write, *sent.as_ref().unwrap_or(&0));
-        Some(sent)
+        owned.moved(super::Half::Write, sent.unwrap_or(0));
+        Some(sent.map_err(io::Error::from_raw_os_error))
     }
 
     /// The poll of the send of the record of `resource` ([`Driver::send_record`]): it takes the

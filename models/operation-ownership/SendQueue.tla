@@ -129,17 +129,22 @@ Admit ==
   /\ call' = TRUE
   /\ UNCHANGED <<limit, files, next, fly, jobs, acc, peer, err, cl>>
 
-\* On an idle local stream, the owner can send during admission. No other
-\* admission or close can interleave. Zero here denotes a permanent error.
-SendNow(n) ==
-  /\ CanAdmit /\ Queued = 0 /\ fly = {} /\ adm + 1 \notin files
-  /\ adm' = adm + 1
+\* With the queue at rest, one call of the owner admits the next k regions, which
+\* fit together, and the kernel takes the first n bytes of them in that call (R818).
+\* No other admission or close can interleave. Zero here denotes a permanent error.
+SendNow(k, n) ==
+  /\ cl = "open" /\ ~err /\ Queued = 0 /\ fly = {}
+  /\ adm + k <= Regions /\ (adm + 1)..(adm + k) \cap files = {}
+  /\ k <= RegionsMax \/ Bug = "overfill"
+  /\ k * Size <= limit \/ Bug = "ignoreBytes"
+  /\ adm' = adm + k
   /\ peer' = peer \o [i \in 1..n |-> Admitted + i]
   /\ acc' = acc + (IF Bug = "countTwice" THEN 2 * n ELSE n)
-  /\ next' = IF Bug = "retryPrefix" /\ n < Size THEN next ELSE next + n
-  /\ rel' = [rel EXCEPT ![adm + 1] =
-                IF n = 0 THEN "returned"
-                ELSE IF n = Size \/ Bug = "earlyRelease" THEN "sent" ELSE "queued"]
+  /\ next' = IF Bug = "retryPrefix" /\ n < k * Size THEN next ELSE next + n
+  /\ rel' = [r \in Rg |->
+                IF r \notin (adm + 1)..(adm + k) THEN rel[r]
+                ELSE IF n = 0 THEN "returned"
+                ELSE IF Last(r) <= Admitted + n \/ Bug = "earlyRelease" THEN "sent" ELSE "queued"]
   /\ err' = (n = 0)
   /\ call' = FALSE
   /\ UNCHANGED <<limit, files, fly, jobs, cl>>
@@ -226,7 +231,7 @@ Terminated == cl = "closed" /\ UNCHANGED vars
 
 Next ==
   \/ Admit
-  \/ \E n \in 0..Size : SendNow(n)
+  \/ \E k \in Rg : \E n \in 0..(k * Size) : SendNow(k, n)
   \/ Submit
   \/ \E s \in fly : Complete(s) \/ StartJob(s) \/ JobEnds(s) \/ Fail(s) \/ Cancelled(s)
   \/ Close
@@ -284,6 +289,9 @@ CloseEnds == cl = "closing" ~> cl = "closed"
 UnreachedDirectShort == [][~(adm' > adm /\ acc' > acc /\ acc' < acc + Size)]_vars
 UnreachedDirectFull == [][~(adm' > adm /\ acc' = acc + Size)]_vars
 UnreachedDirectError == [][~(adm' > adm /\ err')]_vars
+\* One call takes a whole region and a part of the next one.
+UnreachedDirectGather ==
+  [][~(adm' > adm + 1 /\ acc' > acc + Size /\ acc' < Last(adm'))]_vars
 
 \* The kernel takes only a prefix of a send.
 ReachShortSend == \E s \in fly : s \notin fly' /\ acc' > acc /\ acc' - acc < Bytes(s)

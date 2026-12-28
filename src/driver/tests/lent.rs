@@ -78,7 +78,7 @@ impl Stream {
         assert_eq!(region.fill_from(&numbered(self.admitted, len)), len);
         self.admitted += len;
         self.queue
-            .admit(driver, &self.socket, &self.write, Lease::from(region.into_inner()))
+            .admit(driver, &self.socket, &mut self.write, Lease::from(region.into_inner()))
             .unwrap()
     }
 

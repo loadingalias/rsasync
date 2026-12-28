@@ -11,7 +11,7 @@ use core::net::SocketAddr;
 use core::task::{Context, Poll};
 use std::io;
 
-use super::{Home, Homed, Operation, poll_kept, submit};
+use super::{Home, Homed, Operation, call, poll_kept, submit};
 use crate::buffer::Backing;
 use crate::driver::{
     self, Arrivals, Cleanup, Closed, Completion, Datagram, Datagrams, Driver, Reason, Refused, Shared, UdpOptions,
@@ -70,6 +70,17 @@ impl UdpSocket {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.inner.resource.local_addr()
+    }
+
+    /// Turns the coalesced receive on or off, as [`Driver::set_gro`](crate::driver::Driver::set_gro)
+    /// does, for the receives that start after this call.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when no driver of this thread owns the socket, `Unsupported` when macOS turns it on,
+    /// or an error of the system.
+    pub fn set_gro(&self, on: bool) -> io::Result<()> {
+        call(|driver| driver.set_gro(&self.inner.resource, on))
     }
 
     /// The read half and the write half, so that a receive and a send run at one time.

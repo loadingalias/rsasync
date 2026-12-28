@@ -44,7 +44,7 @@ use core::net::SocketAddr;
 #[cfg(linux_kernel)]
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use core::task::{Context, Poll, ready};
+use core::task::{Context, Poll, Waker, ready};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -74,7 +74,9 @@ use super::{
     Arrival, Completion, Consumer, Driver, ECANCELED, Handle, Held, Kind, Medium, Payload, Reason, Refused, Shared,
     Tag, Target, borrow, number,
 };
-use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+#[cfg(unix)]
+use crate::buffer::Buffer as _;
+use crate::buffer::{Backing, Lease, WriteLoan};
 use crate::capacity::Permit;
 use crate::completion::Gone;
 use crate::memory::{self, ArcMemory, try_box, try_uninit};
@@ -476,6 +478,11 @@ pub(crate) fn set_options(socket: &PlainFd, options: TcpOptions) -> io::Result<(
     applied
 }
 
+/// Turns the coalesced receive of the UDP socket `socket` on or off, as [`Driver::set_gro`] does.
+pub(crate) fn set_gro(socket: &PlainFd, on: bool) -> io::Result<()> {
+    super::udp::set_gro(borrow(socket.socket()?), on)
+}
+
 /// The address of the peer of the stream `socket`, with the value of the kernel.
 pub(crate) fn peer_addr(socket: &PlainFd) -> io::Result<SocketAddr> {
     tcp::socket_addr(tcp::peer_address(socket.socket()?))
@@ -788,7 +795,7 @@ struct QueueState {
     /// A close or a drop of the stream started: the drain ends at its next send, or at its cancel.
     closing: bool,
     /// Only the write half can wait. Close takes the stream and replaces that waiter.
-    waker: Option<core::task::Waker>,
+    waker: Option<Waker>,
     /// The zero-copy sends, when the limits select them.
     #[cfg(linux_kernel)]
     loans: Option<Loans>,
@@ -889,23 +896,22 @@ impl QueueState {
         }
     }
 
-    /// Whether the queue can admit bytes now, for a stream whose write direction is `write`, or the
-    /// reason of the refusal.
-    fn admits(&self, write: &Direction) -> Result<(), Reason> {
+    /// Whether the queue can admit bytes now, or the reason of the refusal.
+    const fn admits(&self) -> Result<(), Reason> {
         if self.error.is_some() {
             Err(Reason::Failed)
-        } else if self.closing || write.tail.is_some() {
+        } else if self.closing {
             Err(Reason::Busy)
         } else {
             Ok(())
         }
     }
 
-    /// The offset after the last byte of `part`, when the queue admits it now, for a stream whose
-    /// write direction is `write`, or the reason of its refusal.
+    /// The offset after the last byte of `part`, when the queue admits it now, or the reason of its
+    /// refusal.
     #[cfg(unix)]
-    fn part_room(&self, write: &Direction, part: &Part) -> Result<u64, Reason> {
-        self.admits(write)?;
+    fn part_room(&self, part: &Part) -> Result<u64, Reason> {
+        self.admits()?;
         self.progress.part_room(self.limits, part)
     }
 }
@@ -1079,54 +1085,79 @@ impl QueueHandle {
         });
     }
 
-    /// Admits `lease` to the send queue of the stream `socket`, whose write direction is `write`.
-    /// With no drain, it starts one with `driver` as its home. Gives the offset after the last
-    /// byte of the lease.
+    /// Admits `lease` to the send queue of the stream `socket`, as [`Driver::admit`] does.
     pub(crate) fn admit(
         &self,
         driver: &mut Driver,
         socket: &PlainFd,
-        write: &Direction,
-        lease: Lease,
+        write: &mut Direction,
+        mut lease: Lease,
     ) -> Result<u64, Refused<Lease>> {
+        self.admit_vectored(driver, socket, write, core::slice::from_mut(&mut lease))
+            .map_err(|refused| refused.map(|_| lease))
+    }
+
+    /// Admits `leases` to the send queue of the stream `socket`, whose write direction is `write`, as
+    /// [`Driver::admit_vectored`] does. With no drain, the bytes that the socket does not take in this
+    /// call start one with `driver` as its home.
+    pub(crate) fn admit_vectored(
+        &self,
+        driver: &mut Driver,
+        socket: &PlainFd,
+        write: &mut Direction,
+        leases: &mut [Lease],
+    ) -> Result<u64, Refused<usize>> {
         let queue = &self.0;
+        // The checks of the direction and of the driver can drop the leases of other operations, and the
+        // destructor of a lease can read the queue. So neither a check nor a drop of a lease holds the lock.
+        let free = write.settle();
+        let opens = driver.can_open();
         let mut state = queue.lock();
-        let len = lease.initialized();
-        if let Err(reason) = state.admits(write) {
-            return Refused::err(reason, lease);
+        let drains = state.drain.is_some();
+        if let Err(reason) = state.admits().and(free).and(if drains { Ok(()) } else { opens }) {
+            return Err(tcp::refuse_leases(reason, leases));
         }
-        let Some(Ok(end)) = state.progress.room(state.limits, len) else {
-            return Refused::err(Reason::Full, lease);
-        };
-        if len == 0 {
-            return Ok(end);
-        }
-        if state.drain.is_some() {
-            // The drain takes the region at the end of its send of the kernel.
-            state.waiting.push(lease);
+        let limits = state.limits;
+        // Only the write half admits, so with no drain nothing else changes the progress.
+        #[cfg(unix)]
+        let (gone, error) = if !drains && driver.control.is_none() && socket.medium == Medium::Stream {
+            let path = (socket.as_raw_fd(), socket.path(Kind::Queued, false));
+            #[cfg(linux_kernel)]
+            let before = state.progress.accepted;
+            let sent = tcp::send_at_once(path, &mut state.progress, limits, leases);
+            #[cfg(linux_kernel)]
+            socket.moved(Half::Write, state.progress.accepted - before);
+            sent
         } else {
-            // Only the write half admits, and no drain runs. Starting one can process
-            // other operations and drop their leases, so release the lock first.
-            let mut regions = mem::replace(&mut state.spare, Regions::with_capacity(0));
-            let limits = state.limits;
-            drop(state);
-            regions.push(lease);
-            let started = driver.start_drain(socket, (Front::new(regions, limits), Arc::clone(queue)));
-            state = queue.lock();
-            match started {
-                Ok(drain) => state.drain = Some(drain),
-                Err(refused) => {
-                    let reason = refused.reason();
-                    let mut regions = refused.into_inner().0.regions;
-                    let lease = regions.pop_last().expect("a refused drain keeps the lease it received");
-                    state.spare = regions;
-                    return Refused::err(reason, lease);
-                }
-            }
-        }
-        state.progress.regions += 1;
+            (0, None)
+        };
+        #[cfg(not(unix))]
+        let (gone, error) = (0, None);
+        let (room, end) = state.progress.fit(limits, &leases[gone..]);
+        let taken = gone + room;
+        let queues = end > state.progress.admitted;
         state.progress.admitted = end;
-        Ok(end)
+        if error.is_some() {
+            state.error = error;
+        } else if drains {
+            // The drain takes the regions at the end of its send of the kernel.
+            state.progress.regions += state.waiting.take(&mut leases[gone..taken]);
+        } else if queues {
+            let mut regions = mem::replace(&mut state.spare, Regions::with_capacity(0));
+            state.progress.regions = regions.take(&mut leases[gone..taken]);
+            drop(state);
+            let front = (Front::new(regions, limits), Arc::clone(queue));
+            let drain = driver.start_drain(socket, front);
+            state = queue.lock();
+            state.drain = Some(drain.expect("the driver has room for the drain"));
+        }
+        drop(state);
+        leases[..taken].fill_with(Lease::default);
+        if taken == leases.len() {
+            Ok(end)
+        } else {
+            Refused::err(Reason::Full, taken)
+        }
     }
 
     /// Admits `range` to the send queue of the stream `socket`, as [`admit`](Self::admit) admits a
@@ -1136,7 +1167,7 @@ impl QueueHandle {
         &self,
         driver: &mut Driver,
         socket: &PlainFd,
-        write: &Direction,
+        write: &mut Direction,
         range: FileRange,
     ) -> Result<u64, Refused<FileRange>> {
         self.admit_part(driver, socket, write, Part::File(range))
@@ -1151,12 +1182,13 @@ impl QueueHandle {
         &self,
         driver: &mut Driver,
         socket: &PlainFd,
-        write: &Direction,
+        write: &mut Direction,
         part: Part,
     ) -> Result<u64, Refused<Part>> {
         let (queue, len, in_file) = (&self.0, part.len(), part.in_file());
+        let free = write.settle();
         let mut state = queue.lock();
-        if let Err(reason) = state.part_room(write, &part) {
+        if let Err(reason) = free.and_then(|()| state.part_room(&part)) {
             return Refused::err(reason, part);
         }
         if in_file > 0 && driver.blocking.is_none() {
@@ -1176,7 +1208,7 @@ impl QueueHandle {
             state.parts = parts;
         }
         // Only the write half admits, but the drain can fail outside the lock.
-        let end = match state.part_room(write, &part) {
+        let end = match state.part_room(&part) {
             Ok(end) => end,
             Err(reason) => return Refused::err(reason, part),
         };
@@ -1350,6 +1382,27 @@ impl Direction {
         self.tail.is_none() && self.chain.is_none()
     }
 
+    /// Takes the end of each send whose future dropped, as the next send of the direction does, so that the
+    /// send queue or the keys of kernel TLS can have the direction. [`Reason::Busy`] while a send runs, and
+    /// [`Reason::Failed`] after one that failed the direction.
+    pub(crate) fn settle(&mut self) -> Result<(), Reason> {
+        if self.tail.is_some() {
+            if self.chain.is_none() {
+                self.chain = Some(chain()?);
+            }
+            if let Some(chain) = &mut self.chain {
+                chain.before[0] = self.tail.take();
+                chain.settle(&Context::from_waker(Waker::noop()), false);
+                self.tail = chain.before[0].take();
+            }
+        }
+        match &self.chain {
+            _ if self.tail.is_some() => Err(Reason::Busy),
+            Some(chain) if !chain.flow.sends() => Err(Reason::Failed),
+            _ => Ok(()),
+        }
+    }
+
     /// Starts a receive into `buffer` on `socket`, with `driver` as its home.
     pub(crate) fn recv(&mut self, driver: &mut Driver, fd: &PlainFd, buffer: Backing) -> Result<(), Refused<Backing>> {
         // Ordering: `Relaxed`: a hint, which the receive before this one on the direction set.
@@ -1374,7 +1427,8 @@ impl Direction {
     /// the send, and the driver records no operation. A part of the bytes ends a
     /// [`Kind::Send`] at once too, as an operation, so that a drop of its future owes that count as
     /// a short send does. The operation of a [`Kind::SendAll`] sends the rest. An error of the
-    /// stream ends each kind in the same way: a second call can give another error.
+    /// stream ends each kind in the same way: a second call can give another error. A refusal sent no
+    /// byte.
     #[inline]
     pub(crate) fn send(
         &mut self,
@@ -1385,6 +1439,9 @@ impl Direction {
     ) -> Result<Option<(io::Result<usize>, Lease)>, Refused<Lease>> {
         #[cfg(unix)]
         let tried = if self.calls_now(driver) && fd.medium == Medium::Stream {
+            if let Err(reason) = driver.can_open() {
+                return Refused::err(reason, lease);
+            }
             let bytes = lease.bytes();
             // At most `i32::MAX` bytes, so that the count fits the result of an operation.
             let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX).cast_unsigned();
@@ -1438,8 +1495,8 @@ impl Direction {
         }
         let sent = tcp::send_slices(fd.as_raw_fd(), fd.path(Kind::Vectored, false), slices)?;
         #[cfg(linux_kernel)]
-        fd.moved(Half::Write, *sent.as_ref().unwrap_or(&0));
-        Some(sent)
+        fd.moved(Half::Write, sent.unwrap_or(0));
+        Some(sent.map_err(io::Error::from_raw_os_error))
     }
 
     /// Starts a send of the bytes of `regions` in order, in one operation, on `socket`, with

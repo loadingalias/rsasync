@@ -171,6 +171,11 @@ Check `truncated` before parsing. If it is true, the buffer holds only the bytes
 With generic receive offload (GRO), one buffer can hold several datagrams from one peer. Set `gro` to enable it.
 When `metadata.segment_size` is present, split the payload at that interval. The last datagram can be shorter.
 
+`Driver::set_gro(&socket, on)`, or `socket.set_gro(on)` in a task, changes this on a bound socket for the receives that start after the call.
+Turn it off when a receive holds several datagrams with no segment size:
+[some network drivers of Windows](https://github.com/quinn-rs/quinn/issues/2041) combine datagrams and do not give their size.
+Datagrams that the system combined before the call can still arrive together. Discard such a receive.
+
 On Windows Server 2025 x64 and Windows 11 ARM64, a queued oversized datagram gave the same results in both [IOCP packet modes](iocp.md#skip-on-success).
 
 - With your buffer, `WSARecvMsg` returned `WSA_IO_PENDING`. The driver kept the buffer until one packet reported `STATUS_BUFFER_OVERFLOW`.
@@ -308,7 +313,7 @@ For one socket on each worker, see [Bind one socket on each worker](runtime.md#b
 
 ## Use UDP from a movable task
 
-`rsasync::movable::UdpSocket` is `Send`. It supports `bind`, `local_addr`, `send_to`, `send_batch`, `recv_from`, `close`, `split` and the [three poll methods](#keep-a-receive-and-a-send-in-flight-with-no-future).
+`rsasync::movable::UdpSocket` is `Send`. It supports `bind`, `local_addr`, `set_gro`, `send_to`, `send_batch`, `recv_from`, `close`, `split` and the [three poll methods](#keep-a-receive-and-a-send-in-flight-with-no-future).
 The socket owns its descriptor and uses no driver resource slot. If the runtime budget cannot cover it, bind returns `OutOfMemory`.
 
 The starting worker's driver keeps each operation until it ends. Any worker can take the result.

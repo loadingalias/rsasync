@@ -326,6 +326,18 @@ impl<T> Table<T> {
         self.used == self.limit
     }
 
+    /// The slot that the next [`begin`](Self::begin) takes, or `None` when no slot is free.
+    #[cfg(movable_io)]
+    pub(crate) const fn next(&self) -> Option<u32> {
+        if self.is_full() {
+            None
+        } else if self.free == NIL {
+            Some(self.used)
+        } else {
+            Some(self.free)
+        }
+    }
+
     /// Records an operation before its submission: its resources and its shape. Its consumer has
     /// interest. Refuses when no slot is free.
     #[inline(always)]

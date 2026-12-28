@@ -234,7 +234,7 @@ pub(crate) use plain::Room;
 #[cfg(movable_io)]
 pub(crate) use plain::{
     CloseParts, Direction, PlainFd, QueueHandle, local_addr as plain_local_addr, options as plain_options,
-    peer_addr as plain_peer_addr, set_options as set_plain_options, socket as plain_socket,
+    peer_addr as plain_peer_addr, set_gro as set_plain_gro, set_options as set_plain_options, socket as plain_socket,
     udp_socket as plain_udp_socket,
 };
 #[cfg(movable_io)]
@@ -248,7 +248,7 @@ pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
 #[cfg(all(movable_io, linux_kernel))]
 pub(crate) use ready::{Events, ReadyQueue};
 #[cfg(local_io)]
-pub(crate) use tcp::{ReceivedBytes, received};
+pub(crate) use tcp::{ReceivedBytes, received, refuse_leases};
 #[cfg(movable_io)]
 pub(crate) use tcp::{received_selected, sent, sent_all, sent_regions, shut};
 #[cfg(movable_io)]
@@ -3714,6 +3714,27 @@ impl Driver {
     #[cold]
     fn make_room(&mut self, entries: u32) -> bool {
         self.queue.submit(0).is_ok() && self.queue.room() >= entries
+    }
+
+    /// Whether [`open`](Self::open) takes an operation of one entry now, or the reason of its refusal.
+    /// A movable send asks before it calls its socket, because no refusal can follow a part of its bytes.
+    #[cfg(movable_io)]
+    #[inline]
+    fn can_open(&mut self) -> Result<(), Reason> {
+        if self.table.is_full() {
+            self.take_requests();
+        }
+        let slot = self.table.next();
+        if slot
+            .and_then(|slot| self.shared.entries.reach(slot, Entry::new))
+            .is_none()
+        {
+            Err(Reason::Operations)
+        } else if self.room(1) {
+            Ok(())
+        } else {
+            Err(Reason::Queue)
+        }
     }
 
     /// The future of the operation `id`, which this call of the driver opened. Its drop cancels the

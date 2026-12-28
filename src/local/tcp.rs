@@ -570,9 +570,9 @@ impl TcpStream {
     ///     let mut stream = TcpStream::connect(listener.local_addr()?, TcpOptions::default())?.await??;
     ///     stream.set_send_limits(SendLimits::default())?;
     ///
-    ///     // Each admission is at once. The driver sends the head, and then the body.
-    ///     stream.admit(Lease::from(b"head:".to_vec()))?;
-    ///     let end = stream.admit(Lease::from(b"body".to_vec()))?;
+    ///     // The admission is at once. One call of the system sends the head and the body.
+    ///     let mut response = [Lease::from(b"head:".to_vec()), Lease::from(b"body".to_vec())];
+    ///     let end = stream.admit_vectored(&mut response)?;
     ///     stream.settled(end).await?;
     ///     assert_eq!(stream.accepted()?.bytes, end);
     ///
@@ -605,6 +605,59 @@ impl TcpStream {
     /// again only if [`TcpStream::room`] succeeds.
     pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
         super::admit(self.inner.resource.as_mut(), lease)
+    }
+
+    /// Admits `leases` to the send queue in their order, as
+    /// [`Driver::admit_vectored`](crate::driver::Driver::admit_vectored) does: a queue at rest sends
+    /// them with one call of the system. It leaves an empty lease in the place of each one that the
+    /// queue took, and gives the offset after the last byte of all of them.
+    ///
+    /// ```
+    /// use std::error::Error;
+    ///
+    /// use rsasync::buffer::{Buffer as _, Lease};
+    /// use rsasync::driver::Reason;
+    /// use rsasync::local::TcpStream;
+    ///
+    /// /// Admits each region of a response, which can be longer than the room of the queue.
+    /// async fn respond(stream: &mut TcpStream, regions: &mut [Lease]) -> Result<u64, Box<dyn Error>> {
+    ///     loop {
+    ///         match stream.admit_vectored(regions) {
+    ///             Ok(end) => return Ok(end),
+    ///             Err(refused) if refused.reason() == Reason::Full => {
+    ///                 let next = refused.into_inner();
+    ///                 stream.room(regions[next].initialized()).await?;
+    ///             }
+    ///             Err(refused) => return Err(refused.into()),
+    ///         }
+    ///     }
+    /// }
+    /// # use std::io::Read as _;
+    /// # use rsasync::driver::{SendLimits, TcpOptions};
+    /// # use rsasync::runtime::Runtime;
+    /// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    /// # let address = listener.local_addr()?;
+    /// # Runtime::builder().build()?.block_on(async move {
+    /// #     let mut stream = TcpStream::connect(address, TcpOptions::default())?.await??;
+    /// #     stream.set_send_limits(SendLimits::default())?;
+    /// #     let mut regions: Vec<Lease> = (0..40).map(|byte| Lease::from(vec![byte])).collect();
+    /// #     let end = respond(&mut stream, &mut regions).await?;
+    /// #     stream.settled(end).await?;
+    /// #     stream.close()?.await?;
+    /// #     Ok::<(), Box<dyn Error>>(())
+    /// # })??;
+    /// # let mut received = Vec::new();
+    /// # listener.accept()?.0.read_to_end(&mut received)?;
+    /// # assert_eq!(received, (0..40).collect::<Vec<u8>>());
+    /// # Ok::<(), Box<dyn Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A refusal gives the reason from `Driver::admit_vectored`, and the index of the first lease that
+    /// the queue did not take. That lease and the ones after it stay in `leases`.
+    pub fn admit_vectored(&mut self, leases: &mut [Lease]) -> Result<u64, Refused<usize>> {
+        super::admit_vectored(self.inner.resource.as_mut(), leases)
     }
 
     /// Admits `range` of a file to the send queue, as

@@ -97,6 +97,7 @@ That is the check of each other system too. On the driver:
   counts them. That datagram and the datagrams after it stay unsent. The next batch, which starts
   with that datagram, gives `NoSegmentation`. Send its contents as one datagram for each segment.
 - `bind_udp` with `UdpOptions::gro` gives `Unsupported` (`ENOTSUP`), and the driver binds nothing.
+  `Driver::set_gro` gives the same error when it turns the coalesced receive on.
 
 The driver does not use the private batch calls `sendmsg_x` and `recvmsg_x` of
 [datagram I/O](datagram-io.md#macos). A batch is one call for each datagram.

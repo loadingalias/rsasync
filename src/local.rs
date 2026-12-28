@@ -585,6 +585,15 @@ impl WriteHalf<'_> {
         admit(self.write, lease)
     }
 
+    /// Admits `leases` to the send queue in their order, as [`TcpStream::admit_vectored`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::admit_vectored`].
+    pub fn admit_vectored(&mut self, leases: &mut [Lease]) -> Result<u64, Refused<usize>> {
+        admit_vectored(self.write, leases)
+    }
+
     /// Admits `range` of a file to the send queue, as [`TcpStream::admit_file`] does.
     ///
     /// # Errors
@@ -642,6 +651,12 @@ fn send_vectored_zero_copy(
 /// home call, and the driver call is inline.
 fn admit(write: &mut driver::WriteHalf, lease: Lease) -> Result<u64, Refused<Lease>> {
     submit_any(lease, |driver, lease| driver.admit(write, lease))
+}
+
+/// Admits `leases` to the send queue of `write`, as [`admit`] admits one.
+fn admit_vectored(write: &mut driver::WriteHalf, leases: &mut [Lease]) -> Result<u64, Refused<usize>> {
+    with_driver(leases, |driver, leases| driver.admit_vectored(write, leases))
+        .unwrap_or_else(|leases| Err(driver::refuse_leases(Reason::NoDriver, leases)))
 }
 
 /// Admits `range` to the send queue of `write`, as [`admit`] admits a lease.

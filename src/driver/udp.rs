@@ -161,19 +161,23 @@ impl UdpOptions {
         if self.dont_fragment {
             rssocket::udp::set_dont_fragment(socket)?;
         }
-        #[cfg(linux_kernel)]
-        if self.gro {
-            rssocket::udp::set_gro(socket, true)?;
+        if self.gro { set_gro(socket, true) } else { Ok(()) }
+    }
+}
+
+/// Turns the coalesced receive of `socket` on or off: GRO, or URO on Windows. macOS has none to turn on.
+pub(super) fn set_gro(socket: Borrowed<'_>, on: bool) -> io::Result<()> {
+    cfg_select! {
+        linux_kernel => rssocket::udp::set_gro(socket, on),
+        target_os = "windows" => rssocket::udp::set_uro(socket, on),
+        _ => {
+            let _ = socket;
+            if on {
+                Err(io::Error::from_raw_os_error(ENOTSUP))
+            } else {
+                Ok(())
+            }
         }
-        #[cfg(target_os = "windows")]
-        if self.gro {
-            rssocket::udp::set_uro(socket, true)?;
-        }
-        #[cfg(target_vendor = "apple")]
-        if self.gro {
-            return Err(io::Error::from_raw_os_error(ENOTSUP));
-        }
-        Ok(())
     }
 }
 
@@ -707,6 +711,24 @@ impl Driver {
             options.apply(socket)
         })?;
         Ok(Operation::new(completion, bound))
+    }
+
+    /// Turns the coalesced receive of `socket` on or off, as [`UdpOptions::gro`] does at the bind, for
+    /// the receives that start after this call. Turn it off when a receive gives several datagrams with
+    /// no segment size: some network drivers of Windows combine datagrams and do not tell their size.
+    /// Datagrams that the system combined before the call can still arrive together, and then with no
+    /// segment size.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a socket of another driver, `Unsupported` when macOS turns it on, or an error of
+    /// the system.
+    pub fn set_gro(&self, socket: &UdpSocket, on: bool) -> io::Result<()> {
+        let fd = self
+            .resources
+            .borrow(socket.read.resource)
+            .ok_or(io::ErrorKind::NotFound)?;
+        set_gro(fd, on)
     }
 
     /// Sends `datagram`. The future gives the number of datagrams that went, all of them or none,

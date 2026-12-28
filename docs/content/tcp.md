@@ -32,6 +32,7 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::peer_addr(&stream)`, `Driver::local_addr(&stream)` | Nothing | `io::Result<SocketAddr>`, at once. See [The addresses of a stream](#the-addresses-of-a-stream) | None |
 | `Driver::set_send_limits(&mut writer, limits, &budget)` | Nothing | `()`, at once: the stream has a send queue. See [Send in order through a queue](#send-in-order-through-a-queue) | `Refused<()>` |
 | `Driver::admit(&mut writer, lease)` | Nothing | `u64`, at once: the offset after the last byte of the lease | `Refused<Lease>`, with the lease |
+| `Driver::admit_vectored(&mut writer, &mut leases)` | Nothing | `u64`, at once: the offset after the last byte of all of the leases | `Refused<usize>`, with the index of the first lease that the queue did not take. That lease and the later ones stay in `leases` |
 | `Driver::admit_file(&mut writer, range)` | Nothing | `u64`, at once: the offset after the last byte of a range of a file. On Linux and macOS. See [Send a file](#send-a-file) | `Refused<FileRange>`, with the range |
 | `Driver::install_send_keys`, `Driver::install_receive_keys`, `Driver::admit_record`, `Driver::received_record` | Nothing | At once. On Linux, with the feature `ktls`. See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) | `Refused<Lease>` of `admit_record`, with the lease |
 | `Driver::accepted(&writer)` | Nothing | `io::Result<Accepted>`, at once, with no system call | None |
@@ -290,9 +291,9 @@ The driver sends the regions in order. You need no future for each region.
 
 A local stream has the same calls with no driver argument: `TcpStream::set_send_limits(limits)`
 charges the budget of its owner, and `TcpStream::admit(lease)`, `accepted`, `room`, and `settled`
-follow the steps below. On io_uring, an empty local queue first tries a nonblocking send.
+follow the steps below. On Linux and macOS, an empty queue first tries a nonblocking send in the call.
 A full send uses no queue entry. After a short send, only the remaining bytes enter the queue.
-The queue sends one waiting region without an operation slot.
+On io_uring, a local queue sends one waiting region without an operation slot.
 
 Before you close a stream, call `stream.settled(end).await` if the last reply must reach the kernel.
 Use the final offset from `admit`. A peer can finish sending requests while it still waits for replies.
@@ -305,6 +306,9 @@ A close cancels any send that still runs.
    each region. Only a gathered zero-copy send needs an extra array.
 2. Call `Driver::admit(&mut stream, lease)` for each region. It returns at once with the offset
    after the last byte of the region, counted from the first byte that the queue admitted. An offset confirms admission. A send can still fail, even during admission.
+   When several regions are ready, such as the head and the body of a response, admit them with one
+   `Driver::admit_vectored(&mut stream, &mut leases)`. An empty queue then sends them with one system call, in
+   place of one for each region.
 3. Read the progress with `Driver::accepted(&stream)`: `Accepted::bytes` counts the bytes that
    the kernel took, and `Accepted::error` gives the error that failed the write direction. A
    region went in full when `bytes` reaches its offset.
@@ -354,6 +358,7 @@ one socket in flight could run out of order on io_uring, so the driver never has
 | Case | Result |
 | --- | --- |
 | The queue has no room | `Reason::Full` returns the lease. Wait for room before you try again. |
+| The queue has room for a part of the leases of `admit_vectored` | It takes them from the front and leaves an empty lease in the place of each one. `Reason::Full` gives the index of the first lease that it did not take. Wait for the room of that lease, and then make the same call again: it passes over the empty leases. |
 | The region exceeds the byte limit or its end exceeds `u64::MAX` | Admission returns the lease with `Reason::Full`. The wait returns `InvalidInput`. Split the region or use a new stream when offsets run out. |
 | The write direction failed | `Reason::Failed` returns the lease. A wait for room returns the error. A wait for an accepted offset still succeeds. |
 | Another send of the direction runs or waits, or the close started | `Refused` with `Reason::Busy`, with the lease |
@@ -583,7 +588,7 @@ same as on the driver.
 | `stream.shutdown_write()` | `Driver::shutdown_write` |
 | `options()`, `set_options(options)` | `Driver::options`, `Driver::set_options` |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
-| `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::accepted` |
+| `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.admit_vectored(&mut leases)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::admit_vectored`, `Driver::accepted` |
 | `stream.admit_file(range)` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
 | `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
@@ -836,7 +841,7 @@ only its operations have a home:
 | `stream.split()` | `TcpStream::split`: a `movable::ReadHalf` (`recv`, `recv_selected`) and a `movable::WriteHalf` (`send`, `send_all`, `send_vectored`, `shutdown_write`) |
 | `stream.options()`, `stream.set_options(options)` | `Driver::options`, `Driver::set_options`, with no driver |
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
-| `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
+| `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.admit_vectored(&mut leases)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
 | `stream.admit_file(range)`, and the same on `movable::WriteHalf` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
 | `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |

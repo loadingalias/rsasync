@@ -96,7 +96,7 @@ impl WriteHalf<'_> {
     ///
     /// As for [`TcpStream::install_send_keys`].
     pub fn install_send_keys(&mut self, keys: &Keys, sequence: u64) -> io::Result<()> {
-        let free = self.write.is_free() && !self.queue.is_some_and(QueueHandle::queued);
+        let free = self.write.settle().is_ok() && !self.queue.is_some_and(QueueHandle::queued);
         driver::install_plain(self.socket, Direction::Send, free, keys, sequence)
     }
 

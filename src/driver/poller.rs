@@ -1240,7 +1240,6 @@ pub(crate) fn duplicate(fd: BorrowedFd<'_>, floor: RawFd) -> io::Result<OwnedFd>
 /// Runs the stream send `sqe` in the call of its caller, with no wait. Gives the count, or the error
 /// of the socket, or `None` when no byte went and an operation must wait: the socket takes no byte
 /// now, or macOS has no memory for it.
-#[cfg(any(movable_io, adapter_io, all(linux_kernel, local_io)))]
 #[inline]
 pub(super) fn send_now(sqe: &Sqe) -> Option<Result<i32, i32>> {
     match call(sqe, None) {

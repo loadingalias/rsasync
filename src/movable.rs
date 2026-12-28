@@ -402,7 +402,19 @@ impl TcpStream {
     /// A refusal, with the lease, as for `local::TcpStream::admit`, and `Reason::NoDriver` when
     /// no driver runs on this thread to start the drain.
     pub fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
-        admit(&self.socket, &self.write, self.queue.as_ref(), lease)
+        admit(&self.socket, &mut self.write, self.queue.as_ref(), lease)
+    }
+
+    /// Admits `leases` to the send queue in their order, as
+    /// [`local::TcpStream::admit_vectored`](crate::local::TcpStream::admit_vectored) does. Gives the
+    /// offset after the last byte of all of them.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with the index of the first lease that the queue did not take, as for
+    /// `local::TcpStream::admit_vectored`, and `Reason::NoDriver` as for [`TcpStream::admit`].
+    pub fn admit_vectored(&mut self, leases: &mut [Lease]) -> Result<u64, Refused<usize>> {
+        admit_vectored(&self.socket, &mut self.write, self.queue.as_ref(), leases)
     }
 
     /// Admits `range` of a file to the send queue, as
@@ -414,7 +426,7 @@ impl TcpStream {
     /// A refusal, with the range, as for `local::TcpStream::admit_file`.
     #[cfg(unix)]
     pub fn admit_file(&mut self, range: driver::FileRange) -> Result<u64, Refused<driver::FileRange>> {
-        admit_file(&self.socket, &self.write, self.queue.as_ref(), range)
+        admit_file(&self.socket, &mut self.write, self.queue.as_ref(), range)
     }
 
     /// Sends from the memory of the caller with no wait, as
@@ -1236,6 +1248,15 @@ impl WriteHalf<'_> {
         admit(self.socket, self.write, self.queue, lease)
     }
 
+    /// Admits `leases` to the send queue in their order, as [`TcpStream::admit_vectored`] does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::admit_vectored`].
+    pub fn admit_vectored(&mut self, leases: &mut [Lease]) -> Result<u64, Refused<usize>> {
+        admit_vectored(self.socket, self.write, self.queue, leases)
+    }
+
     /// Admits `range` of a file to the send queue, as [`TcpStream::admit_file`] does.
     ///
     /// # Errors
@@ -1431,7 +1452,7 @@ fn unqueued<V>(queue: Option<&QueueHandle>, value: V) -> Result<V, Refused<V>> {
 /// Admits `lease` to the send queue `queue` of `socket`, whose write direction is `write`.
 fn admit(
     socket: &PlainFd,
-    write: &Direction,
+    write: &mut Direction,
     queue: Option<&QueueHandle>,
     lease: Lease,
 ) -> Result<u64, Refused<Lease>> {
@@ -1441,11 +1462,27 @@ fn admit(
     submit_any(lease, |driver, lease| queue.admit(driver, socket, write, lease))
 }
 
+/// Admits `leases` to the send queue `queue` of `socket`, whose write direction is `write`.
+fn admit_vectored(
+    socket: &PlainFd,
+    write: &mut Direction,
+    queue: Option<&QueueHandle>,
+    leases: &mut [Lease],
+) -> Result<u64, Refused<usize>> {
+    let Some(queue) = queue else {
+        return Err(driver::refuse_leases(Reason::Unsupported, leases));
+    };
+    crate::task::with_driver(leases, |driver, leases| {
+        queue.admit_vectored(driver, socket, write, leases)
+    })
+    .unwrap_or_else(|leases| Err(driver::refuse_leases(Reason::NoDriver, leases)))
+}
+
 /// Admits `range` to the send queue `queue` of `socket`, whose write direction is `write`.
 #[cfg(unix)]
 fn admit_file(
     socket: &PlainFd,
-    write: &Direction,
+    write: &mut Direction,
     queue: Option<&QueueHandle>,
     range: driver::FileRange,
 ) -> Result<u64, Refused<driver::FileRange>> {

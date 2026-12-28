@@ -1088,9 +1088,12 @@ fn an_owner_wakes_at_each_wake_and_uses_no_cpu_time_without_one() {
 /// The bytes of a numbered stream from `start`: each byte is its position modulo 251, so a lost
 /// or a repeated run of bytes changes the bytes after it.
 pub(crate) fn numbered(start: usize, len: usize) -> Vec<u8> {
-    (start..start + len)
-        .map(|position| u8::try_from(position % 251).expect("a remainder of 251 fits a byte"))
-        .collect()
+    let cycle: Vec<u8> = (0..251).collect();
+    let first = start % cycle.len();
+    let mut bytes = cycle.repeat((first + len).div_ceil(cycle.len()));
+    bytes.truncate(first + len);
+    bytes.drain(..first);
+    bytes
 }
 
 /// An open file of `bytes` for the file ranges. It has no name, so nothing of it stays after the
@@ -4374,30 +4377,34 @@ fn close_between_two_sends_of_a_movable_send_queue_finishes_without_another_kern
     use super::{Direction, QueueHandle};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     crate::task::LocalOwner::new(&budget, 1).unwrap().block_on(async {
         let mut driver = driver(Config::new());
         let fd = driver.adopt_plain_stream(listener.accept().unwrap().0.into()).unwrap();
         let queue = QueueHandle::new(QUEUE).unwrap();
-        let write = Direction::default();
-        for byte in [1, 2] {
+        let mut write = Direction::default();
+        // The peer reads nothing yet, so the socket takes at most a part of the first region at once.
+        for len in [8 << 20, 1] {
             queue
-                .admit(&mut driver, &fd, &write, Lease::from(alloc::vec![byte]))
+                .admit(&mut driver, &fd, &mut write, Lease::from(alloc::vec![1; len]))
                 .unwrap();
         }
+        let at_once = queue.accepted().bytes;
+        let reader = thread::spawn(move || std::io::copy(&mut peer, &mut std::io::sink()));
         // Stop after the first completion, before the home submits the second send.
         let bound = Bound::new();
         while driver.following.is_empty() {
             bound.wait(&mut driver, || "the first send".to_owned());
             driver.harvest(u32::MAX);
         }
-        assert_eq!(queue.accepted().bytes, 1);
+        assert!(queue.accepted().bytes > at_once);
         let parts = (fd, Direction::default(), write, Some(queue));
         let mut close = Direction::close(&mut driver, parts).unwrap();
         driver.turn().unwrap();
         let mut cx = Context::from_waker(Waker::noop());
         core::assert_matches!(close.poll(&mut cx, |result, _| Some(result)), Poll::Ready(Ok(Some(0))));
+        reader.join().unwrap().unwrap();
     });
 }
 

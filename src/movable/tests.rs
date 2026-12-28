@@ -435,6 +435,36 @@ fn a_refused_drain_returns_the_lease_and_keeps_the_send_queue_storage() {
     assert_eq!(byte, [7]);
 }
 
+/// A socket takes only a part of a large lease at once. The rest needs an operation, and with no slot for
+/// it the driver refuses the send. The caller then sends the whole lease again, so no byte of it can have
+/// gone before: else the peer reads these bytes two times.
+#[cfg(unix)]
+#[test]
+fn a_send_that_the_driver_refuses_sent_no_byte() {
+    const LEN: usize = 8 << 20;
+    let runtime = Runtime::builder().driver(Config::new().operations(1)).build().unwrap();
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    let received = runtime
+        .block_on(async {
+            let mut stream = TcpStream::adopt(socket).unwrap();
+            let busy = TcpListener::bind(loopback(), TcpOptions::default()).unwrap();
+            let refused = stream.send_all(Lease::from(numbered(0, LEN))).unwrap_err();
+            assert_eq!(refused.reason(), Reason::Operations);
+            drop(busy.await.unwrap().unwrap());
+            let reader = thread::spawn(move || {
+                let mut bytes = alloc::vec![0; LEN];
+                peer.read_exact(&mut bytes).map(|()| bytes)
+            });
+            let (sent, _lease) = stream.send_all(refused.into_inner()).unwrap().await.unwrap();
+            assert_eq!(sent.unwrap(), LEN);
+            reader.join().unwrap().unwrap()
+        })
+        .unwrap();
+    assert!(received == numbered(0, LEN), "the peer read other bytes");
+}
+
 /// Through the movable API on io_uring: the peer reads nothing, and the stream admits
 /// distinct regions while its queue has room, the first on one worker and the rest after another
 /// worker took the task. The kernel takes only a prefix. Then the task makes no call on the stream

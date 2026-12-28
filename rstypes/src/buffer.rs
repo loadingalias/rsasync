@@ -896,6 +896,13 @@ impl From<Vec<u8>> for Lease {
     }
 }
 
+impl Default for Lease {
+    /// A lease of no byte, with no owner. `mem::take` leaves it in the place of a lease that moves.
+    fn default() -> Self {
+        Self::from(&[][..])
+    }
+}
+
 impl From<&'static [u8]> for Lease {
     /// Lends a static region. It has no reference count and no release.
     fn from(region: &'static [u8]) -> Self {
