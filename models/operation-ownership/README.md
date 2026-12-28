@@ -472,7 +472,7 @@ The counterexamples, as actions and observations:
   `Complete("rx")` (the end of the stream); `Claim("rx")`. The caller gets the end of the
   stream, and the reset is lost.
 - For example, `DropRelease_bad` is `BeginRx`, `Drop("rx")`, and the drop releases the receive
-  buffer while the receive is in flight. Each current trace is retained in
+  buffer while the receive is in flight. A run keeps its trace in
   `target/model/operation-ownership/<profile>/<run>/trace.json`.
 
 ## Reachability

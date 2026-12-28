@@ -490,7 +490,7 @@ The counterexamples of the evidence run, as actions:
   task for the wake of the task before.
 - `EndClearsListed_bad`: `BlockOnStart`; `SpawnLocal(b)`; `PollStart(b)`; `Register(b)`;
   `Publish(1, ext)`, whose push is owed; `Finish(b)`, which clears the listed bit of the slot.
-- Each current trace is retained in `target/model/task-lifecycle/<profile>/<run>/trace.json`.
+- A run keeps its trace in `target/model/task-lifecycle/<profile>/<run>/trace.json`.
 
 ## Reachability
 
