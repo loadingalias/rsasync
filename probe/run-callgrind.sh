@@ -10,7 +10,8 @@
 # Each tree builds from `git archive` of its commit, with line tables, which change no code. For each
 # tree and each cell (`CALLGRIND_CELLS`, connections:rate), the server runs two times, with a short
 # and a long window of the same load, so `probe/callgrind.py` gives the difference for each request,
-# with no start of the server or of its connections. The default cells give the three rates of a fit:
+# with no start of the server or of its connections. `CALLGRIND_TARGET` selects another target, because a
+# count needs no quiet host. The default cells give the three rates of a fit:
 #
 #   python3 -I probe/callgrind.py --fit <turns> <evidence>/<tree>/*
 #
@@ -27,7 +28,7 @@
 # of that file with 20,000 or more.
 set -euo pipefail
 
-target=aws-linux-arm64-ubuntu2604
+target="${CALLGRIND_TARGET:-aws-linux-arm64-ubuntu2604}"
 evidence="${CALLGRIND_EVIDENCE:?the evidence directory}"
 trees="${CALLGRIND_TREES:?the trees, as name:commit}"
 cells="${CALLGRIND_CELLS:-1000:1000 1000:2500 1000:5000}"
