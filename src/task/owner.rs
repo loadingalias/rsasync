@@ -1,36 +1,39 @@
-//! The part of a local owner that only its thread uses: the table of tasks, the free slots, the
-//! local ready queue, and the loop that polls the ready tasks.
+//! The part of a local owner that only its thread uses: the states of its tasks, the local ready
+//! queue, and the loop that polls the ready tasks.
+//!
+//! The ready queue is a list of slots, first in, first out, linked by one `link` for each slot. The bit
+//! `QUEUED` gives each slot at most one entry, so the queue needs no memory of its own.
 //!
 //! Each event of a task has one code point, for the instrumentation hook: the spawn is in
-//! `Local::spawn`, the start and the end of a poll are in `Local::poll_slot`, and the completion,
-//! the cancel, and the contained panic end in `Local::finish`. The choice of the next task is
-//! `Local::next_ready`.
+//! `Local::spawn` or in `Route::spawn`, and the poll, the completion, the cancel, and the contained
+//! panic are in `Slot::run`.
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::alloc::AllocError;
 use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::future::Future;
-use core::mem::MaybeUninit;
+use core::mem::{DropGuard, MaybeUninit};
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::panic::{catch_unwind, resume_unwind};
 
-use super::slot::{GENERATION_SHIFT, Home, RootRef, Shared, TaskRef};
+#[cfg(local_io)]
+use rscrypto::ChaCha20Rng;
+
+use super::cell::{Cell as TaskCell, Entry};
+use super::slot::{self, GENERATION_SHIFT, Home, RootRef, Shared};
+#[cfg(local_io)]
+use super::table::TAGS;
+use super::table::{END, Owner as _, Slot, Table, Taker};
 use super::waiting::List;
-use super::{Error, JoinError, JoinHandle, Outcome, Reason, SpawnRefused, Target};
+use super::{Error, JoinError, JoinHandle, Reason, SpawnRefused};
 use crate::capacity::{Budget, Permit};
-use crate::channel::oneshot::{self, Staged};
 use crate::clock::{NativeClock, Until};
 use crate::coop;
-use crate::memory::{self, ArcMemory, Rc, items, room, try_uninit};
-use crate::sync::{
-    Arc, arc_size,
-    atomic::{AtomicU32, AtomicU64},
-    park, try_arc,
-};
+use crate::memory::{self, Rc, try_uninit};
+use crate::sync::{Arc, arc_size, atomic::Ordering, park, pause, try_arc};
 use crate::time::TimeError;
 use crate::timer::Timers;
 
@@ -38,6 +41,9 @@ use crate::timer::Timers;
 pub(crate) const MAX_SLOTS: u32 = 1 << 16;
 /// The most timers that one turn of an owner fires. The others fire in the turns that follow.
 const TIMERS_PER_TURN: u32 = 64;
+
+/// The thread of a local owner, in the stocks of its table.
+const HOME: Taker = Taker::Polls(0);
 
 /// In the state of a slot: the task has one entry in the ready queue.
 const QUEUED: u64 = 1;
@@ -47,245 +53,46 @@ const RUNNING: u64 = 1 << 1;
 const NOTIFIED: u64 = 1 << 2;
 /// In the state of a slot: a cancel of the task came through the harvest.
 const CANCELLED: u64 = 1 << 3;
-
-/// The local ready queue: a ring of slots, first in, first out. The bit `QUEUED` gives each slot
-/// at most one entry, so the ring, with a place for each slot, never fills.
-struct Ready {
-    /// A power of two of places, at least one for each slot.
-    places: Box<[Cell<u32>]>,
-    /// The number of places less one: the place of a count is its low bits.
-    mask: u32,
-    /// The count of pops, and of pushes. Both wrap, and their difference is the length.
-    head: Cell<u32>,
-    tail: Cell<u32>,
-}
-
-impl Ready {
-    /// A ring with a place for each of `slots` slots.
-    fn new(slots: u32) -> Result<Self, AllocError> {
-        let capacity = Self::capacity(slots);
-        Ok(Self {
-            places: items(capacity, |_| Cell::new(0))?,
-            mask: capacity - 1,
-            head: Cell::new(0),
-            tail: Cell::new(0),
-        })
-    }
-
-    /// The places of a ring for `slots` slots.
-    const fn capacity(slots: u32) -> u32 {
-        slots.next_power_of_two()
-    }
-
-    /// The place of the count `at`.
-    fn place(&self, at: u32) -> Option<&Cell<u32>> {
-        self.places.get((at & self.mask) as usize)
-    }
-
-    fn push(&self, slot: u32) {
-        let tail = self.tail.get();
-        if let Some(place) = self.place(tail) {
-            place.set(slot);
-        }
-        self.tail.set(tail.wrapping_add(1));
-    }
-
-    /// The first slot, if the ring has a slot before the count `end`.
-    fn pop_before(&self, end: u32) -> Option<u32> {
-        let head = self.head.get();
-        if head == end {
-            return None;
-        }
-        self.head.set(head.wrapping_add(1));
-        self.place(head).map(Cell::get)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.head.get() == self.tail.get()
-    }
-
-    /// Removes each entry.
-    fn clear(&self) {
-        self.head.set(self.tail.get());
-    }
-}
+/// In the state of a slot: the slot holds a task that started.
+const LIVE: u64 = 1 << 4;
 
 /// Why a task ends with no output.
 pub(super) enum End {
     Cancelled,
     Panicked(Box<dyn Any + Send>),
+    /// The owner of the task failed.
+    Failed,
 }
 
-/// A spawned future, its waker, and the sender of its outcome, behind one pointer.
-///
-/// A task that ends gives its outcome staged ([`Staged`]): its owner frees the memory, the charge,
-/// and the slot of the task, and then drops the outcome, which shows it to the join handle. So a
-/// spawn after a join finds the slot and the charge of the joined task free.
-pub(super) trait Task {
-    /// Polls the future with the waker of the task. When it gives its output, drops the future,
-    /// and gives `Ready` with the outcome, or with `None` when the task had ended.
-    fn poll(self: Pin<&mut Self>) -> Poll<Option<Staged>>;
-
-    /// Ends the task with no output: drops the future, and gives the outcome.
-    fn end(self: Pin<&mut Self>, end: End) -> Option<Staged>;
-}
-
-/// The fields drop in their order: a cell that drops with its sender, at a failure of the owner,
-/// gives its charge and its waker back before its channel closes.
-pub(super) struct TaskCell<F: Future> {
-    /// The future, pinned in the cell. It drops in place, at the end of the task.
-    pub(super) future: Option<F>,
-    /// The waker of the task, which each poll gives the future. It lives with the future, so the
-    /// table of the owner holds one pointer for each task.
-    pub(super) waker: Waker,
-    pub(super) _charge: Permit,
-    pub(super) sender: Option<oneshot::Sender<Outcome<F::Output>>>,
-}
-
-impl<F: Future> TaskCell<F> {
-    /// Writes the cell of a task into `memory`, each field in its place, and gives the pinned cell.
-    /// A write of the whole cell by value holds four more copies of the future on the stack in a
-    /// debug build.
-    #[expect(
-        unsafe_code,
-        reason = "each field of the cell gets its value one time, before the cell is a value"
-    )]
-    pub(super) fn write(
-        mut memory: Box<MaybeUninit<Self>>,
-        future: F,
-        waker: Waker,
-        sender: oneshot::Sender<Outcome<F::Output>>,
-        charge: Permit,
-    ) -> Pin<Box<Self>> {
-        #[expect(
-            clippy::ptr_as_ptr,
-            reason = "`cast` is a call, and after a call a debug build holds one more copy of the future in this frame"
-        )]
-        let cell = (&raw mut *memory) as *mut Self;
-        // SAFETY: `cell` is the memory of one cell, which the box owns and no other code reads.
-        // Each write names one field of that memory and reads nothing, and no write panics. After
-        // the four writes each field holds a value, so the cell is initialized.
-        unsafe {
-            (&raw mut (*cell).future).write(Some(future));
-            (&raw mut (*cell).waker).write(waker);
-            (&raw mut (*cell)._charge).write(charge);
-            (&raw mut (*cell).sender).write(Some(sender));
-            // A cell with a field that no write above names does not compile here.
-            let Self {
-                future: _,
-                waker: _,
-                _charge: _,
-                sender: _,
-            } = &*cell;
-            Box::into_pin(memory.assume_init())
+impl End {
+    /// The outcome of the task, after the drop of its future gave `dropped`. A panic of that drop makes a cancelled
+    /// task panicked. A task that panicked already keeps the payload of its poll.
+    pub(super) fn outcome(self, dropped: Result<(), Box<dyn Any + Send>>) -> JoinError {
+        match (self, dropped) {
+            (Self::Cancelled, Ok(())) => JoinError::Cancelled,
+            (Self::Cancelled, Err(payload)) => JoinError::panicked(payload),
+            (Self::Panicked(payload), dropped) => {
+                contain(|| drop(dropped));
+                JoinError::panicked(payload)
+            }
+            (Self::Failed, dropped) => {
+                contain(|| drop(dropped));
+                JoinError::OwnerFailed
+            }
         }
     }
-
-    /// The pinned future, for a pinned cell.
-    fn future(self: Pin<&mut Self>) -> Pin<&mut Option<F>> {
-        self.parts().0
-    }
-
-    /// The pinned future and the waker, for a pinned cell.
-    #[expect(unsafe_code, reason = "the cell never moves its future: the future drops in place")]
-    fn parts(self: Pin<&mut Self>) -> (Pin<&mut Option<F>>, &Waker) {
-        // SAFETY: the future is pinned with the cell. The cell moves no field out of it, and it
-        // ends the future with `Pin::set`, which drops it in place. The waker is not pinned, and
-        // this gives only a shared reference to it.
-        unsafe {
-            let cell = self.get_unchecked_mut();
-            (Pin::new_unchecked(&mut cell.future), &cell.waker)
-        }
-    }
-
-    /// Stages `outcome` in the channel of the join handle. A join handle that dropped leaves the
-    /// outcome to the drop of the [`Staged`].
-    #[expect(unsafe_code, reason = "the sender is not pinned: the cell moves it out")]
-    fn stage(self: Pin<&mut Self>, outcome: Outcome<F::Output>) -> Option<Staged>
-    where
-        F::Output: 'static,
-    {
-        // SAFETY: the sender is not structurally pinned, and this moves only the sender.
-        let sender = unsafe { &mut self.get_unchecked_mut().sender };
-        sender.take().map(|sender| sender.stage(outcome))
-    }
 }
 
-impl<F: Future> Task for TaskCell<F>
-where
-    F::Output: 'static,
-{
-    fn poll(mut self: Pin<&mut Self>) -> Poll<Option<Staged>> {
-        let (mut future, waker) = self.as_mut().parts();
-        let Some(running) = future.as_mut().as_pin_mut() else {
-            return Poll::Ready(None);
-        };
-        let Poll::Ready(output) = running.poll(&mut Context::from_waker(waker)) else {
-            return Poll::Pending;
-        };
-        // A panic of the drop of the future makes the task panicked, and its output drops.
-        Poll::Ready(match catch_unwind(AssertUnwindSafe(|| future.set(None))) {
-            Ok(()) => self.stage(Ok(output)),
-            Err(payload) => {
-                discard(output);
-                self.stage(Err(JoinError::panicked(payload)))
-            }
-        })
-    }
-
-    fn end(mut self: Pin<&mut Self>, end: End) -> Option<Staged> {
-        // A panic of the drop of the future makes a cancelled task panicked. A task that panicked
-        // already keeps the payload of its poll.
-        let dropped = catch_unwind(AssertUnwindSafe(|| self.as_mut().future().set(None)));
-        let outcome = match (end, dropped) {
-            (End::Cancelled, Ok(())) => Err(JoinError::Cancelled),
-            (End::Cancelled, Err(payload)) => Err(JoinError::panicked(payload)),
-            (End::Panicked(payload), dropped) => {
-                if let Err(second) = dropped {
-                    discard(second);
-                }
-                Err(JoinError::panicked(payload))
-            }
-        };
-        self.stage(outcome)
-    }
-}
-
-/// Drops `value`, which holds code of a task, such as an output or a panic payload. A panic of
-/// that drop is contained, and its payload drops in the same way. The payload of a panic of that
-/// second drop leaks: one allocation, so that the owner continues.
-pub(super) fn discard<T>(value: T) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value)))
+/// Runs `f`, which calls code of a user, such as the drop of an output, a waker, or the hook. A panic of `f` ends here,
+/// and its payload drops in the same way. The payload of a panic of that second drop leaks: one allocation, so that
+/// the runtime continues.
+pub(crate) fn contain(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
         && let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
     {
         Box::leak(second);
     }
 }
-
-/// The memory of the task of a slot, which a wake asks the CPU to load before the poll, and the
-/// identity of its waker. After the end of the task it can name freed memory: a prefetch reads
-/// nothing and never faults, and no waker has that identity.
-#[derive(Clone, Copy)]
-struct Memory {
-    start: *const u8,
-    /// Asks the CPU to load the cell at `start`, whose size is a constant of the type of its task,
-    /// so the prefetch makes one instruction for each line and no loop ([`prefetch_cell`]).
-    prefetch: fn(*const u8),
-    /// The data and the vtable of the waker of the task.
-    #[cfg(local_io)]
-    waker: (*const (), *const core::task::RawWakerVTable),
-}
-
-/// Asks the CPU to load the lines of a cell of a task of `F` at `start`.
-fn prefetch_cell<F: Future>(start: *const u8) {
-    crate::prefetch::lines(start, size_of::<TaskCell<F>>());
-}
-
-/// The prefetch of a free slot, which has no cell.
-const fn prefetch_none(_start: *const u8) {}
-
-/// A live task in its slot: its cell, which holds its waker.
-type Entry = Pin<Box<dyn Task>>;
 
 /// What ends the wait of a loop of an owner, besides a task that is ready and a signal of its home.
 #[derive(Clone, Copy)]
@@ -334,54 +141,8 @@ impl Park for Thread {
     }
 }
 
-/// The charge of the identity of a task: the reference of its waker, in its `Arc`.
-const IDENTITY: usize = arc_size::<TaskRef>();
-
-/// The charge of a task of `F`: its cell, its outcome, and its identity. A size too large for a
-/// budget saturates, and the budget refuses it.
-pub(super) fn task_size<F: Future>() -> u64 {
-    (size_of::<TaskCell<F>>() as u64)
-        .saturating_add(oneshot::size::<Outcome<F::Output>>() as u64)
-        .saturating_add(IDENTITY as u64)
-}
-
-/// What a spawn reserves before it takes its future: the two ends of the channel of the outcome, the
-/// charge of the task, and its memory.
-type Reserved<F> = (
-    (
-        oneshot::Sender<Outcome<<F as Future>::Output>>,
-        oneshot::Receiver<Outcome<<F as Future>::Output>>,
-    ),
-    Permit,
-    TaskMemory<F>,
-);
-
-/// The memory of the cell and the identity of a task of `F`. A spawn allocates it before the
-/// future moves, so that a refusal of the allocator can give the future back. Neither holds a
-/// value until `Local::place` writes it.
-pub(super) struct TaskMemory<F: Future> {
-    cell: Box<MaybeUninit<TaskCell<F>>>,
-    identity: ArcMemory<TaskRef>,
-}
-
-impl<F: Future> TaskMemory<F> {
-    pub(super) fn try_new() -> Result<Self, AllocError> {
-        Ok(Self {
-            cell: try_uninit()?,
-            identity: try_uninit()?,
-        })
-    }
-}
-
-#[expect(unsafe_code, reason = "the memory of a task holds no value until its home writes it")]
-#[expect(
-    clippy::non_send_fields_in_send_ty,
-    reason = "the cell holds no value of `F` while it can move between threads"
-)]
-// SAFETY: the cell holds no value of `F` until `Local::place` writes it, on the thread of the
-// owner, and the identity is `Send`. A move or a drop on a different thread moves or frees only
-// the memory.
-unsafe impl<F: Future> Send for TaskMemory<F> {}
+/// What a spawn reserves before it takes its future: its slot, the charge of the task, and its memory.
+type Reserved<'a, F> = (&'a Slot<Shared>, Permit, Box<MaybeUninit<TaskCell<F>>>);
 
 /// The settings of the driver that an owner makes at its first operation that needs a home
 /// (`RingOwner::lazy`): its limits, the blocking service, the provided buffers, which the budget
@@ -394,24 +155,37 @@ pub(super) struct Lazy {
     pub(super) tickets: Option<crate::driver::plan::Tickets>,
 }
 
+/// The generator of an owner: the child with `label` and `index` of the generator of its runtime.
+#[cfg(local_io)]
+pub(super) struct Source {
+    pub(super) runtime: Arc<ChaCha20Rng>,
+    pub(super) label: &'static [u8; 8],
+    pub(super) index: u64,
+    /// The generator, which the first use derives.
+    pub(super) own: Option<ChaCha20Rng>,
+    /// The index of its next child.
+    pub(super) next: u64,
+}
+
+#[cfg(local_io)]
+impl Source {
+    /// The next child of the generator, with `label`.
+    pub(super) fn child(&mut self, label: &[u8; 8]) -> ChaCha20Rng {
+        let own = (self.own).get_or_insert_with(|| self.runtime.child(self.label, self.index));
+        let child = own.child(label, self.next);
+        self.next = (self.next.checked_add(1)).expect("an owner makes fewer than 2^64 generators");
+        child
+    }
+}
+
+/// The state of each slot is in its `own`, which only this thread changes: the generation of its task above
+/// `GENERATION_SHIFT`, which the remote word of the slot holds too, and the bits `QUEUED`, `RUNNING`, `NOTIFIED`,
+/// `CANCELLED`, and `LIVE`.
 pub(super) struct Local {
     shared: Arc<Shared>,
     pub(super) budget: Budget,
-    /// The state of each slot, which only this thread changes: the generation of its task above
-    /// `GENERATION_SHIFT`, which the remote word of the slot holds too, and the bits `QUEUED`,
-    /// `RUNNING`, `NOTIFIED`, and `CANCELLED`.
-    state: Box<[Cell<u64>]>,
-    entries: Box<[Cell<Option<Entry>>]>,
-    /// The memory of the task of each slot, in a dense table: the entries are cold when the wake
-    /// comes.
-    memory: Box<[Cell<Memory>]>,
-    free: RefCell<Vec<u32>>,
-    /// The local ready queue.
-    ready: Ready,
-    /// The homes with a ring that a wake on this thread signals with a message from the ring of
-    /// this owner (`ring`). It has no room if this home can have no ring.
-    #[cfg(local_io)]
-    pub(super) outbox: RefCell<Vec<Arc<crate::driver::Home>>>,
+    /// The first and the last slot of the local ready queue. In an empty one, the first is `END`.
+    ready: Cell<(u32, u32)>,
     /// The driver of this owner, the home of the operations of its tasks (`ring`).
     #[cfg(local_io)]
     pub(super) driver: RefCell<Option<crate::driver::Driver>>,
@@ -425,9 +199,6 @@ pub(super) struct Local {
     pub(super) lazy: Cell<Option<Lazy>>,
     /// The local tasks and queued factories that this shutdown cancelled.
     pub(super) cancelled: Cell<u32>,
-    /// The owner has a driver, so the messages of its outbox go out at its next turn or wait.
-    #[cfg(local_io)]
-    pub(super) sends: Cell<bool>,
     /// The home got its ring after the last turn, so the next park returns at once: the turn
     /// after it takes the list and the root flag before a wait in the ring (`slot`).
     #[cfg(local_io)]
@@ -435,9 +206,10 @@ pub(super) struct Local {
     /// The error of a driver that did not start, which fails the owner at its next turn (`ring`).
     #[cfg(local_io)]
     pub(super) failure: Cell<Option<crate::driver::Error>>,
-    /// The generator of this owner, and the index of its next child (`task::generator`).
+    /// The generator of this owner (`task::generator`).
     #[cfg(local_io)]
-    pub(super) generator: RefCell<Option<(rscrypto::ChaCha20Rng, u64)>>,
+    pub(super) generator: RefCell<Option<Source>>,
+    /// The tasks that started and did not end.
     live: Cell<u32>,
     /// The end of `block_on` refuses new spawns.
     closed: Cell<bool>,
@@ -451,68 +223,38 @@ pub(super) struct Local {
     /// The timer storage of the owner and the clock of its domain, from `use_timers`.
     pub(super) timers: RefCell<Option<(Timers, NativeClock)>>,
     pub(super) waiting: List,
-    /// The slot of the task that the owner polls: a home operation that the task's own waker
-    /// polls wakes the task directly ([`crate::driver::LocalTask`]).
-    #[cfg(local_io)]
-    polling: Cell<Option<u32>>,
     _charge: Permit,
 }
 
+impl Drop for Local {
+    fn drop(&mut self) {
+        Table::leave(&self.shared);
+    }
+}
+
 impl Local {
-    /// Makes the tables of an owner with `slots` task slots, and an outbox with room for `outbox`
-    /// homes: zero for a home that never has a ring.
-    pub(super) fn new(budget: &Budget, slots: u32, home: Home, outbox: usize) -> Result<Self, Error> {
+    /// Makes the tables of an owner with `slots` task slots.
+    pub(super) fn new(budget: &Budget, slots: u32, home: Home) -> Result<Self, Error> {
         if slots == 0 {
             return Err(Error::Zero);
         }
         if slots > MAX_SLOTS {
             return Err(Error::TooLarge);
         }
-        // Each slot has a remote word, a link, a state, an entry, and a place in the free list.
-        // The ready queue has a power of two of places. Each place in the outbox is one pointer.
-        let slot_size = size_of::<AtomicU64>()
-            + size_of::<AtomicU32>()
-            + size_of::<Cell<u64>>()
-            + size_of::<Cell<Option<Entry>>>()
-            + size_of::<Cell<Memory>>()
-            + size_of::<u32>();
-        let size = slot_size
-            .checked_mul(slots as usize)
-            .and_then(|size| size.checked_add(Ready::capacity(slots) as usize * size_of::<Cell<u32>>()))
-            .and_then(|size| size.checked_add(arc_size::<Shared>() + arc_size::<Self>() + arc_size::<RootRef>()))
-            .and_then(|size| size.checked_add(outbox * size_of::<usize>()))
-            .and_then(|size| u64::try_from(size).ok())
-            .ok_or(Error::TooLarge)?;
-        let mut charge = budget.reserve(size).map_err(Error::Budget)?;
+        let shared = Table::<Shared>::size(slots, 1) + arc_size::<Shared>() as u64;
+        let own = arc_size::<Self>() + arc_size::<RootRef>();
+        let mut charge = budget.reserve(shared + own as u64).map_err(Error::Budget)?;
         // The shared part, which a waker can keep after the owner drops, holds its own charge.
-        let shared = (size_of::<AtomicU64>() + size_of::<AtomicU32>()) * slots as usize + arc_size::<Shared>();
         let shared_charge = charge
-            .split(shared as u64)
+            .split(shared)
             .expect("the charge of the owner holds its shared part");
         // A root waker, too, can outlive the owner.
         let root_charge = charge
             .split(arc_size::<RootRef>() as u64)
             .expect("the charge of the owner holds its root waker");
-        let refused = |_| Error::Allocation;
-        let words = items(slots, |_| AtomicU64::new(0)).map_err(refused)?;
-        let next = items(slots, |_| AtomicU32::new(0)).map_err(refused)?;
-        let state = items(slots, |_| Cell::new(0)).map_err(refused)?;
-        let entries = items(slots, |_| Cell::new(None)).map_err(refused)?;
-        let memory = items(slots, |_| {
-            Cell::new(Memory {
-                start: core::ptr::null(),
-                prefetch: prefetch_none,
-                #[cfg(local_io)]
-                waker: (core::ptr::null(), core::ptr::null()),
-            })
-        })
-        .map_err(refused)?;
-        let mut free = room(slots as usize).map_err(refused)?;
-        free.extend((0..slots).rev());
-        let ready = Ready::new(slots).map_err(refused)?;
-        #[cfg(local_io)]
-        let outbox = RefCell::new(room(outbox).map_err(refused)?);
-        let shared = try_arc(Shared::new(words, next, home, shared_charge)).map_err(refused)?;
+        let refused = |_: AllocError| Error::Allocation;
+        let table = Table::new(slots, 1).map_err(refused)?;
+        let shared = try_arc(Shared::new(table, home, shared_charge)).map_err(refused)?;
         let root = memory::Arc::try_new(RootRef {
             shared: Arc::clone(&shared),
             _charge: root_charge,
@@ -521,13 +263,7 @@ impl Local {
         Ok(Self {
             shared,
             budget: budget.clone(),
-            state,
-            entries,
-            memory,
-            free: RefCell::new(free),
-            ready,
-            #[cfg(local_io)]
-            outbox,
+            ready: Cell::new((END, END)),
             #[cfg(local_io)]
             driver: RefCell::new(None),
             #[cfg(movable_io)]
@@ -535,8 +271,6 @@ impl Local {
             #[cfg(local_io)]
             lazy: Cell::new(None),
             cancelled: Cell::new(0),
-            #[cfg(local_io)]
-            sends: Cell::new(false),
             #[cfg(local_io)]
             switched: Cell::new(false),
             #[cfg(local_io)]
@@ -551,34 +285,30 @@ impl Local {
             poll_budget: Cell::new(super::DEFAULT_POLL_BUDGET.get()),
             timers: RefCell::new(None),
             waiting: List::new(),
-            #[cfg(local_io)]
-            polling: Cell::new(None),
             _charge: charge,
         })
     }
 
     /// Reserves what a task of `F` needs before it takes its future: the charge, a free slot, and
-    /// the memory, with the channel of its outcome. Only a refusal of the allocator comes after an
-    /// allocation, and it frees it. A refusal keeps no reservation.
-    fn reserve<F: Future>(&self) -> Result<Reserved<F>, Reason> {
+    /// the memory. The memory comes last, so a refusal for a slot or a charge allocates nothing. A refusal keeps
+    /// no reservation.
+    fn reserve<F: Future>(&self) -> Result<Reserved<'_, F>, Reason> {
         if self.closed() {
             return Err(Reason::Closed);
         }
-        let mut charge = self.budget.reserve(task_size::<F>()).map_err(Reason::Budget)?;
-        let outcome = charge
-            .split(oneshot::size::<Outcome<F::Output>>() as u64)
+        let charge = self
+            .budget
+            .reserve(size_of::<TaskCell<F>>() as u64)
             .map_err(Reason::Budget)?;
-        if !self.shared.reserve_slot() {
-            return Err(Reason::NoSlot);
+        let slot = self.shared.table.take(&self.shared, HOME)?;
+        match try_uninit() {
+            Ok(memory) => Ok((slot, charge, memory)),
+            Err(AllocError) => {
+                self.shared.table.give(slot, HOME);
+                self.waiting.wake_first();
+                Err(Reason::Allocation)
+            }
         }
-        // The memory comes after the slot, so a refusal for a slot or a charge allocates nothing.
-        // This thread is the home, so it can give the slot back to a waiting spawn.
-        oneshot::with_charge(outcome)
-            .and_then(|ends| Ok((ends, charge, TaskMemory::try_new()?)))
-            .map_err(|_| {
-                self.release_slot();
-                Reason::Allocation
-            })
     }
 
     /// Spawns `future` in a free slot of `local`, the owner of this thread. A refusal gives the
@@ -591,69 +321,32 @@ impl Local {
         let reserved = local
             .ok_or(Reason::NoOwner)
             .and_then(|local| Ok((local, local.reserve::<F>()?)));
-        match reserved {
-            Ok((local, ((sender, receiver), charge, memory))) => Ok(JoinHandle::new(
-                receiver,
-                Target::Local(local.place(future, sender, charge, memory)),
-            )),
-            Err(reason) => SpawnRefused::err(reason, future),
+        let (local, (slot, charge, memory)) = match reserved {
+            Ok(reserved) => reserved,
+            Err(reason) => return SpawnRefused::err(reason, future),
+        };
+        // A free slot holds the generation of its next task.
+        let generation = slot.own.get() >> GENERATION_SHIFT;
+        let (task, join) = TaskCell::write(memory, future, slot, generation, charge);
+        #[expect(unsafe_code, reason = "the spawn holds the free slot that it took")]
+        // SAFETY: the slot was free, and this spawn took it.
+        unsafe {
+            slot.put(task);
         }
-    }
-
-    /// Puts `future` in a free slot, after a spawn reserved the slot (`Shared::reserve_slot`),
-    /// `charge`, and `memory`, and schedules it. Gives the identity of the task, which holds its own
-    /// part of the charge: a waker or a cancel handle can keep it after the task ends.
-    pub(super) fn place<F>(
-        &self,
-        future: F,
-        sender: oneshot::Sender<Outcome<F::Output>>,
-        mut charge: Permit,
-        memory: TaskMemory<F>,
-    ) -> memory::Arc<TaskRef>
-    where
-        F: Future + 'static,
-    {
-        let identity_charge = charge
-            .split(IDENTITY as u64)
-            .expect("the charge of a task holds its identity");
-        let slot = self
-            .free
-            .borrow_mut()
-            .pop()
-            .expect("the free list has a slot for each reservation");
-        let TaskMemory { cell, identity } = memory;
-        let state = &self.state[slot as usize];
-        // A free slot holds the generation of its next task, and no bit.
-        let generation = state.get() >> GENERATION_SHIFT;
-        let identity = memory::Arc::write(
-            identity,
-            TaskRef {
-                shared: Arc::clone(&self.shared),
-                slot,
-                generation,
-                _charge: identity_charge,
-            },
-        );
-        let waker = Waker::from(memory::Arc::clone(&identity));
-        #[cfg(local_io)]
-        let waker_identity = (waker.data(), core::ptr::from_ref(waker.vtable()));
-        let task: Entry = TaskCell::write(cell, future, waker, sender, charge);
-        self.memory[slot as usize].set(Memory {
-            start: (&raw const *task).cast(),
-            prefetch: prefetch_cell::<F>,
-            #[cfg(local_io)]
-            waker: waker_identity,
-        });
-        self.entries[slot as usize].set(Some(task));
-        self.live.update(|live| live + 1);
-        state.set((generation << GENERATION_SHIFT) | QUEUED);
-        self.ready.push(slot);
         hook!(spawn(crate::hook::TaskId {
-            home: self.shared.number,
-            slot,
+            home: local.shared.table.number,
+            slot: slot.index,
             generation
         }));
-        identity
+        local.start(slot, 0);
+        Ok(JoinHandle(Some(join)))
+    }
+
+    /// Starts the task that a spawn put in `slot`, with the `cancel` bit.
+    fn start(&self, slot: &Slot<Shared>, cancel: u64) {
+        slot.own.update(|state| state | LIVE | QUEUED | cancel);
+        self.live.update(|live| live + 1);
+        self.push(slot);
     }
 
     /// The owner or its runtime stopped accepting tasks.
@@ -665,59 +358,91 @@ impl Local {
         self.closed.get()
     }
 
-    /// Gives back the reservation of a slot that a spawn did not take, and wakes the first waiting
-    /// spawn.
-    pub(super) fn release_slot(&self) {
-        self.shared.release_slot();
-        self.waiting.wake_first();
-    }
-
-    /// The task that this owner polls, when `waker` is that task's own waker.
+    /// The task of `waker`, when this owner has it: a home operation of the task then wakes it with no clone of the
+    /// waker ([`crate::driver::LocalTask`]).
     #[cfg(local_io)]
     #[inline]
-    pub(super) fn polling_task(&self, waker: &Waker) -> Option<crate::driver::LocalTask> {
-        let slot = self.polling.get()?;
-        let (data, vtable) = self.memory.get(slot as usize)?.get().waker;
-        let state = self.state.get(slot as usize)?;
-        (core::ptr::eq(waker.data(), data) && core::ptr::eq(waker.vtable(), vtable)).then(|| crate::driver::LocalTask {
-            slot,
-            generation: state.get() >> GENERATION_SHIFT,
-        })
+    pub(super) fn task_of(&self, waker: &Waker) -> Option<crate::driver::LocalTask> {
+        let (slot, tag) = Slot::<Shared>::of(waker)?;
+        let generation = slot.own.get() >> GENERATION_SHIFT;
+        (core::ptr::eq(slot.owner(), &raw const *self.shared) && generation % TAGS == tag).then_some(
+            crate::driver::LocalTask {
+                slot: slot.index,
+                generation,
+            },
+        )
     }
 
     /// Wakes `task` of this owner on its thread, with no atomic change. A task of another
     /// generation does not change.
     #[cfg(local_io)]
     #[inline]
-    pub(super) fn wake_local(&self, task: crate::driver::LocalTask) {
+    pub(super) fn wake_task(&self, task: crate::driver::LocalTask) {
         hook!(wake(crate::hook::TaskId {
-            home: self.shared.number,
+            home: self.shared.table.number,
             slot: task.slot,
             generation: task.generation
         }));
-        if let Some(state) = self.state.get(task.slot as usize)
-            && state.get() >> GENERATION_SHIFT == task.generation
-        {
-            self.schedule(state, task.slot, 0);
+        let slot = &self.shared.table[task.slot];
+        if slot.own.get() >> GENERATION_SHIFT == task.generation {
+            self.schedule(slot, 0);
         }
     }
 
-    /// The wake of the live task in `slot` on the home thread, with the `cancel` bit: a task that
-    /// a poll runs is notified, and an idle task goes to the ready queue.
+    /// Wakes the task of `slot` whose generation has `tag`, on its thread, with no atomic change.
+    #[cfg(local_io)]
     #[inline]
-    fn schedule(&self, state: &Cell<u64>, slot: u32, cancel: u64) {
-        let current = state.get();
-        if current & RUNNING != 0 {
-            state.set(current | NOTIFIED | cancel);
-        } else if current & QUEUED == 0 {
-            state.set(current | QUEUED | cancel);
-            self.ready.push(slot);
-            // The next turn polls the task: its entry and its memory load meanwhile. The prefetch
-            // comes last, so the wake needs no stack frame.
-            self.prefetch(slot);
-        } else {
-            state.set(current | cancel);
+    pub(super) fn wake(&self, slot: &Slot<Shared>, tag: u64) {
+        if (slot.own.get() >> GENERATION_SHIFT) % TAGS == tag {
+            self.schedule(slot, 0);
         }
+    }
+
+    /// The wake of the task in `slot` on the home thread, with the `cancel` bit: a task that
+    /// a poll runs is notified, and an idle task goes to the ready queue. A free slot does not change.
+    #[inline]
+    fn schedule(&self, slot: &Slot<Shared>, cancel: u64) {
+        let current = slot.own.get();
+        if current & RUNNING != 0 {
+            slot.own.set(current | NOTIFIED | cancel);
+        } else if current & (LIVE | QUEUED) == LIVE {
+            slot.own.set(current | QUEUED | cancel);
+            self.push(slot);
+            // The next turn polls the task: its memory loads meanwhile. The prefetch
+            // comes last, so the wake needs no stack frame.
+            #[expect(unsafe_code, reason = "the home holds each live task that no poll runs")]
+            // SAFETY: the task is live, and this thread is its home.
+            if let Some(task) = unsafe { slot.task() } {
+                task.prefetch();
+            }
+        } else if current & QUEUED != 0 {
+            slot.own.set(current | cancel);
+        }
+    }
+
+    /// Adds `slot` to the end of the ready queue.
+    #[inline]
+    fn push(&self, slot: &Slot<Shared>) {
+        // Ordering: `Relaxed` for each link of the queue: only this thread uses it.
+        slot.link.store(END, Ordering::Relaxed);
+        let (first, last) = self.ready.get();
+        if first == END {
+            self.ready.set((slot.index, slot.index));
+        } else {
+            self.shared.table[last].link.store(slot.index, Ordering::Relaxed);
+            self.ready.set((first, slot.index));
+        }
+    }
+
+    /// Takes the first slot of the ready queue.
+    #[inline]
+    fn pop(&self) -> Option<&Slot<Shared>> {
+        let (first, last) = self.ready.get();
+        (first != END).then(|| {
+            let slot = &self.shared.table[first];
+            self.ready.set((slot.link.load(Ordering::Relaxed), last));
+            slot
+        })
     }
 
     /// The part of this owner that each thread can change.
@@ -726,24 +451,16 @@ impl Local {
         &self.shared
     }
 
-    /// Asks the CPU to load the entry and the memory of the task in `slot`, which a poll reads next.
-    fn prefetch(&self, slot: u32) {
-        if let (Some(entry), Some(memory)) = (self.entries.get(slot as usize), self.memory.get(slot as usize)) {
-            crate::prefetch::lines(entry, size_of::<Cell<Option<Entry>>>());
-            let memory = memory.get();
-            (memory.prefetch)(memory.start);
-        }
-    }
-
     /// Whether a task waits in the local ready queue or in the remote-ready list, or what the loop
     /// awaits came.
     #[inline]
     pub(super) fn woken(&self, awaited: Awaited) -> bool {
-        !self.ready.is_empty()
+        self.ready.get().0 != END
             || self.shared.has_remote()
+            || self.shared.root_woken()
             || match awaited {
-                Awaited::Root => self.shared.root_woken() || self.queued(),
-                Awaited::Tasks => self.live.get() == 0,
+                Awaited::Root => self.queued(),
+                Awaited::Tasks => self.shared.table.is_idle(),
             }
     }
 
@@ -757,90 +474,48 @@ impl Local {
         }
     }
 
-    /// The scheduling choice: the next ready task that came before the count `end`, first in,
-    /// first out.
-    fn next_ready(&self, end: u32) -> Option<u32> {
-        self.ready.pop_before(end)
-    }
-
     /// Polls the queued task in `slot`, or drops it at this poll boundary if a cancel was
     /// requested.
-    fn poll_slot(&self, slot: u32) {
+    fn poll_slot(&self, slot: &Slot<Shared>) {
         #[cfg(replay_io)]
         crate::replay::step();
-        let (Some(state), Some(cell)) = (self.state.get(slot as usize), self.entries.get(slot as usize)) else {
-            return;
-        };
-        let Some(mut task) = cell.take() else {
-            return;
-        };
-        let current = state.get();
+        let current = slot.own.get();
         // The task leaves the queue, and its poll starts.
-        state.set(current ^ (QUEUED | RUNNING));
-        hook!(let id = TaskId {
-            home: self.shared.number,
-            slot,
-            generation: current >> GENERATION_SHIFT,
-        });
-        if current & CANCELLED != 0 {
-            let outcome = task.as_mut().end(End::Cancelled);
-            hook!(end(id, crate::hook::Ended::Cancelled));
-            return self.finish(slot, task, outcome);
-        }
-        #[cfg(local_io)]
-        self.polling.set(Some(slot));
-        hook!(let outer = poll(id));
-        let polled = coop::with_budget(self.poll_budget.get(), || task.as_mut().poll());
-        hook!(polled(id, outer));
-        #[cfg(local_io)]
-        self.polling.set(None);
-        match polled {
-            Ok(Poll::Pending) => {
-                cell.set(Some(task));
-                // A wake or a cancel on the home thread during the poll queues the task again. A
-                // wake from another thread waits in the remote word for the harvest.
-                let current = state.get();
-                if current & (NOTIFIED | CANCELLED) == 0 {
-                    state.set(current & !RUNNING);
-                } else {
-                    state.set((current & !(RUNNING | NOTIFIED)) | QUEUED);
-                    self.ready.push(slot);
-                }
+        slot.own.set(current ^ (QUEUED | RUNNING));
+        let generation = current >> GENERATION_SHIFT;
+        // A cancel from another thread can come after the harvest of this turn. Ordering: `Relaxed`: it publishes no
+        // data.
+        let cancelled = current & CANCELLED != 0 || slot.word.load(Ordering::Relaxed) & slot::CANCEL != 0;
+        #[expect(unsafe_code, reason = "the home polls each task of its queue")]
+        // SAFETY: a queued task is live, and only this thread polls it.
+        let polled = unsafe { slot.run(generation, cancelled, self.poll_budget.get()) };
+        let Poll::Ready(task) = polled else {
+            // A wake or a cancel on the home thread during the poll queues the task again. A
+            // wake from another thread waits in the remote word for the harvest.
+            let current = slot.own.get();
+            if current & (NOTIFIED | CANCELLED) == 0 {
+                slot.own.set(current & !RUNNING);
+            } else {
+                slot.own.set((current & !(RUNNING | NOTIFIED)) | QUEUED);
+                self.push(slot);
             }
-            Ok(Poll::Ready(outcome)) => {
-                hook!(end(id, crate::hook::Ended::Completed));
-                self.finish(slot, task, outcome);
-            }
-            Err(payload) => {
-                let outcome = task.as_mut().end(End::Panicked(payload));
-                hook!(end(id, crate::hook::Ended::Panicked));
-                self.finish(slot, task, outcome);
-            }
-        }
+            return;
+        };
+        self.free(slot, task);
     }
 
-    /// Ends the task in `slot`: frees its storage, its charge, and its slot, wakes a waiting spawn,
-    /// and then shows its `outcome` to its join handle.
-    fn finish(&self, slot: u32, entry: Entry, outcome: Option<Staged>) {
-        self.end(slot);
-        drop(entry);
-        // The slot is free before its reservation is, so each reservation finds a free slot.
-        self.free.borrow_mut().push(slot);
-        self.shared.release_slot();
+    /// Frees the slot of `task`, which ended, wakes a waiting spawn, and then shows the outcome. The slot gets the next
+    /// generation, in its state and in its remote word: each waker of the ended task then changes nothing.
+    fn free(&self, slot: &Slot<Shared>, task: Entry) {
+        #[expect(unsafe_code, reason = "the task ended, and its slot no longer names it")]
+        // SAFETY: this is the last use of the task, also when the waker of the waiting spawn panics.
+        let _show = DropGuard::new(task, |task| unsafe { task.show() });
+        let generation = (slot.own.get() >> GENERATION_SHIFT) + 1;
+        slot.own.set(generation << GENERATION_SHIFT);
+        slot::end_local(&slot.word, generation);
         self.live.update(|live| live - 1);
+        self.shared.table.give(slot, HOME);
         self.waiting.wake_first();
-        // A panic of the drop of an output that no join takes is contained.
-        discard(outcome);
-    }
-
-    /// Gives the slot of a task that ends the next generation, in its state and in its remote
-    /// word: each waker of the ended task then changes nothing.
-    fn end(&self, slot: u32) {
-        if let Some(state) = self.state.get(slot as usize) {
-            let generation = (state.get() >> GENERATION_SHIFT) + 1;
-            state.set(generation << GENERATION_SHIFT);
-            self.shared.end(slot, generation);
-        }
     }
 
     /// One turn: takes the remote-ready list, and polls each task that was ready when the turn
@@ -848,7 +523,7 @@ impl Local {
     /// list is inline.
     #[inline(always)]
     fn turn(&self) {
-        if !self.ready.is_empty() || self.shared.has_remote() {
+        if self.ready.get().0 != END || self.shared.has_remote() {
             self.turn_tasks();
         }
     }
@@ -856,15 +531,35 @@ impl Local {
     /// The work of [`Local::turn`] for a queue or a list with a slot.
     #[inline(never)]
     fn turn_tasks(&self) {
-        self.shared.harvest(|slot, cancel| {
-            if let Some(state) = self.state.get(slot as usize) {
-                self.schedule(state, slot, if cancel { CANCELLED } else { 0 });
+        #[cfg(movable_io)]
+        if let Some((pool, lane)) = self.worker.get() {
+            pool.runs(*lane);
+        }
+        self.harvest();
+        // The scheduling choice: the tasks that are ready now, in the order in which they became ready. The others stay
+        // in the queue, so the end of the owner finds them after a panic of a waker.
+        let (_, last) = self.ready.get();
+        while let Some(slot) = self.pop() {
+            self.poll_slot(slot);
+            if slot.index == last {
+                break;
+            }
+        }
+    }
+
+    /// Takes the remote-ready list: starts the tasks that other threads spawned, and gives each wake to its task. The
+    /// close cancels a task that starts after it.
+    fn harvest(&self) {
+        self.shared.harvest(|slot, bits| {
+            let cancel = if bits & slot::CANCEL == 0 { 0 } else { CANCELLED };
+            if bits & slot::NEW != 0 {
+                let closing = cancel == 0 && self.closed();
+                self.cancelled.update(|count| count + u32::from(closing));
+                self.start(slot, if closing { CANCELLED } else { cancel });
+            } else if bits & slot::WOKEN != 0 {
+                self.schedule(slot, cancel);
             }
         });
-        let end = self.ready.tail.get();
-        while let Some(slot) = self.next_ready(end) {
-            self.poll_slot(slot);
-        }
     }
 
     /// The end of a loop iteration: fires the due timers, and makes one call of `home`. Work is
@@ -916,23 +611,26 @@ impl Local {
         (due, timers.next_turn().map(|next| Until::new(next, clock)))
     }
 
+    /// The live tasks.
+    fn tasks(&self) -> impl Iterator<Item = &Slot<Shared>> {
+        self.shared.table.used().filter(|slot| slot.own.get() & LIVE != 0)
+    }
+
     /// Close once, even if the movable pool still needs more turns.
     fn cancel_all(&self) {
         if self.closed.replace(true) {
             return;
         }
-        // A closed inbox can already have cancelled factories that never reached a task slot.
-        self.cancelled.update(|queued| queued + self.live.get());
+        self.shared.table.close();
+        // A spawn or a cancel that came before the close is in the remote-ready list.
+        self.harvest();
         if self.live.get() == 0 {
             return;
         }
-        for ((slot, entry), state) in (0..).zip(self.entries.iter()).zip(self.state.iter()) {
-            let live = entry.take();
-            if live.is_some() {
-                // A cancel takes the remote word, also on the home thread, as the model has it.
-                self.shared.wake(slot, state.get() >> GENERATION_SHIFT, true);
-            }
-            entry.set(live);
+        for slot in self.tasks().filter(|slot| slot.own.get() & CANCELLED == 0) {
+            self.cancelled.update(|count| count + 1);
+            // A cancel takes the remote word, also on the home thread, as the model has it.
+            self.shared.cancel(slot, slot.own.get() >> GENERATION_SHIFT);
         }
     }
 
@@ -941,21 +639,36 @@ impl Local {
     fn fail_all(&self) {
         // A destructor that spawns gets its future back.
         self.closed.set(true);
-        // The harvest clears the listed bit of each slot that it takes.
-        self.shared.harvest(|_, _| {});
-        for (slot, entry) in (0..).zip(self.entries.iter()) {
-            if let Some(entry) = entry.take() {
-                self.end(slot);
-                // The slot is free before the drop closes the channel of the join handle.
-                self.free.borrow_mut().push(slot);
-                self.shared.release_slot();
-                self.live.update(|live| live - 1);
-                // A panic of the drop of one future does not stop the drop of the others.
-                discard(entry);
+        self.shared.table.close();
+        let mut round = 0;
+        loop {
+            self.harvest();
+            // Each live task is in the queue, so no wake of a destructor adds one.
+            for slot in self.tasks() {
+                let state = slot.own.get();
+                slot.own.set((state | QUEUED) & !RUNNING);
+                if state & QUEUED == 0 {
+                    self.push(slot);
+                }
             }
+            while let Some(slot) = self.pop() {
+                #[expect(unsafe_code, reason = "the home holds each live task that no poll runs")]
+                // SAFETY: the task is live, and this thread is its home.
+                let task = unsafe {
+                    let task = slot.task().expect("a live slot holds its task");
+                    task.end(End::Failed);
+                    task
+                };
+                // A panic of a waker does not stop the end of the others.
+                contain(|| self.free(slot, task));
+            }
+            if self.shared.table.is_idle() {
+                break;
+            }
+            // Another thread is between two steps of a spawn.
+            pause(round);
+            round += 1;
         }
-        // Each slot is free, also a slot that a drop woke before its own end.
-        self.ready.clear();
         self.closed.set(false);
     }
 
@@ -992,7 +705,12 @@ impl Local {
             self.settle(home, Awaited::Root)?;
         };
         self.cancel_all();
-        while self.live.get() > 0 {
+        loop {
+            // A spawn of another thread that finds the close wakes the root after its end.
+            self.shared.take_root();
+            if self.shared.table.is_idle() {
+                break;
+            }
             self.turn();
             // The turn can end the last task, and then nothing would end the park.
             self.settle(home, Awaited::Tasks)?;
@@ -1042,9 +760,5 @@ impl Drop for Enter {
         super::OWNER.with(|owner| owner.set(self.previous_owner));
         let previous = self.previous.take();
         super::CURRENT.with(|current| current.replace(previous));
-        // No later turn of this owner sends the messages of a wake that came after its last turn,
-        // such as a wake from the drop of the root.
-        #[cfg(local_io)]
-        self.local.interrupt_outbox();
     }
 }

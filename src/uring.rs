@@ -643,6 +643,15 @@ impl Sqe {
         }
     }
 
+    /// The poll [`poll_readable`](Self::poll_readable), which stays after its first completion: each write that makes
+    /// `fd` readable completes it again (`IORING_POLL_ADD_MULTI`).
+    pub(crate) fn poll_each(fd: RawFd) -> Self {
+        Self {
+            len: sys::IORING_POLL_ADD_MULTI,
+            ..Self::poll_readable(fd)
+        }
+    }
+
     /// A one-shot poll until `fd` is writable (`IORING_OP_POLL_ADD` with `POLLOUT`). It names no
     /// memory.
     #[cfg(unix)]
@@ -886,16 +895,9 @@ impl Ring {
         Ok(ring)
     }
 
-    /// The descriptor of the ring: the target of a cross-ring message.
+    /// The descriptor of the ring.
     pub(crate) fn fd(&self) -> RawFd {
         self.fd.as_raw_fd()
-    }
-
-    /// A new descriptor of the ring. It keeps the ring open after this ring closes, so a message
-    /// to it never names a descriptor number that another file took.
-    #[cfg(feature = "local")]
-    pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
-        self.fd.try_clone()
     }
 
     /// Copies `entry` to the next free entry of the submission queue. The kernel reads it at the

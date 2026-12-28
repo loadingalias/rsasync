@@ -1,29 +1,19 @@
 //! The loop of a program that waits for one future at a time, and its waker.
 
+use core::mem::DropGuard;
 use core::pin::pin;
-use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 use std::io;
 
 use super::{Driver, Shared};
 use crate::memory::{Arc, Wake};
 
-/// [`Driver::block_on`] does not wait, and its future did not wake since the last poll.
-const RUNS: u8 = 0;
-/// The future of [`Driver::block_on`] woke since its last poll, so the driver does not wait.
-const WOKEN: u8 = 1;
-/// [`Driver::block_on`] waits in the kernel, so a wake writes the wake descriptor.
-const WAITS: u8 = 2;
-
 /// The waker of the future of [`Driver::block_on`]. A wake outside the wait, such as that of a
 /// completion that a turn takes, makes no system call.
 impl Wake for Shared {
     fn wake(&self) {
-        // Ordering: `Release`: the next poll sees what happened before this wake.
-        if self.blocked.swap(WOKEN, Ordering::Release) == WAITS {
-            // Not the method of the trait: this one writes the wake descriptor.
-            Self::wake(self);
-        }
+        // Not the method of the trait.
+        Self::wake(self);
     }
 }
 
@@ -51,28 +41,21 @@ impl Driver {
         let waker = Waker::from(Arc::clone(&self.shared));
         let mut cx = Context::from_waker(&waker);
         let mut future = pin!(future);
+        let mut driver = DropGuard::new(self, |driver| {
+            driver.shared.sleep.open(|| driver.shared.signal());
+        });
         loop {
-            // Ordering: `Acquire`: the poll sees what happened before each wake that this swap takes.
-            self.shared.blocked.swap(RUNS, Ordering::Acquire);
+            // The poll sees what happened before each wake that this change takes.
+            driver.shared.sleep.run();
             if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
                 return Ok(output);
             }
-            self.turn_around(|driver| {
-                let state = &driver.shared.blocked;
-                if state
-                    .compare_exchange(RUNS, WAITS, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_err()
-                {
-                    return Ok(());
-                }
+            driver.turn_around(|driver| {
                 let until = cfg_select! {
                     linux_kernel => driver.drain_until(),
                     _ => None,
                 };
-                let waited = driver.wait_in(until);
-                // The turn takes the completions next, and their wakes need no system call.
-                driver.shared.blocked.swap(RUNS, Ordering::Acquire);
-                waited
+                driver.wait_in(until)
             })?;
         }
     }

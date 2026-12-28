@@ -186,6 +186,8 @@ pub(super) const IORING_SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
 #[cfg(linux_kernel)]
 pub(crate) const IORING_NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
 
+/// `IORING_POLL_ADD_MULTI` (Linux 5.13), in the `len` of a poll: the poll stays, and each edge completes it.
+pub(super) const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 /// `POLLIN` (`include/uapi/asm-generic/poll.h`): the descriptor is readable.
 pub(super) const POLLIN: u32 = 0x1;
 /// `POLLOUT` (`include/uapi/asm-generic/poll.h`): the descriptor is writable.

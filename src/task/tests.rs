@@ -14,7 +14,8 @@ use core::task::{Context, Poll, Waker};
 use std::panic::catch_unwind;
 
 use super::{
-    CancelHandle, Error, JoinError, JoinHandle, LocalOwner, Reason, spawn_local, spawn_local_waiting, yield_now,
+    CancelHandle, Error, JoinError, JoinHandle, LocalOwner, Reason, owner::Local, spawn_local, spawn_local_waiting,
+    yield_now,
 };
 use crate::capacity::Budget;
 use crate::channel::oneshot;
@@ -478,6 +479,42 @@ fn a_panic_in_the_drop_of_one_task_does_not_skip_the_others() {
     assert_eq!(budget.available(), free);
 }
 
+/// A waker whose wake panics.
+struct PanicsOnWake;
+
+impl alloc::task::Wake for PanicsOnWake {
+    fn wake(self: Arc<Self>) {
+        panic!("the wake panics");
+    }
+}
+
+/// The risk: the tasks that wait behind that wake in the same turn are in no list, and the owner waits for them for ever.
+#[test]
+fn a_panic_of_a_waker_in_a_turn_ends_the_tasks_behind_it() {
+    let budget = budget();
+    let mut owner = LocalOwner::new(&budget, 4).unwrap();
+    let free = budget.available();
+    let behind = Cell::new(None);
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        owner.block_on(async {
+            let mut first = spawn_local(async {}).unwrap();
+            behind.set(Some(spawn_local(pending::<()>()).unwrap()));
+            let waker = Waker::from(Arc::new(PanicsOnWake));
+            assert!(Pin::new(&mut first).poll(&mut Context::from_waker(&waker)).is_pending());
+            pending::<()>().await;
+        });
+    }));
+    assert!(failed.is_err());
+    assert_matches!(behind.take().unwrap().join_blocking(), Err(JoinError::OwnerFailed));
+    assert_eq!(budget.available(), free);
+    assert_eq!(
+        owner
+            .block_on(async { spawn_local(async { 7 }).unwrap().await })
+            .unwrap(),
+        7
+    );
+}
+
 #[test]
 fn the_debug_of_a_panic_holds_no_payload() {
     let budget = budget();
@@ -618,7 +655,7 @@ fn the_owner_parks_at_most_until_the_deadline_and_the_coarsening_of_the_next_tim
         #[cfg(local_io)]
         None,
     );
-    let local = crate::memory::Rc::new(super::owner::Local::new(&budget, 1, home, 0).unwrap());
+    let local = crate::memory::Rc::new(super::owner::Local::new(&budget, 1, home).unwrap());
     local.use_timers(timers, clock).unwrap();
     let waiting = Rc::new(Cell::new(None));
     let mut home = Record {
@@ -793,26 +830,27 @@ fn an_owner_or_a_spawn_that_the_allocator_refuses_keeps_no_charge_and_no_memory(
     owner.block_on(async {
         let before = budget.available();
         let refusals = each_refusal(|| spawn_local(async { 7 }).map_err(|refused| (refused, budget.available())));
-        assert!(!refusals.is_empty());
-        for ((refused, available), held) in refusals {
-            assert_eq!((refused.reason(), available, held), (Reason::Allocation, before, 0));
+        // The first refusal is of the memory of the slots: 64 cache lines, which then stay for the next spawn.
+        for (((refused, available), held), kept) in refusals.into_iter().zip([0, 64 * 64]) {
+            assert_eq!((refused.reason(), available, held), (Reason::Allocation, before, kept));
             assert_eq!(refused.into_inner().await, 7);
         }
     });
 }
 
-/// The charge of an owner equals the bytes that its construction allocates. A charge that omits
-/// the two counts of its `Rc` or of its `Arc` fails.
+/// The charge of an owner equals the bytes that it allocates up to its first task, which takes the memory
+/// of the slots. A charge that omits the two counts of its `Rc` or of its `Arc` fails.
 #[test]
 fn an_owner_charges_each_byte_that_it_allocates() {
     use crate::table::tests::allocations::bytes;
 
     let budget = budget();
     let before = bytes();
-    let owner = LocalOwner::new(&budget, 3).unwrap();
+    let mut owner = LocalOwner::new(&budget, 3).unwrap();
+    let _task = Local::spawn(Some(&owner.local), async {}).unwrap();
     let allocated = bytes() - before;
     assert_eq!((1 << 20) - budget.available(), allocated);
-    drop(owner);
+    owner.block_on(async {});
 }
 
 /// A root waker that the caller keeps after its owner drops keeps the charge of the bytes that
@@ -823,7 +861,13 @@ fn a_kept_root_waker_keeps_the_charge_of_its_memory() {
     use crate::table::tests::allocations::held;
 
     let budget = budget();
-    let root = || poll_fn(|cx| Poll::Ready(cx.waker().clone()));
+    let root = || {
+        poll_fn(|cx| {
+            // The first task takes the memory of the slots.
+            let _task = spawn_local(async {}).unwrap();
+            Poll::Ready(cx.waker().clone())
+        })
+    };
     // A first call makes the state of the thread that the standard library keeps.
     drop(LocalOwner::new(&budget, 2).unwrap().block_on(root()));
     let before = held();

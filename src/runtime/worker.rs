@@ -1,4 +1,4 @@
-//! Each worker creates its driver and tables on its own thread, then runs its inbox or pool.
+//! Each worker creates its driver and tables on its own thread, then runs its tasks or its pool.
 
 use core::num::NonZeroU32;
 use core::time::Duration;
@@ -13,24 +13,27 @@ use crate::buffer::LocalPool;
 #[cfg(feature = "movable")]
 use crate::buffer::Pool;
 use crate::capacity::Budget;
-use crate::channel::{mpmc, oneshot};
+use crate::channel::oneshot;
 use crate::clock::NativeClock;
 use crate::driver::plan::Tickets;
 use crate::driver::{Config, Driver, WakeHandle};
 use crate::sync::Arc;
 #[cfg(feature = "movable")]
 use crate::task;
-use crate::task::{Ended, Failure, Job, Placer, RingOwner};
+use crate::task::{Ended, Failure, RingOwner, Route};
 use crate::timer::{self, Timers};
 
 /// What a worker runs.
 pub(super) enum Role {
-    /// Its own tasks, and the factory spawns of its inbox.
-    Local(mpmc::Receiver<Job>),
+    /// Its own tasks, and the factories that handles spawn on it.
+    Local,
     /// The turns of `lane` of the movable pool.
     #[cfg(feature = "movable")]
     Movable(u32),
 }
+
+/// The label of the generator of each worker.
+const LABEL: &[u8; 8] = b"worker\0\0";
 
 /// What a worker needs to start.
 pub(super) struct Start {
@@ -43,7 +46,8 @@ pub(super) struct Start {
     pub(super) timers: (NonZeroU32, Duration),
     /// The clock of the timers and of the pool.
     pub(super) clock: NativeClock,
-    pub(super) generator: ChaCha20Rng,
+    /// The generator of the runtime, from which the worker derives its own.
+    pub(super) generator: Arc<ChaCha20Rng>,
     /// The blocking service of the runtime, which the driver uses.
     pub(super) blocking: Option<Submitter>,
     /// The provided buffers of the driver.
@@ -54,8 +58,9 @@ pub(super) struct Start {
     pub(super) shared: CpuSet,
 }
 
-/// The ready report and the driver's wake handle, or the failure that stopped startup.
-pub(super) type Ready = Result<(WorkerReport, Placer, WakeHandle), WorkerError>;
+/// The ready report, the way of the handles to the worker, and the driver's wake handle, or the failure that
+/// stopped startup.
+pub(super) type Ready = Result<(WorkerReport, Route, WakeHandle), WorkerError>;
 
 /// Gives `owner` its timers, which `clock` drives.
 pub(super) fn use_timers(
@@ -84,7 +89,9 @@ pub(super) fn run(
     #[cfg(feature = "movable")]
     let clock = start.clock;
     #[cfg(feature = "movable")]
-    let mut steal = start.generator.child(b"steal\0\0\0", 0);
+    let mut steal = (start.generator)
+        .child(LABEL, u64::from(start.index))
+        .child(b"steal\0\0\0", 0);
     let prepared = prepare(start, &role);
     #[cfg(feature = "movable")]
     let prepared = prepared.and_then(|(mut owner, report, wake)| {
@@ -105,22 +112,20 @@ pub(super) fn run(
     #[cfg(feature = "movable")]
     let _none = task::use_pool(lifecycle.pool.clone());
     let active = Active::new(&lifecycle);
-    if ready.send(Ok((report, owner.placer(&budget), wake))).is_err() {
+    if ready.send(Ok((report, owner.route(&budget), wake))).is_err() {
         return Ok(Ended::default());
     }
     // Wait after releasing all tasks and the driver, including on failure or unwind.
     let _exit = core::mem::DropGuard::new(&lifecycle, |state| {
         crate::sync::wait(&state.done);
     });
-    let served = match (role, active) {
-        (Role::Local(inbox), active) => owner.serve(active, async move {
-            // After close, each job releases its reservation without calling the factory.
-            while let Ok(job) = inbox.recv().await {
-                job.run();
-            }
-        }),
+    let served = match role {
+        Role::Local => {
+            let root = owner.until_closed();
+            owner.serve(active, root)
+        }
         #[cfg(feature = "movable")]
-        (Role::Movable(lane), active) => {
+        Role::Movable(lane) => {
             let pool = lifecycle.pool.as_ref().expect("a movable worker has a pool");
             owner.serve(active, task::serve_pool(pool, lane, clock, || steal.next_u32()))
         }
@@ -135,7 +140,7 @@ pub(super) fn run(
 /// thread, so that their memory is local to its node.
 fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHandle), WorkerError> {
     let Start {
-        index: _,
+        index,
         mut plan,
         selection,
         budget,
@@ -162,7 +167,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
     #[cfg(all(linux_kernel, feature = "movable"))]
     let driver = match role {
         Role::Movable(_) => driver.issuers(crate::driver::Issuers::Any),
-        Role::Local(_) => driver,
+        Role::Local => driver,
     };
     let mut driver = Driver::new(driver).map_err(WorkerError::Driver)?;
     driver.use_tickets(tickets).map_err(WorkerError::Driver)?;
@@ -171,7 +176,7 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
     }
     if let Some(buffers) = receive_buffers {
         match role {
-            Role::Local(_) => buffers.provide(&mut driver, &budget, LocalPool::new)?,
+            Role::Local => buffers.provide(&mut driver, &budget, LocalPool::new)?,
             // Another worker can turn this driver while a task of this worker drops a slot.
             #[cfg(feature = "movable")]
             Role::Movable(_) => ReceiveBuffers {
@@ -187,10 +192,10 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
     let wake = driver.wake_handle();
     let mut owner = RingOwner::new(&budget, slots, driver).map_err(WorkerError::Owner)?;
     use_timers(&mut owner, &budget, timers, clock).map_err(WorkerError::Timers)?;
-    owner.use_generator(generator);
+    owner.use_generator(&generator, LABEL, u64::from(index));
     let report = WorkerReport {
         mode: match role {
-            Role::Local(_) => Mode::Local,
+            Role::Local => Mode::Local,
             #[cfg(feature = "movable")]
             Role::Movable(_) => Mode::Movable,
         },

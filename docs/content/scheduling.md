@@ -86,19 +86,22 @@ the pool goes to a worker that waits, and that worker can steal the movable task
 On Linux, the movable workers share one queue of the readiness events of their sockets. One worker
 reads it at a time. A worker that runs tasks looks there when it turns its driver. A worker with no
 task reads it before it steals. A worker that goes idle waits there when no other one does. So an event
-wakes one worker, and each worker can take it.
+wakes one worker, and each worker can take it. One look takes the events of at most 60 µs of work, by the
+mean time of the polls of its worker, and from 2 to 64 events. The others stay for the next worker that looks.
 
-One look takes the events of at most 200 µs of work, by the mean time of the polls of its worker, and
-at most 64 events. The other events stay in the queue for the next worker that looks. After three full
-looks in a row, the worker that looks wakes an idle one.
+A wake of another worker costs CPU time. So a worker wakes an idle one only for work that waits long
+enough:
 
-A turn can make several movable tasks ready at one time, for example when the data of several streams
-came. The worker puts them in its queue and polls them in order. A wake of another worker costs CPU
-time. So the worker wakes an idle one only when its queue holds more than 20 µs of work for each worker
-that runs, by the same mean time. A worker that parks at the same time can miss that wake: a park
-writes only the park word of its worker, and it looks at no other worker. The worker of the turn then
-runs the tasks, or the monitor moves them within its bound. So a load of few short tasks runs on fewer
-workers than the pool has. That saves wakes, and the load can take longer.
+- The tasks behind its next one hold more than 10 µs of work, by the same mean time. While two workers run,
+  the limit is 30 µs, and with more it is 60 µs, because each of them can come for the tasks with no wake.
+- Its look took as many events as it can, so more can wait. One event alone wakes no other worker. The next
+  event then waits for the end of that poll, at most about 2 ms.
+- A task that no worker polled yet is behind its next one. The mean time tells nothing of such a task, so
+  a worker makes this wake at most one time in 50 µs.
+
+A worker that parks at the same time can miss the wake. The first worker then runs the tasks, or the
+monitor moves them within its bound. So a load of few short tasks runs on fewer workers than the pool has.
+That saves wakes, and the load can take longer.
 
 ## CPU time of a movable request
 
@@ -107,20 +110,21 @@ Each cell gives the movable echo, then Tokio, as the median of 12 windows of 4 s
 
 | Host | Connections | Requests/s | CPU (µs) | p99 (µs) | p99.9 (µs) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| c8g.4xlarge (ARM64) | 1,000 | 100,000 | 9.24, 12.23 | 346, 349 | 434, 438 |
-| c8g.4xlarge (ARM64) | 10,000 | 450,000 | 9.04, 10.68 | 254, 265 | 411, 5,374 |
-| c8i.4xlarge (x64), first | 1,000 | 100,000 | 14.03, 17.84 | 402, 411 | 528, 547 |
-| c8i.4xlarge (x64), first | 10,000 | 450,000 | 10.01, 11.59 | 293, 366 | 1,479, 4,538 |
-| c8i.4xlarge (x64), second | 1,000 | 100,000 | 14.07, 17.95 | 415, 420 | 537, 565 |
-| c8i.4xlarge (x64), second | 10,000 | 450,000 | 11.08, 11.96 | 302, 426 | 2,548, 5,915 |
+| c8g.4xlarge (ARM64) | 1,000 | 100,000 | 9.36, 12.40 | 343, 347 | 433, 435 |
+| c8g.4xlarge (ARM64) | 10,000 | 450,000 | 8.94, 10.58 | 240, 267 | 637, 4,637 |
+| c8i.4xlarge (x64) | 1,000 | 100,000 | 14.45, 17.73 | 402, 422 | 524, 559 |
+| c8i.4xlarge (x64) | 10,000 | 450,000 | 10.54, 11.61 | 266, 382 | 1,737, 4,915 |
 
 Each server had 16 workers, one for each CPU of its host, and one task for each connection.
 A client on another host sent requests of 1,024 bytes at a fixed rate and got each reply.
 The CPU time is that of the whole host with its interrupts. Each host ran io_uring on Linux 7.0.0-1021-aws.
-The two x64 hosts are of one type and ran the same code. They differ by up to 11%, so measure on more than one host.
+Hosts of one type differ. On three c8i.4xlarge hosts, Tokio used 1.09 to 1.17 times the CPU of the movable echo at
+450,000 requests/s.
 
-The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 µs, the pool used 2% to 3% less
-CPU than Tokio, and with one of 200 µs, 2% to 3% more.
+The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 or 200 µs, both use the same
+CPU. One event alone wakes no other worker, so a request can then wait longer. With 4 workers and a handler of 50 µs at
+20,000 requests/s, the median was 82 µs, against 74 µs with Tokio. With a handler of 200 µs at 2,000 requests/s, the
+p99.9 was 604 µs, against 450 µs.
 
 ## CPU time of a local request
 
@@ -148,18 +152,18 @@ operations. A spawn on a movable worker selects that worker:
 
 | Call | The first poll |
 | --- | --- |
-| `task::spawn_movable(future)` | On this worker, after its current poll. The spawn wakes no worker |
+| `task::spawn_movable(future)` | On this worker, after its current poll, or on an idle worker that takes it first |
 | `task::spawn_movable_spread(future)` | On a parked worker, which the spawn wakes at once. With no parked worker, on this worker |
 
-A spawn on a thread that is not a movable worker starts its task on the next movable worker in
-turn, with both calls.
+A spawn on another thread starts its task on a movable worker that looks for work. With no such
+worker, it wakes the first parked one, and else the next worker in turn gets the task.
 
 Use `spawn_movable_spread` for a task that keeps operations for a long time, such as the task of
 each connection of an accept loop. With `spawn_movable`, each connection of the loop starts at the
 driver of the loop while the other workers are parked. That driver then holds the operations of
 each connection in its bounded table (`Config::operations`). Use `spawn_movable` for a short task
-that this worker can poll next, such as the handler of one request. A spread costs a write of the
-wake descriptor of another worker and the wake of that worker, and the task moves to another core.
+that this worker can poll next, such as the handler of one request. A spread costs a system call that
+wakes another worker, and the task moves to another core.
 
 No other worker takes the task from the worker that the spread selected, until that worker
 runs. This matters in an accept loop: after its spawn, the worker of the loop is idle, and
@@ -175,9 +179,9 @@ millisecond and looks at the head of each queue and the ends of each remote-read
 millisecond while the queue held a task, or a list kept its ends with a task in it, the monitor
 wakes a parked worker at once. That worker
 takes the older half of the queue, and at least its head task. So a ready task waits at most about
-2 ms for a busy worker, plus the wake delay of the operating system. Each other steal leaves the
-newest task of a queue, so it takes only from a queue of two or more tasks. So the one ready task
-of a worker moves only when that worker is held in one poll.
+2 ms for a busy worker, plus the wake delay of the operating system. An idle worker that looks for work
+leaves the one ready task of another worker there for one to three microseconds, because its memory is
+near that worker. When the task still waits then, the idle worker takes it.
 
 The monitor costs nothing for each request. Its wakes cost about 2.5 ms of CPU each second while
 a worker of the pool runs, measured on an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0. When no

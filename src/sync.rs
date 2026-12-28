@@ -77,6 +77,12 @@ pub(crate) mod atomic {
         }
     }
 
+    impl<A: Default> Default for Raced<A> {
+        fn default() -> Self {
+            Self::new(A::default())
+        }
+    }
+
     impl<A> core::ops::Deref for Raced<A> {
         type Target = A;
 

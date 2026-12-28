@@ -31,10 +31,10 @@
 //! - Each timer of a taken slot is due, or moves to a lower level: its tick and the start of its
 //!   slot differ only in bits below `6l`. A timer moves down at most five times.
 
-use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::alloc::AllocError;
 
-use crate::memory::items;
+use crate::memory::room;
 
 /// The bits of a tick for each level.
 const SLOT_BITS: u32 = 6;
@@ -64,7 +64,10 @@ struct Link {
 }
 
 pub(super) struct Wheel {
-    links: Box<[Link]>,
+    /// The place of each entry that a timer used, with room for each other one. So the wheel takes memory from the
+    /// system only for the entries that its timers use.
+    links: Vec<Link>,
+    capacity: u32,
     heads: [u32; LISTS],
     /// Bit `s` of `occupied[l]` tells that slot `s` of level `l` holds a timer.
     occupied: [u64; LEVELS as usize],
@@ -75,21 +78,13 @@ pub(super) struct Wheel {
 impl Wheel {
     /// A wheel of `capacity` free entries at the tick `elapsed`.
     pub(super) fn new(capacity: u32, elapsed: u64) -> Result<Self, AllocError> {
-        let mut wheel = Self {
-            links: items(capacity, |_| Link {
-                tick: 0,
-                list: NONE,
-                prev: NIL,
-                next: NIL,
-            })?,
+        Ok(Self {
+            links: room(capacity as usize)?,
+            capacity,
             heads: [NIL; LISTS],
             occupied: [0; LEVELS as usize],
             elapsed,
-        };
-        for index in (0..capacity).rev() {
-            wheel.push(FREE, index);
-        }
-        Ok(wheel)
+        })
     }
 
     /// The memory of the entries of a wheel, in bytes, for each timer.
@@ -101,9 +96,23 @@ impl Wheel {
         self.elapsed
     }
 
-    /// Takes a free entry, or gives `None` when each entry holds a timer.
+    /// Takes an entry that a timer used before and that is free.
     pub(super) fn alloc(&mut self) -> Option<u32> {
         self.pop(FREE)
+    }
+
+    /// Takes an entry that no timer used, or gives `None` when each one was used.
+    pub(super) fn alloc_new(&mut self) -> Option<u32> {
+        let index = u32::try_from(self.links.len())
+            .ok()
+            .filter(|&index| index < self.capacity)?;
+        self.links.push(Link {
+            tick: 0,
+            list: NONE,
+            prev: NIL,
+            next: NIL,
+        });
+        Some(index)
     }
 
     /// Removes the timer of `index` from the wheel, if it is there, and frees its entry.

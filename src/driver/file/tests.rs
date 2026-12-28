@@ -185,51 +185,6 @@ fn file_pool(budget: &Budget, slots: u32) -> crate::driver::FilePool {
     .unwrap()
 }
 
-/// A local waker can outlive the driver. Its duplicate must not keep the file pages pinned.
-#[cfg(all(linux_kernel, local_io))]
-#[test]
-fn a_wake_descriptor_does_not_keep_a_registered_file_pool_after_teardown() {
-    use std::os::fd::AsRawFd as _;
-
-    let mut driver = driver(Config::new());
-    let fd = driver.queue.duplicate().unwrap();
-    let info = alloc::format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
-    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    drop(driver.register_file_pool(file_pool(&budget, 2)).unwrap());
-    assert!(
-        fs::read_to_string(&info)
-            .unwrap()
-            .lines()
-            .any(|line| line == "UserBufs:\t1")
-    );
-    assert!(budget.bound() - budget.available() >= 8192);
-    driver.teardown().unwrap();
-    assert!(
-        fs::read_to_string(info)
-            .unwrap()
-            .lines()
-            .any(|line| line == "UserBufs:\t0")
-    );
-    assert_eq!(budget.available(), budget.bound());
-}
-
-/// A wake can keep the ring open after a busy drop. An ordinary read owns no pool slot.
-#[cfg(all(linux_kernel, local_io))]
-#[test]
-fn a_busy_drop_keeps_the_registered_file_charge_until_the_last_wake_closes() {
-    let scratch = Scratch::new("file-pool-drop");
-    let mut driver = driver(Config::new());
-    let file = open(&mut driver, &scratch.join("data"), writable());
-    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    drop(driver.register_file_pool(file_pool(&budget, 2)).unwrap());
-    let home = driver.home();
-    let _read = driver.read_at(&file, Backing::from(Vec::with_capacity(1)), 0).unwrap();
-    drop(driver);
-    assert!(budget.bound() - budget.available() >= 8192);
-    drop(home);
-    assert_eq!(budget.available(), budget.bound());
-}
-
 /// A view can start partway into a slot. A dropped write keeps the only slot until delivery.
 #[cfg(linux_kernel)]
 #[test]

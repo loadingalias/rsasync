@@ -14,15 +14,14 @@
 (* plain cells: a wake on the home thread changes them, and a wake from    *)
 (* another thread changes only the remote word of the slot and lists the   *)
 (* slot once, for the harvest of the owner. The push that finds a list     *)
-(* empty signals the home.                                                 *)
-(* A worker puts that signal in its outbox, which its next turn sends. A   *)
-(* signal handler owns no worker: it sets a flag and writes the wake       *)
-(* descriptor of the signal home. A task can wait for a timer of the       *)
-(* signal home, which then parks with a deadline. Cancellation drops a     *)
-(* future at a poll boundary on its owner. Shutdown closes ingress, grace  *)
-(* expiry cancels each task, and a worker exits only after the last task   *)
-(* ends. Each action is one atomic step of the design or the code; the     *)
-(* README maps each action to its design rule and its code.                *)
+(* empty signals the home. A signal handler owns no worker: it sets a flag *)
+(* and writes the wake descriptor of the signal home. A task can wait for  *)
+(* a timer of the signal home, which then parks with a deadline.           *)
+(* Cancellation drops a future at a poll boundary on its owner. Shutdown   *)
+(* closes ingress, grace expiry cancels each task, and a worker exits only *)
+(* after the last task ends. Each action is one atomic step of the design  *)
+(* or the code; the README maps each action to its design rule and its     *)
+(* code.                                                                   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -39,7 +38,7 @@ ASSUME MaxGen \in Nat \ {0}
 ASSUME Bug \in {"none", "noRecheck", "loseCoalesced", "staleGen", "earlyExit",
                 "doublePush", "stealLocal", "admitClosed", "parkBeforeDrain",
                 "parkWithFlag", "noGraceWake", "blockOnNoCancel",
-                "blockOnNoWait", "noFlush", "noDeadline", "endClearsListed",
+                "blockOnNoWait", "noDeadline", "endClearsListed",
                 "pollEndTakesRemote", "endKeepsWoken"}
 
 Slots == 1..NSlots
@@ -51,12 +50,10 @@ NoSlot == 0      \* No slot.
 \* The signal home. Its driver watches the wake descriptor that the signal
 \* handler writes. It is also the one worker that parks (README, reduction 2).
 SH == CHOOSE w \in Workers : TRUE
-\* The sender of a push whose signal is immediate: a thread with no ring, the
-\* block_on owner (a thread home, whose outbox has no room), or a worker
-\* whose outbox is full. The other senders are the workers other than SH,
-\* whose signal waits in their outbox, and SH itself, which sends no signal.
+\* The sender of a push from a thread other than the home of the task. Each
+\* such thread makes the same step, and it signals a parked home at once. The
+\* home itself sends no signal.
 Ext == "ext"
-Senders == {Ext} \cup (Workers \ {SH})
 \* The owners that host local tasks: the signal home hosts none (reduction
 \* 11).
 LocalOwners == (Workers \ {SH}) \cup {B}
@@ -70,8 +67,6 @@ VARIABLES
          \* descriptor is readable.
   sig,   \* The wake descriptor of the signal home is readable.
   sf,    \* The signal flag that the handler sets.
-  ob,    \* ob[w]: the outbox of worker w holds a signal of the signal home.
-         \* ob[SH] stays FALSE: the home sends itself no signal.
   cur,   \* cur[o]: the slot whose future o polls, or NoSlot.
   rq,    \* rq[o]: the run queue of o. Only o changes it, except a steal.
   rr,    \* The remote-ready list of the signal home, one intrusive entry for
@@ -103,7 +98,7 @@ VARIABLES
   cr,    \* cr[s]: the remote word of s has the cancel bit.
   wg     \* wg[s]: a ghost, the generation of the wake that set wr[s], or 0.
 
-vars == <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind, home,
+vars == <<ing, bo, wk, pk, sig, sf, cur, rq, rr, ss, pc, gen, kind, home,
           ev, reg, tm, nt, cx, lp, lo, ls, wr, cr, wg>>
 
 \* The remote word of a slot and its lists, which only the steps of a wake
@@ -117,13 +112,6 @@ Running(o) ==
     [] OTHER  -> wk[o] = "run"
 Q(o) == IF o = SH THEN rq[SH] \o rr ELSE rq[o]
 InQ(o, s) == \E i \in 1..Len(Q(o)) : Q(o)[i] = s
-\* A sender p can push now: a worker sends only while it runs, and B only
-\* while its block_on runs. A CASE, not a disjunction: TLC takes each
-\* disjunct of an action as a branch.
-Sends(p) ==
-  CASE p = Ext -> TRUE
-    [] p = B   -> Running(B)
-    [] OTHER   -> wk[p] = "run"
 RemoveAt(q, i) == SubSeq(q, 1, i - 1) \o SubSeq(q, i + 1, Len(q))
 \* The remote-ready list of the local owner o holds a slot.
 Listed(o) == \E s \in Slots : lp[s] = "in" /\ lo[s] = o
@@ -150,26 +138,19 @@ Keeps(o, s) == lp[s] # "none" => lo[s] = o
 
 \* A step of sender p that sends no signal. After a step of the signal home
 \* itself, a turn step, the home runs, so no signal waits for it: a timer
-\* that ends a park also takes the readable descriptor, and it makes the
-\* signal in each outbox useless (reduction 18).
-Quiet(p) ==
-  IF p = SH THEN sig' = FALSE /\ ob' = [w \in Workers |-> FALSE]
-            ELSE UNCHANGED <<sig, ob>>
+\* that ends a park also takes the signal (reduction 18).
+Quiet(p) == sig' = (sig /\ p # SH)
 
 \* Publish slot s to the remote-ready list of o, from the thread of sender
 \* p. Only the push that finds the list empty signals the home: one signal
-\* for each batch. Ext writes the descriptor in the same step (reduction
-\* 14). Another worker puts the signal in its outbox, and Flush sends it.
-\* The signal home sends itself no signal: it looks at its list before it
-\* parks. So a signal to a home that runs only ends a later park at once,
-\* and the model gives it no state (reduction 18).
+\* for each batch, in the same step (reduction 14). The signal home sends
+\* itself no signal: it looks at its list before it parks. So a signal to a
+\* home that runs only ends a later park at once, and the model gives it no
+\* state (reduction 18).
 Push(o, s, p) ==
   IF o = SH
     THEN /\ rr' = Append(rr, s)
-         /\ CASE rr # <<>> \/ p = SH \/ pk = "run" -> Quiet(p)
-              [] p = Ext             -> sig' = TRUE /\ UNCHANGED ob
-              [] OTHER               -> /\ ob' = [ob EXCEPT ![p] = TRUE]
-                                        /\ UNCHANGED sig
+         /\ IF rr = <<>> /\ p # SH /\ pk = "parked" THEN sig' = TRUE ELSE Quiet(p)
          /\ UNCHANGED rq
     ELSE /\ rq' = [rq EXCEPT ![o] = Append(@, s)]
          /\ UNCHANGED rr
@@ -231,7 +212,7 @@ WakeEffect(s, c, p, local) ==
 RemotePush(s) ==
   /\ lp[s] = "owed"
   /\ lp' = [lp EXCEPT ![s] = "in"]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rq, rr, ss, pc, gen, kind,
                  home, ev, reg, tm, nt, cx, lo, ls, wr, cr, wg>>
 
 \* A waker or a cancel handle of an earlier generation, from any thread at
@@ -255,28 +236,13 @@ PublishEffect(s, p) ==
                ELSE UNCHANGED <<reg, ss, rq, rr, nt, cx>> /\ UNCHANGED remote /\ Quiet(p)
 
 \* A publisher on the thread of sender p. A task that waits for its timer
-\* waits for no other event. B publishes only to its own local tasks: each
-\* other wake from its thread is a remote push with an immediate signal, as
-\* the one of Ext.
+\* waits for no other event. A local owner publishes only to its own local
+\* tasks: each other wake from its thread is the step of Ext.
 Publish(s, p) ==
-  /\ ~tm[s] /\ Sends(p)
-  /\ p = B => kind[s] = "local" /\ home[s] = B
+  /\ ~tm[s]
+  /\ p # Ext => kind[s] = "local" /\ home[s] = p /\ Running(p)
   /\ PublishEffect(s, p)
   /\ UNCHANGED <<ing, bo, wk, pk, sf, cur, pc, gen, kind, home, tm>>
-
-\* The next drive turn or wait of worker w sends the signal in its outbox,
-\* and the kernel posts it in the ring of the signal home: the descriptor
-\* of the home is readable. A message that fails writes the interrupt
-\* descriptor of the home at a later turn of w; this step includes that
-\* path. The step can come at any step while w runs (reduction 15). An
-\* outbox holds a signal only while the home is parked (reduction 18).
-Flush(w) ==
-  /\ ob[w] /\ wk[w] = "run" /\ Bug # "noFlush"
-  /\ ob' = [ob EXCEPT ![w] = FALSE]
-  /\ sig' = TRUE
-  /\ UNCHANGED <<ing, bo, wk, pk, sf, cur, rq, rr, ss, pc, gen, kind, home,
-                 ev, reg, tm, nt, cx>>
-  /\ UNCHANGED remote
 
 \* A signal handler sets the flag and writes the descriptor of the signal
 \* home. It calls no waker.
@@ -284,7 +250,7 @@ SigRaise ==
   /\ ~sf /\ wk[SH] = "run"
   /\ sf' = TRUE
   /\ sig' = (pk = "parked")
-  /\ UNCHANGED <<ing, bo, wk, pk, ob, cur, rq, rr, ss, pc, gen, kind, home,
+  /\ UNCHANGED <<ing, bo, wk, pk, cur, rq, rr, ss, pc, gen, kind, home,
                  ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -296,7 +262,7 @@ SigHandle ==
   /\ sf' = FALSE
   /\ \/ \E s \in Slots : ~tm[s] /\ PublishEffect(s, SH)
      \/ /\ \A s \in Slots : ss[s] \notin Live \/ ev[s] \/ tm[s]
-        /\ UNCHANGED <<ev, reg, ss, rq, rr, sig, ob, nt, cx>>
+        /\ UNCHANGED <<ev, reg, ss, rq, rr, sig, nt, cx>>
         /\ UNCHANGED remote
   /\ UNCHANGED <<ing, bo, wk, pk, cur, pc, gen, kind, home, tm>>
 
@@ -322,19 +288,18 @@ Reserve(s) ==
   /\ Pick(s) /\ lp[s] = "none" /\ ing = "open"
   /\ ss' = [ss EXCEPT ![s] = "rsv"]
   /\ kind' = [kind EXCEPT ![s] = "movable"]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, pc, gen, home,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rq, rr, pc, gen, home,
                  ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
-\* The spawn on the thread of sender p admits the reserved task into the
-\* pool at worker w, only while ingress is open: the ingress state and the
-\* admission are one atomic word.
-Admit(s, w, p) ==
-  /\ ss[s] = "rsv" /\ Sends(p)
+\* The spawn admits the reserved task into the pool at worker w, only while
+\* ingress is open: the code orders the start of a task and the close.
+Admit(s, w) ==
+  /\ ss[s] = "rsv"
   /\ ing = "open" \/ Bug = "admitClosed"
   /\ ss' = [ss EXCEPT ![s] = "sched"]
   /\ home' = [home EXCEPT ![s] = w]
-  /\ Push(w, s, p)
+  /\ Push(w, s, Ext)
   /\ UNCHANGED <<ing, bo, wk, pk, sf, cur, pc, gen, kind, ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -344,7 +309,7 @@ Refuse(s) ==
   /\ ss[s] = "rsv" /\ ing = "closed" /\ Bug # "admitClosed"
   /\ ss' = [ss EXCEPT ![s] = "free"]
   /\ kind' = [kind EXCEPT ![s] = "none"]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, pc, gen, home,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rq, rr, pc, gen, home,
                  ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -363,7 +328,7 @@ SpawnLocal(o, s) ==
   /\ rq' = [rq EXCEPT ![o] = Append(@, s)]
   /\ kind' = [kind EXCEPT ![s] = "local"]
   /\ home' = [home EXCEPT ![s] = o]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rr, pc, gen, ev, reg, tm,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rr, pc, gen, ev, reg, tm,
                  nt, cx>>
   /\ UNCHANGED remote
 
@@ -434,7 +399,7 @@ Harvest(o) ==
      /\ ss' = [s \in Slots |-> IF s \in W THEN "sched" ELSE ss[s]]
      /\ cx' = [s \in Slots |-> cx[s] \/ (s \in H /\ wr[s] /\ cr[s])]
      /\ rq' = [rq EXCEPT ![o] = @ \o Ordered(W)]
-     /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rr, pc, gen, kind, home,
+     /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rr, pc, gen, kind, home,
                     ev, reg, tm, nt>>
 
 \* A running owner harvests its remote-ready list into its run queue and
@@ -446,7 +411,7 @@ PollStart(o) ==
   /\ Take(o, Head(Q(o)))
   /\ rq' = [rq EXCEPT ![o] = Tail(Q(o))]
   /\ rr' = IF o = SH THEN <<>> ELSE rr
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob>>
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf>>
 
 \* q without the slots of S.
 Drop(q, S) == SelectSeq(q, LAMBDA x : x \notin S)
@@ -472,7 +437,7 @@ Steal(w, v, t) ==
      /\ rq' = [rq EXCEPT ![v] = Drop(@, {s, t}),
                          ![w] = IF t = NoSlot THEN @ ELSE Append(@, t)]
      /\ rr' = IF v = SH THEN Drop(rr, {s, t}) ELSE rr
-     /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob>>
+     /\ UNCHANGED <<ing, bo, wk, pk, sig, sf>>
 
 \* The poll returns Pending. A wake during the poll, the self-wake of a
 \* spent poll budget (y), or a cancel request schedules the task again.
@@ -492,7 +457,7 @@ EndPending(o, s, y) ==
             /\ wg' = [wg EXCEPT ![s] = 0]
             /\ UNCHANGED <<lp, lo, ls, cr>>
        ELSE UNCHANGED remote
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, rr, gen, kind, home, ev, reg,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, rr, gen, kind, home, ev, reg,
                  tm, cx>>
 
 Body(o) == cur[o] # NoSlot /\ pc[cur[o]] = "body"
@@ -502,7 +467,7 @@ Finish(o) ==
   /\ Body(o)
   /\ EndSlot(cur[o])
   /\ cur' = [cur EXCEPT ![o] = NoSlot]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, rq, rr>>
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, rq, rr>>
 
 \* The future registers its waker in its event, then rechecks the event.
 \* If the event happened, the future returns Ready; otherwise the poll
@@ -512,9 +477,9 @@ Register(o) ==
   /\ IF ev[cur[o]]
        THEN /\ EndSlot(cur[o])
             /\ cur' = [cur EXCEPT ![o] = NoSlot]
-            /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, rq, rr>>
+            /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, rq, rr>>
        ELSE /\ reg' = [reg EXCEPT ![cur[o]] = TRUE]
-            /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc,
+            /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rq, rr, ss, pc,
                            gen, kind, home, ev, tm, nt, cx>>
             /\ UNCHANGED remote
 
@@ -535,7 +500,7 @@ Yield(o) ==
 Check(o) ==
   /\ Body(o) /\ ~reg[cur[o]] /\ ~ev[cur[o]] /\ Bug = "noRecheck"
   /\ pc' = [pc EXCEPT ![cur[o]] = "chk"]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, ss, gen, kind,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rq, rr, ss, gen, kind,
                  home, ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -543,7 +508,7 @@ RegisterLate(o) ==
   /\ cur[o] # NoSlot /\ pc[cur[o]] = "chk"
   /\ reg' = [reg EXCEPT ![cur[o]] = TRUE]
   /\ pc' = [pc EXCEPT ![cur[o]] = "body"]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, ss, gen, kind,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rq, rr, ss, gen, kind,
                  home, ev, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -555,7 +520,7 @@ TimerArm(o) ==
   /\ o = SH /\ Body(o) /\ ~reg[cur[o]] /\ ~ev[cur[o]]
   /\ reg' = [reg EXCEPT ![cur[o]] = TRUE]
   /\ tm' = [tm EXCEPT ![cur[o]] = TRUE]
-  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind,
+  /\ UNCHANGED <<ing, bo, wk, pk, sig, sf, cur, rq, rr, ss, pc, gen, kind,
                  home, ev, nt, cx>>
   /\ UNCHANGED remote
 
@@ -575,7 +540,7 @@ Park ==
   /\ rr = <<>> \/ Bug = "parkBeforeDrain"
   /\ ~sf \/ Bug = "parkWithFlag"
   /\ pk' = "parked"
-  /\ UNCHANGED <<ing, bo, wk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind,
+  /\ UNCHANGED <<ing, bo, wk, sig, sf, cur, rq, rr, ss, pc, gen, kind,
                  home, ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -585,22 +550,19 @@ Unpark ==
   /\ wk[SH] = "run" /\ pk = "parked" /\ sig
   /\ pk' = "run"
   /\ sig' = FALSE
-  /\ ob' = [w \in Workers |-> FALSE]
   /\ UNCHANGED <<ing, bo, wk, sf, cur, rq, rr, ss, pc, gen, kind, home,
                  ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
 \* No worker exits while a task of the runtime remains. The exit notice
-\* and the exit are one step (reduction 5). The exit sends the signals of
-\* the outbox of the worker.
+\* and the exit are one step (reduction 5).
 Exit(w) ==
   /\ wk[w] = "run" /\ cur[w] = NoSlot /\ ing = "closed"
   /\ IF Bug = "earlyExit" THEN Q(w) = <<>>
                           ELSE \A s \in Slots : ss[s] \notin Live
   /\ wk' = [wk EXCEPT ![w] = "exit"]
   /\ pk' = IF w = SH THEN "run" ELSE pk
-  /\ sig' = IF w = SH THEN FALSE ELSE sig \/ ob[w]
-  /\ ob' = IF w = SH THEN [v \in Workers |-> FALSE] ELSE [ob EXCEPT ![w] = FALSE]
+  /\ Quiet(w)
   /\ UNCHANGED <<ing, bo, sf, cur, rq, rr, ss, pc, gen, kind, home, ev,
                  reg, tm, nt, cx>>
   /\ UNCHANGED remote
@@ -613,31 +575,29 @@ Exit(w) ==
 Shutdown ==
   /\ ing = "open" /\ bo = "off"
   /\ ing' = "closed"
-  /\ UNCHANGED <<bo, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind,
+  /\ UNCHANGED <<bo, wk, pk, sig, sf, cur, rq, rr, ss, pc, gen, kind,
                  home, ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
 \* Grace expiry, and the end of block_on for its own tasks, cancel each
-\* task: a cancel request is a wake with the cancel bit, from the thread of
-\* sender p. Each task can run until its own cancel, so this step is also
-\* the end of the drain (reduction 6). A cancel of a local task takes the
-\* remote word, also on its home.
-DoomBy(s, p) ==
-  /\ ss[s] \in Live /\ ~cx[s] /\ ~cr[s] /\ Sends(p)
+\* task: a cancel request is a wake with the cancel bit. Each task can run
+\* until its own cancel, so this step is also the end of the drain
+\* (reduction 6). A cancel of a local task takes the remote word, also on
+\* its home.
+Doom(s) ==
+  /\ ss[s] \in Live /\ ~cx[s] /\ ~cr[s]
   /\ ing = "closed" \/ (bo = "ending" /\ home[s] = B /\ Bug # "blockOnNoCancel")
   /\ IF Bug = "noGraceWake"
        THEN /\ cx' = [cx EXCEPT ![s] = TRUE]
-            /\ UNCHANGED <<ss, rq, rr, sig, ob, nt>>
+            /\ UNCHANGED <<ss, rq, rr, sig, nt>>
             /\ UNCHANGED remote
-       ELSE WakeEffect(s, TRUE, p, FALSE)
+       ELSE WakeEffect(s, TRUE, Ext, FALSE)
   /\ UNCHANGED <<ing, bo, wk, pk, sf, cur, pc, gen, kind, home, ev, reg, tm>>
-
-Doom(s) == \E p \in Senders : DoomBy(s, p)
 
 BlockOnStart ==
   /\ bo = "off" /\ ing = "open"
   /\ bo' = "on"
-  /\ UNCHANGED <<ing, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind,
+  /\ UNCHANGED <<ing, wk, pk, sig, sf, cur, rq, rr, ss, pc, gen, kind,
                  home, ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -645,7 +605,7 @@ BlockOnStart ==
 RootDone ==
   /\ bo = "on" /\ cur[B] = NoSlot
   /\ bo' = "ending"
-  /\ UNCHANGED <<ing, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind,
+  /\ UNCHANGED <<ing, wk, pk, sig, sf, cur, rq, rr, ss, pc, gen, kind,
                  home, ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -654,7 +614,7 @@ BlockOnEnd ==
   /\ bo = "ending" /\ cur[B] = NoSlot
   /\ Bug = "blockOnNoWait" \/ \A s \in Slots : ss[s] \in Live => home[s] # B
   /\ bo' = "off"
-  /\ UNCHANGED <<ing, wk, pk, sig, sf, ob, cur, rq, rr, ss, pc, gen, kind,
+  /\ UNCHANGED <<ing, wk, pk, sig, sf, cur, rq, rr, ss, pc, gen, kind,
                  home, ev, reg, tm, nt, cx>>
   /\ UNCHANGED remote
 
@@ -673,7 +633,6 @@ Init ==
   /\ pk = "run"
   /\ sig = FALSE
   /\ sf = FALSE
-  /\ ob = [w \in Workers |-> FALSE]
   /\ cur = [o \in Owners |-> NoSlot]
   /\ rq = [o \in Owners |-> <<>>]
   /\ rr = <<>>
@@ -697,14 +656,14 @@ Init ==
 Next ==
   \/ \E s \in Slots :
        \/ Reserve(s) \/ Refuse(s) \/ Doom(s) \/ TimerFire(s) \/ RemotePush(s)
-       \/ \E p \in Senders \cup {B} : Publish(s, p)
+       \/ \E p \in LocalOwners \cup {Ext} : Publish(s, p)
        \/ \E o \in Owners : SpawnLocal(o, s)
-       \/ \E w \in Workers, p \in Senders : Admit(s, w, p)
+       \/ \E w \in Workers : Admit(s, w)
        \/ \E g \in Gens, c \in BOOLEAN : Wake(s, g, c)
   \/ \E o \in Owners : PollStart(o) \/ PollStep(o)
   \/ \E o \in LocalOwners : Harvest(o)
   \/ \E w, v \in Workers : w # v /\ \E t \in Slots \cup {NoSlot} : Steal(w, v, t)
-  \/ Park \/ Unpark \/ \E w \in Workers : Exit(w) \/ Flush(w)
+  \/ Park \/ Unpark \/ \E w \in Workers : Exit(w)
   \/ SigRaise \/ SigHandle
   \/ Shutdown
   \/ BlockOnStart \/ RootDone \/ BlockOnEnd
@@ -714,12 +673,11 @@ Next ==
 \* running owner starts a poll when its queues hold a task, and each poll
 \* returns (the stated condition of cooperative polls). A readable
 \* descriptor wakes the parked signal home. Each drive turn of the signal
-\* home takes the flag and fires each timer after its deadline, and each
-\* drive turn or wait of a worker sends its outbox. These steps can come at
-\* any step while their thread runs, so weak fairness is enough (reduction
-\* 15). The grace timer fires, and the cancellation of grace expiry and of
-\* the end of block_on reaches each task. A worker exits, and block_on
-\* returns, when it can. A local owner harvests its list of local tasks,
+\* home takes the flag and fires each timer after its deadline. These steps
+\* can come at any step while the home runs, so weak fairness is enough
+\* (reduction 15). The grace timer fires, and the cancellation of grace
+\* expiry and of the end of block_on reaches each task. A worker exits, and
+\* block_on returns, when it can. A local owner harvests its list of local tasks,
 \* and the thread of a wake that listed a slot pushes it: it makes no wait
 \* between its compare-exchange and its push. A spawn, a publish, a cancel
 \* handle, an old waker, a signal, a timer, the release of a slot, the root,
@@ -730,7 +688,6 @@ Fairness ==
   /\ \A s \in Slots : WF_vars(RemotePush(s))
   /\ WF_vars(Unpark) /\ WF_vars(SigHandle)
   /\ \A w \in Workers : WF_vars(Exit(w))
-  /\ \A w \in Workers \ {SH} : WF_vars(Flush(w))
   /\ \A s \in Slots : WF_vars(Doom(s)) /\ WF_vars(TimerFire(s))
   /\ WF_vars(BlockOnEnd)
 
@@ -746,7 +703,6 @@ TypeOK ==
   /\ pk \in {"run", "parked"}
   /\ sig \in BOOLEAN
   /\ sf \in BOOLEAN
-  /\ ob \in [Workers -> BOOLEAN]
   /\ cur \in [Owners -> Slots \cup {NoSlot}]
   /\ \A o \in Owners : rq[o] \in Seq(Slots)
   /\ rr \in Seq(Slots)
@@ -802,16 +758,13 @@ ExitAfterWork ==
 BlockOnJoins ==
   bo = "off" => \A s \in Slots : ss[s] \in Live => home[s] # B
 
-\* The parked signal home has a readable descriptor, or a signal in the
-\* outbox of a worker, when its remote-ready list holds work or the signal
-\* flag is set.
-ParkedHasSignal ==
-  pk = "parked" /\ (rr # <<>> \/ sf) => sig \/ \E w \in Workers : ob[w]
+\* The parked signal home has a readable descriptor when its remote-ready
+\* list holds work or the signal flag is set.
+ParkedHasSignal == pk = "parked" /\ (rr # <<>> \/ sf) => sig
 
 \* A signal waits only for a parked home: the signal home that runs has no
-\* readable descriptor and no signal in an outbox (reduction 18).
-RunningHasNoSignal ==
-  pk = "run" => ~sig /\ \A w \in Workers : ~ob[w]
+\* readable descriptor (reduction 18).
+RunningHasNoSignal == pk = "run" => ~sig
 
 \* A wake or a cancel of a stale generation changes no task. The harvest of
 \* a slot changes its task only for a wake of the generation of that task:
@@ -917,12 +870,6 @@ ReachBlockOnCancel ==
   /\ \E s \in Slots :
        ss[s] = "idle" /\ home[s] = B /\ ~cx[s] /\ ~cr[s] /\ (cx'[s] \/ cr'[s])
 UnreachedBlockOnCancel == [][~ReachBlockOnCancel]_vars
-
-\* The signal home is parked, its list holds a task, and the signal of that
-\* batch waits in the outbox of another worker.
-ReachDeferredSignal ==
-  pk = "parked" /\ rr # <<>> /\ ~sig /\ \E w \in Workers : ob[w]
-UnreachedDeferredSignal == ~ReachDeferredSignal
 
 \* The deadline of its park wakes the signal home, whose descriptor is not
 \* readable, while a task waits for its timer.

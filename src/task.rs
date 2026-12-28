@@ -35,8 +35,8 @@
 //!
 //! A [`JoinHandle`] is a future: it gives the output of its task, or a [`JoinError`] that tells why
 //! there is none. So `task.await?` takes the output. A drop of the handle does not cancel the task.
-//! The output stays in the channel of the handle, charged to the budget, until the handle gives it
-//! or drops.
+//! The output stays in the memory of the task, charged to the budget, until the handle gives it or
+//! drops.
 //!
 //! A cancel never drops a future during its poll: the owner drops it at the start of the next poll,
 //! or after the poll that is running ends. A [`CancelHandle`] works from each thread, and so does
@@ -125,14 +125,15 @@ use core::time::Duration;
 use alloc::boxed::Box;
 
 use crate::capacity::{Budget, Exhausted};
-use crate::channel::{Closed, oneshot};
+use crate::channel::Closed;
 use crate::clock::NativeClock;
 #[cfg(local_io)]
 use crate::driver::{Control, ControlError};
-use crate::memory::{self, Rc};
+use crate::memory::Rc;
 use crate::time::{Deadline, TimeError};
 use crate::timer::{self, Timer, Timers};
 
+mod cell;
 #[cfg(any(all(test, loom), movable_io))]
 mod deque;
 #[cfg(local_io)]
@@ -149,21 +150,24 @@ mod pool;
 mod ring;
 mod select;
 mod slot;
+mod table;
 mod waiting;
 
 #[cfg(local_io)]
-pub(crate) use factory::{Job, Placer};
+pub(crate) use factory::Route;
 pub use join::{Join, join};
 #[cfg(local_io)]
 pub(crate) use owner::MAX_SLOTS;
+#[cfg(all(feature = "hook", local_io))]
+pub(crate) use owner::contain;
 #[cfg(movable_io)]
 pub(crate) use pool::{Place, Pool, serve as serve_pool};
 #[cfg(local_io)]
-pub(crate) use ring::{Drain, Ended, Failure, RingOwner, settle_wakes};
+pub(crate) use ring::{Drain, Ended, Failure, Resting, RingOwner};
 pub use select::{First, Select, select};
 
 use owner::{Enter, Local};
-use slot::TaskRef;
+use table::SlotRef;
 use waiting::Node;
 
 crate::sync::const_local! {
@@ -176,11 +180,11 @@ crate::sync::const_local! {
 }
 
 #[cfg(local_io)]
-std::thread_local! {
+crate::sync::const_local! {
     /// The owner in `CURRENT`, or null. A call of the driver reads it with no count of the `Rc`:
     /// the `Enter` that set it holds an `Rc` of the owner until it restores the pointer before it
     /// ([`with_owner`]).
-    static OWNER: Cell<*const Local> = const { Cell::new(ptr::null()) };
+    static OWNER: Cell<*const Local> = Cell::new(ptr::null());
 }
 
 #[cfg(movable_io)]
@@ -198,9 +202,9 @@ pub(crate) fn use_pool(pool: Option<crate::sync::Arc<pool::Pool>>) -> Option<cra
 
 /// Spawns `future` in the movable pool of the runtime of this thread. Any worker of the pool polls
 /// it, and an idle worker can steal it, so the future and its output are `Send`. On a worker of
-/// the pool, the task starts on that worker after its current poll, and the spawn wakes no other
-/// worker. [`spawn_movable_spread`] starts it on a parked worker. On another thread, the task starts
-/// on the next worker in turn.
+/// the pool, the task starts on that worker after its current poll, or on an idle worker that takes
+/// it first. [`spawn_movable_spread`] starts it on a parked worker. On another thread, the task
+/// starts on an idle worker when there is one.
 ///
 /// The spawn reserves a slot of the pool and the charge of the task before it accepts the future.
 ///
@@ -222,8 +226,8 @@ where
 /// Spawns `future` as [`spawn_movable`] does, and on a worker of the pool gives its first poll to a
 /// parked worker when one is parked. The spawn wakes that worker at once. So the task starts its
 /// first operations at the driver of that worker, and each operation stays at that driver until it
-/// ends. With no parked worker, the task starts on this worker. On another thread, it starts on the
-/// next worker in turn.
+/// ends. With no parked worker, the task starts on this worker. On another thread, it starts as with
+/// [`spawn_movable`].
 ///
 /// Use it for a task that keeps operations for a long time, such as the task of each connection of
 /// an accept loop. With [`spawn_movable`], each connection of the loop starts at the driver of the
@@ -303,7 +307,7 @@ impl LocalOwner {
             #[cfg(local_io)]
             None,
         );
-        let local = Local::new(budget, slots, home, 0)?;
+        let local = Local::new(budget, slots, home)?;
         Ok(Self {
             local: Rc::try_new(local).map_err(|_| Error::Allocation)?,
         })
@@ -598,29 +602,21 @@ pub(crate) fn wake_local(task: crate::driver::LocalTask) {
     if pool::wake_harvested(task) {
         return;
     }
-    with_owner(task, |local, task| local.wake_local(task)).unwrap_or(());
+    with_owner(task, |local, task| local.wake_task(task)).unwrap_or(());
 }
 
-/// Wakes the task of `generation` in `slot` of the owner of `shared`: on the home thread through
-/// the cells of the owner, and from another thread through the remote word of the slot.
-fn wake_task(shared: &slot::Shared, slot: u32, generation: u64) {
-    #[cfg(local_io)]
-    if ptr::eq(HOME.with(Cell::get), shared)
-        && with_owner((), |local, ()| {
-            ptr::eq(&raw const **local.shared(), shared) && {
-                local.wake_local(crate::driver::LocalTask { slot, generation });
-                true
-            }
-        }) == Ok(true)
-    {
-        return;
-    }
-    hook!(wake(crate::hook::TaskId {
-        home: shared.number,
-        slot,
-        generation
-    }));
-    shared.wake(slot, generation, false);
+/// Calls `f` with the owner of this thread when `shared` is its shared part. Gives `false` for another owner.
+#[cfg(local_io)]
+#[inline]
+fn at_home(shared: &slot::Shared, f: impl FnOnce(&Local)) -> bool {
+    with_owner(f, |local, f| {
+        let home = ptr::eq(&raw const **local.shared(), shared);
+        if home {
+            f(local);
+        }
+        home
+    })
+    .unwrap_or(false)
 }
 
 /// [`with_driver`] for the poll of a home consumer with `waker`, which also gives `f` the waiter of
@@ -653,7 +649,7 @@ impl<'w> Polled<'_, 'w> {
     /// only a poll that waits looks.
     #[inline]
     pub(crate) fn task(self) -> Option<crate::driver::LocalTask> {
-        self.local.polling_task(self.waker)
+        self.local.task_of(self.waker)
     }
 
     /// The waker of the poll.
@@ -677,10 +673,9 @@ impl<'w> Polled<'_, 'w> {
 pub fn generator(label: &[u8; 8]) -> Result<rscrypto::ChaCha20Rng, GeneratorError> {
     let local = current().ok_or(GeneratorError::NoOwner)?;
     let mut generator = local.generator.borrow_mut();
-    let (owner, next) = generator.as_mut().ok_or(GeneratorError::NoGenerator)?;
-    let child = owner.child(label, *next);
-    *next = next.checked_add(1).expect("an owner makes fewer than 2^64 generators");
-    Ok(child)
+    (generator.as_mut())
+        .map(|generator| generator.child(label))
+        .ok_or(GeneratorError::NoGenerator)
 }
 
 /// Why [`generator()`] gave no generator.
@@ -862,21 +857,9 @@ opaque!(impl Panic);
 /// The handle of a task: a future that gives the output of the task, or a [`JoinError`]. A poll
 /// after that gives `Pending`. A drop of the handle does not cancel the task. The handle can move
 /// to another thread if the output can.
-pub struct JoinHandle<T> {
-    /// The channel of the outcome, until the handle gives it.
-    receiver: Option<oneshot::Receiver<Outcome<T>>>,
-    cancel: CancelHandle,
-}
+pub struct JoinHandle<T>(Option<cell::Join<T>>);
 
 impl<T> JoinHandle<T> {
-    /// The handle of the task of `target`, whose outcome comes to `receiver`.
-    const fn new(receiver: oneshot::Receiver<Outcome<T>>, target: Target) -> Self {
-        Self {
-            receiver: Some(receiver),
-            cancel: CancelHandle(target),
-        }
-    }
-
     /// Waits on this thread for the output of the task. Do not call it on the thread of the owner,
     /// which then cannot poll the task.
     ///
@@ -885,76 +868,61 @@ impl<T> JoinHandle<T> {
     /// The [`JoinError`] of the task, or `OwnerFailed` when a poll of the handle gave the output
     /// before.
     pub fn join_blocking(self) -> Result<T, JoinError> {
-        outcome(
-            self.receiver
-                .ok_or(Closed)
-                .and_then(|mut receiver| receiver.recv_blocking()),
-        )
+        self.0
+            .ok_or(Closed)
+            .and_then(|join| join.wait())
+            .unwrap_or(Err(JoinError::OwnerFailed))
     }
 
     /// Requests the cancel of the task, as [`CancelHandle::cancel`] does.
     pub fn cancel(&self) {
-        self.cancel.cancel();
+        self.cancel_handle().cancel();
     }
 
     /// Gives a handle that requests the cancel of the task.
     pub fn cancel_handle(&self) -> CancelHandle {
-        self.cancel.clone()
+        CancelHandle(self.0.as_ref().and_then(cell::Join::target))
     }
 }
 
 impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let Some(receiver) = &mut this.receiver else {
-            return Poll::Pending;
-        };
-        let polled = receiver.poll_recv(cx);
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let polled = self.0.as_ref().map_or(Poll::Pending, |join| join.poll(cx));
         if polled.is_ready() {
-            // The charge of the outcome ends before the handle gives it.
-            this.receiver = None;
+            // The memory and the charge of the task end before the handle gives the output.
+            self.0 = None;
         }
-        polled.map(outcome)
+        polled.map(|received| received.unwrap_or(Err(JoinError::OwnerFailed)))
     }
 }
 
 opaque!(impl<T> JoinHandle<T>);
 
-/// The outcome that a handle received, or `OwnerFailed` if the task ended with none.
-fn outcome<T>(received: Result<Outcome<T>, Closed>) -> Outcome<T> {
-    received.unwrap_or(Err(JoinError::OwnerFailed))
-}
-
 /// The handle that requests the cancel of a task, from each thread. The owner drops the future at
 /// a poll boundary, and the task ends with [`JoinError::Cancelled`]. A cancel after the task ended
 /// does nothing.
 #[derive(Clone)]
-pub struct CancelHandle(Target);
+pub struct CancelHandle(Option<Target>);
 
-/// The task that a cancel handle names.
+/// The task that a cancel handle names: its slot, and its generation there.
 #[derive(Clone)]
 enum Target {
-    /// A task that a spawn on its owner made.
-    Local(memory::Arc<TaskRef>),
-    /// A task that a factory spawn from another thread makes on its owner.
-    #[cfg(local_io)]
-    Remote(memory::Arc<factory::Remote>),
-    /// A task of the movable pool.
+    Local(SlotRef<slot::Shared>, u64),
     #[cfg(any(all(test, loom), movable_io))]
-    Movable(memory::Arc<pool::MovableRef>),
+    Movable(SlotRef<pool::Shared>, u64),
 }
 
 impl CancelHandle {
     /// Requests the cancel of the task.
     pub fn cancel(&self) {
         match &self.0 {
-            Target::Local(task) => task.shared.wake(task.slot, task.generation, true),
-            #[cfg(local_io)]
-            Target::Remote(remote) => remote.cancel(),
+            Some(Target::Local(slot, generation)) => slot.cancel(*generation),
             #[cfg(any(all(test, loom), movable_io))]
-            Target::Movable(task) => task.cancel(),
+            Some(Target::Movable(slot, generation)) => slot.cancel(*generation),
+            // The task ended.
+            None => {}
         }
     }
 }

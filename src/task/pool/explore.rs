@@ -5,8 +5,9 @@
 //! that races the return of a worker from its park leaves its mark with no worker on its way, so no
 //! later balance wakes a parked worker; each worker waits, and none of them reads the
 //! readiness queue; a wake of a scheduled task publishes nothing, and the poll that follows misses
-//! its event.
+//! its event; two spawns get one free slot.
 
+use alloc::vec::Vec;
 use core::cell::Cell;
 use core::future::{Future as _, pending, poll_fn};
 use core::num::NonZeroU64;
@@ -16,6 +17,7 @@ use super::{IDLE_LOOKS, Look, Place, Pool, Turn};
 use crate::capacity::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
+use crate::task::table::Taker;
 use crate::task::{JoinError, JoinHandle, Reason, SpawnRefused};
 
 fn budget() -> Budget {
@@ -57,7 +59,7 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
             let (pool, event) = (Arc::clone(&pool), Arc::clone(&event));
             let mut first_poll = Some(first_poll);
             poll_fn(move |cx| {
-                let location = pool.shared.slots[0].location.load(Ordering::Relaxed);
+                let location = pool.shared.table[0].own.load(Ordering::Relaxed);
                 assert_eq!(location, WORKER.with(Cell::get));
                 match first_poll.take() {
                     Some(first_poll) => {
@@ -293,5 +295,43 @@ fn when_each_worker_waits_one_of_them_holds_the_seat() {
         };
         let (first, second) = (wait(0), wait(1));
         assert_ne!(first.join().unwrap(), second.join().unwrap());
+    });
+}
+
+/// Two threads outside the pool share a stock of free slots. The first slot of the stock can go and come back while the
+/// other thread takes it. No slot has two holders, and each thread gets the two slots that it needs of the four.
+#[test]
+fn a_free_slot_goes_to_one_spawn_at_a_time() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(3);
+    model.check(|| {
+        let pool = pool(4);
+        // A pool of two workers has two stocks for the other threads.
+        let use_slots = |pool: &Pool, thread, count| {
+            let table = &pool.shared.table;
+            let take = |_| {
+                let slot = table.take(&pool.shared, Taker::Other(thread)).expect("a slot is free");
+                assert_eq!(slot.own.swap(1, Ordering::Relaxed), 0, "the slot has one holder");
+                slot
+            };
+            for slot in (0..count).map(take).collect::<Vec<_>>() {
+                slot.own.store(0, Ordering::Relaxed);
+                table.give(slot, Taker::Other(thread));
+            }
+        };
+        let first = {
+            let pool = Arc::clone(&pool);
+            loom::thread::spawn(move || {
+                use_slots(&pool, 0, 4);
+                let second = {
+                    let pool = Arc::clone(&pool);
+                    loom::thread::spawn(move || use_slots(&pool, 2, 2))
+                };
+                use_slots(&pool, 0, 2);
+                second.join().unwrap();
+                use_slots(&pool, 0, 4);
+            })
+        };
+        first.join().unwrap();
     });
 }

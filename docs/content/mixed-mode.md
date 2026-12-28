@@ -68,7 +68,7 @@ A [movable stream](tcp.md#use-tcp-from-a-movable-task) can move while its pendin
 `runtime.shutdown()` requests cancellation in both modes and returns one `Shutdown` report.
 
 - `workers()` lists one `WorkerShutdown` per worker in `WorkerId` order.
-- `cancelled()` counts local tasks that shutdown cancelled, including queued factories that never ran.
+- `cancelled()` counts local tasks that shutdown cancelled, including factories that never ran.
 - `debt()` counts operations still running when the grace period ended. Each reached its terminal event before shutdown returned.
 - `movable_cancelled()` counts the movable tasks that the shutdown cancelled.
 

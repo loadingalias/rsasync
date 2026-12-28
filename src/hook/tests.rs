@@ -1,5 +1,6 @@
 //! The events of a mixed-mode run, with their identities, as a consumer sees them.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::future::pending;
@@ -13,12 +14,15 @@ use crate::runtime::Runtime;
 use crate::task::{JoinError, spawn_movable, timer};
 use crate::time::{Deadline, Suspend};
 
-/// A consumer that keeps each event.
+/// A consumer that keeps each event, and panics after each end of a poll and of a task. That panic prints nothing.
 struct Recorder(Mutex<Vec<Event>>);
 
 impl Hook for Recorder {
     fn event(&self, event: Event) {
         self.0.lock().unwrap().push(event);
+        if matches!(event, Event::Polled { .. } | Event::End { .. }) {
+            std::panic::resume_unwind(Box::new("the consumer failed"));
+        }
     }
 }
 
@@ -38,7 +42,8 @@ async fn sleep(millis: u64) {
 
 /// A movable child changes worker, waits for a timer and connects a TCP
 /// stream. A local task, a cancelled task, and a task that panics run beside them. The consumer
-/// sees each event with the identities of these tasks, of the operation, and of the workers.
+/// sees each event with the identities of these tasks, of the operation, and of the workers. Its own
+/// panics change nothing in the runtime.
 #[test]
 fn a_consumer_sees_the_events_of_each_task_operation_timer_and_runtime_with_their_identities() {
     install(&RECORDER).unwrap();

@@ -3,7 +3,7 @@ use core::sync::atomic::Ordering;
 use std::thread;
 use std::vec::Vec;
 
-use super::{Cqe, Entries, Ring, SetupError, Sqe, enter, sys};
+use super::{Entries, Ring, SetupError, Sqe, enter, sys};
 
 const ENTRIES: u32 = 8;
 
@@ -37,58 +37,6 @@ fn only_the_creating_thread_can_wait_on_a_ring() {
     });
     assert_eq!(other.unwrap_err().raw_os_error(), Some(EEXIST));
     assert_eq!(ring.submit(0).unwrap(), 0);
-}
-
-/// A message from a ring on another thread reaches a ring with deferred task running. A kernel
-/// posts the completion at once, or it queues task work and sets the task-run flag, so that the
-/// next submit of the target posts it.
-#[test]
-#[expect(unsafe_code, reason = "the sender pushes an entry that names no memory")]
-fn a_message_from_another_ring_reaches_a_deferred_ring() {
-    const DATA: u64 = 0x5eed;
-    const RESULT: i32 = 7;
-    const SENT: u64 = 1;
-    let mut target = ring();
-    let fd = target.fd();
-    let sent: Vec<Cqe> = thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let mut sender = ring();
-                // SAFETY: the message names no memory, and the target ring stays open until the
-                // scope ends.
-                unsafe { sender.push(Sqe::message(fd, DATA, RESULT, SENT)) }.unwrap();
-                assert_eq!(sender.submit(1).unwrap(), 1);
-                sender.completions().collect()
-            })
-            .join()
-            .unwrap()
-    });
-    assert_eq!(
-        sent,
-        [Cqe {
-            user_data: SENT,
-            res: 0,
-            flags: 0
-        }]
-    );
-
-    let mut received: Vec<Cqe> = target.completions().collect();
-    let posted_at_once = !received.is_empty();
-    if !posted_at_once {
-        assert!(target.needs_enter(), "the kernel shows the deferred message");
-        target.submit(1).unwrap();
-        received = target.completions().collect();
-        assert!(!target.needs_enter());
-    }
-    std::println!("cross-ring message posted at once: {posted_at_once}");
-    assert_eq!(
-        received,
-        [Cqe {
-            user_data: DATA,
-            res: RESULT,
-            flags: 0
-        }]
-    );
 }
 
 /// The probe reads the opcode table of the kernel, and it leaves the ring as it found it: a second

@@ -7,7 +7,7 @@ Two directories contain four TLA+ modules. Each profile checks one module at spe
 | [OperationOwnership](../../models/operation-ownership/README.md) | 61 | Ownership, cancellation, terminal release, detached buffers and shutdown on io_uring and IOCP |
 | [RegisteredSend](../../models/operation-ownership/README.md#registered-sends) | 14 | Registration charges, failed sends, refusals, late notifications, reset and teardown |
 | [SendQueue](../../models/operation-ownership/README.md#the-send-queue-r419) | 26 | Immediate and queued sends, file ranges, prefix counts, byte and region limits, order and close without peer progress |
-| [TaskLifecycle](../../models/task-lifecycle/README.md) | 35 | Admission, wake delivery, reuse, polling, cancellation, parking and shutdown |
+| [TaskLifecycle](../../models/task-lifecycle/README.md) | 33 | Admission, wake delivery, reuse, polling, cancellation, parking and shutdown |
 
 A pass covers the model at its stated bounds. The [worker exit regression](../../models/task-lifecycle/README.md#worker-exit-in-the-runtime) checks the runtime separately.
 Native driver tests check [UDP](udp.md#request-a-zero-copy-send) and [TCP](tcp.md#request-a-zero-copy-send) release notices on io_uring and [epoll](epoll.md#zero-copy-sends).
@@ -45,7 +45,7 @@ cargo xtask model task-lifecycle/TaskLifecycle.cfg                      # the de
 ```
 
 Use `cargo xtask model operation-ownership` for all three modules in that directory.
-Use `cargo xtask model` for all 136 profiles. You can give several selections to one command.
+Use `cargo xtask model` for all 134 profiles. You can give several selections to one command.
 Only one run holds the host lock at a time.
 
 The command prints the digest of the model files, then one result for each profile:
@@ -126,13 +126,12 @@ result sound: symmetry over identical processes, a bound that the model proves, 
 proof. Each such change needs a known-bad variant that still fails under it. A smaller bound must
 still reach each failure that the model names, and it needs a profile with that bound raised by one.
 
-The task-lifecycle gate has 35 profiles. Its 34 profiles other than `Slots3` take about 475
-seconds of checker time on a Mac with 10 cores. Its largest profile has this result on an EC2
-m8g.4xlarge (16 vCPUs, 64 GiB, 2026-12-03):
+The task-lifecycle gate has 33 profiles. Its 32 profiles other than `Slots3` take about three minutes on an
+EC2 m8g.4xlarge (16 vCPUs, 64 GiB, 2026-12-28), where the largest one has this result:
 
 | Profile | Distinct states | Time |
 | --- | --- | --- |
-| `TaskLifecycle.Slots3.cfg` | 86,287,353 | 2 hours 43 minutes |
+| `TaskLifecycle.Slots3.cfg` | 63,995,151 | 1 hour 49 minutes |
 
 `Slots3` has a limit of three hours on a host with 64 GiB, in place of the one hour above.
 Run it on the target `aws-linux-arm64-ubuntu2604-memory` with a lease of 180 minutes. The model

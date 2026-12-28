@@ -5,8 +5,8 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::AllocError;
-#[cfg(io_driver)]
-use std::sync::OnceLock;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub(crate) use rstypes::memory::*;
 
@@ -31,60 +31,99 @@ pub(crate) fn reach<T>(items: &mut Vec<T>, index: u32, make: impl FnMut() -> T) 
 }
 
 /// The items of one group of [`Groups`].
-#[cfg(io_driver)]
-const GROUP: u32 = 64;
+pub(crate) const GROUP: u32 = 64;
 
 /// A table of a fixed number of items that threads share. It takes memory from the system for a group
-/// of items at the first use of one of them.
-#[cfg(io_driver)]
-pub(crate) struct Groups<T>(Box<[OnceLock<Box<[T; GROUP as usize]>>]>);
+/// of items at the first use of one of them. A pointer is null before that use.
+pub(crate) struct Groups<T>(Box<[AtomicPtr<[T; GROUP as usize]>]>);
 
-// SAFETY: these are the bounds of the lock of each group. With them here, the compiler proves the future of a user
-// `Send` in fewer steps: it has a limit of 128.
-#[cfg(io_driver)]
-#[expect(unsafe_code, reason = "the bounds of the locks, with a short proof")]
+#[expect(
+    unsafe_code,
+    reason = "each pointer owns its group, and gives only shared references to its items"
+)]
+// SAFETY: the table owns the items, and it gives an item only by reference.
 unsafe impl<T: Send> Send for Groups<T> {}
-// SAFETY: as for `Send`.
-#[cfg(io_driver)]
-#[expect(unsafe_code, reason = "the bounds of the locks, with a short proof")]
+#[expect(
+    unsafe_code,
+    reason = "each pointer owns its group, and gives only shared references to its items"
+)]
+// SAFETY: as for `Send`. A thread can also make the items that another thread drops.
 unsafe impl<T: Send + Sync> Sync for Groups<T> {}
 
-#[cfg(io_driver)]
 impl<T> Groups<T> {
     /// A table with room for `count` items, and no item.
     pub(crate) fn new(count: u32) -> Result<Self, AllocError> {
-        Ok(Self(items(count.div_ceil(GROUP), |_| OnceLock::new())?))
+        Ok(Self(items(count.div_ceil(GROUP), |_| AtomicPtr::new(ptr::null_mut()))?))
+    }
+
+    /// The memory of a table of `count` items with each of its groups.
+    pub(crate) const fn size(count: u32) -> u64 {
+        count.div_ceil(GROUP) as u64 * (size_of::<[T; GROUP as usize]>() + size_of::<usize>()) as u64
+    }
+
+    /// The group at `place`, or `None` before its first use.
+    #[expect(unsafe_code, reason = "a group lives until the drop of the table")]
+    #[inline(always)]
+    fn group(place: &AtomicPtr<[T; GROUP as usize]>) -> Option<&[T; GROUP as usize]> {
+        // SAFETY: the pointer is null, or it owns a group that only the drop of the table frees. Ordering: `Acquire`
+        // reads its items.
+        unsafe { place.load(Ordering::Acquire).as_ref() }
     }
 
     /// The item of `index`, or `None` before the first [`reach`](Self::reach) of its group.
     #[inline(always)]
     pub(crate) fn get(&self, index: u32) -> Option<&T> {
-        let group = self.0.get((index / GROUP) as usize)?.get()?;
+        let group = Self::group(self.0.get((index / GROUP) as usize)?)?;
         Some(&group[(index % GROUP) as usize])
     }
 
-    /// The item of `index`, whose group starts with the items of `make`. `None` when the allocator
-    /// refuses the group.
+    /// The item of `index`, whose group starts with the items that `make` gives for their indices. `None`
+    /// when the allocator refuses the group.
     #[inline(always)]
-    pub(crate) fn reach(&self, index: u32, make: fn() -> T) -> Option<&T> {
+    pub(crate) fn reach(&self, index: u32, make: impl Fn(u32) -> T) -> Option<&T> {
         self.get(index).or_else(|| self.make(index, make))
     }
 
     #[cold]
-    fn make(&self, index: u32, make: fn() -> T) -> Option<&T> {
-        let group = items(GROUP, |_| make()).ok()?.try_into().ok()?;
-        // Another thread can make the group first.
-        let _made = self.0.get((index / GROUP) as usize)?.set(group);
+    fn make(&self, index: u32, make: impl Fn(u32) -> T) -> Option<&T> {
+        let first = index / GROUP * GROUP;
+        let group: Box<[T; GROUP as usize]> = items(GROUP, |place| make(first + place)).ok()?.try_into().ok()?;
+        let group = Box::into_raw(group);
+        // Ordering: `Release` publishes the items.
+        let made = self.0.get((index / GROUP) as usize).is_some_and(|place| {
+            place
+                .compare_exchange(ptr::null_mut(), group, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+        });
+        if !made {
+            // Another thread made the group first.
+            #[expect(unsafe_code, reason = "no other thread saw this group")]
+            // SAFETY: the pointer is from the box above, and the table did not take it.
+            drop(unsafe { Box::from_raw(group) });
+        }
         self.get(index)
     }
 
     /// The items of each group that exists.
+    #[cfg(io_driver)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.0.iter().filter_map(OnceLock::get).flat_map(|group| group.iter())
+        self.0.iter().filter_map(Self::group).flatten()
     }
 }
 
-#[cfg(io_driver)]
+impl<T> Drop for Groups<T> {
+    #[expect(unsafe_code, reason = "the table owns its groups")]
+    fn drop(&mut self) {
+        for group in &mut self.0 {
+            let group = *group.get_mut();
+            if !group.is_null() {
+                // SAFETY: the pointer is from the box of `make`, and no reference outlives the table.
+                drop(unsafe { Box::from_raw(group) });
+            }
+        }
+    }
+}
+
 impl<T> core::ops::Index<u32> for Groups<T> {
     type Output = T;
 

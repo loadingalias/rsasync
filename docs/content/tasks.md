@@ -27,7 +27,8 @@ See [movable work](runtime.md#spawn-movable-work) for pool admission and schedul
 
 1. Make a `LocalOwner` with `LocalOwner::new(&budget, slots)`. `slots` is the number of tasks that
    can be live at one time, from 1 to 2^16. The owner charges its tables to the `Budget` (see
-   [Capacity](capacity.md)), and it charges each task at its spawn.
+   [Capacity](capacity.md)), and it charges each task at its spawn. The memory of the tables comes as the
+   tasks use it.
 2. Call `owner.block_on(root)`. The calling thread is the owner while the call runs: it polls the
    root future and the tasks, and it parks when no task is ready.
 3. In the root future or in a task, call `spawn_local(future)`. It gives a `JoinHandle`.
@@ -118,11 +119,12 @@ A `JoinHandle` is a future of `Result<T, JoinError>`, so `task.await?` gives the
   the owner, which then cannot poll the task.
 - A drop of the join handle does not cancel the task. The task runs on, and the owner drops its
   output.
-- The output of a task stays in the channel of its join handle, charged to the budget, until the
-  handle gives it or drops.
-- The handle gives the output only after the owner freed the memory, the charge, and the slot of
-  the task. It frees the channel of the output before it returns. So a spawn after a join finds all
-  of them free, also on an owner with one task slot.
+- The future drops when the task ends. Its output stays in the memory of the task, charged to the budget,
+  until the handle gives it or drops. So a handle that you keep keeps that memory. For a large future
+  whose handle you keep, spawn `Box::pin(future)`: its memory is then free at the end of the task.
+- The handle gives the output only after the owner freed the slot of the task, and it frees the memory and the
+  charge before it returns. So a spawn after a join finds all of them free, also on an owner with one task
+  slot.
 - A join handle can move to another thread if the output can.
 
 `task::select(left, right)` waits for the first of two futures and drops the other one. With

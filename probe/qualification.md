@@ -87,6 +87,7 @@ Allow 4 KiB per outstanding read beyond charged buffers.
 
 Use RT-S1 for local and remote spawn, busy and idle targets, yield, ping-pong and chained spawn.
 Include 12,800 remote spawns with 1, 2, 4, 8, 16, 32 and 64 producers. Measure time and CPU per completed operation.
+Also measure a burst of tasks of 1 ms, from another thread and from a task, and a task behind a poll of 5 ms.
 Compare local and movable modes separately with the corresponding Tokio scheduler.
 RT-S2 and S5 lack host details. RT-S3 uses 144 Grace workers and S4 uses Windows on Ryzen.
 Treat these as directional on Linux E7 and its VM. Allow 256 bytes per live task.

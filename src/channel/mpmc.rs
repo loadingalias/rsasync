@@ -343,12 +343,6 @@ impl<T> Sender<T> {
             left: slots,
         })
     }
-
-    /// Closes the channel for each sender, as [`Receiver::close`] does.
-    #[cfg(local_io)]
-    pub(crate) fn close(&self) {
-        self.0.close();
-    }
 }
 
 impl<T> Clone for Sender<T> {

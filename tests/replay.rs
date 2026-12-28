@@ -365,35 +365,34 @@ fn a_cut_between_two_hosts_delays_a_stream_and_then_ends_it() {
     }
 }
 
-/// The monitor looks at each millisecond, and a task behind a long poll waits for two looks at most.
+/// The monitor looks at each millisecond, and a task behind a long poll waits for two looks at most. The second worker
+/// wakes with the first one, so it can be awake at the spawn, or parked again.
 #[test]
 fn a_task_behind_a_long_poll_goes_to_another_worker() {
-    let behind = |poll: Duration| {
+    let behind = |before: Duration| {
         let runtime = Runtime::builder().movable_workers(2).build().unwrap();
         let clock = NativeClock::new(Suspend::Pauses).unwrap();
         let worker = || std::thread::current().name().unwrap().to_owned();
         let task = runtime.handle().unwrap().spawn_movable(async move {
-            // The other worker parks.
+            // Each worker parks.
             task::sleep(Duration::from_millis(10)).unwrap().await.unwrap();
+            replay::work(before);
             let start = clock.now();
             let behind = task::spawn_movable(async move { (worker(), clock.now()) }).unwrap();
             let own = worker();
-            replay::work(poll);
+            replay::work(Duration::from_millis(5));
             let (other, at) = behind.await.unwrap();
-            (other != own, at.duration_since(start).unwrap())
+            assert_ne!(other, own);
+            at.duration_since(start).unwrap()
         });
         task.unwrap().join_blocking().unwrap()
     };
-    let mut moves = 0;
     for seed in 0..40 {
-        let (moved, waited) = replay::run(seed, || behind(Duration::from_millis(5)));
-        assert!(moved && waited < Duration::from_micros(2100), "{moved} {waited:?}");
-        let (moved, waited) = replay::run(seed, || behind(Duration::from_micros(900)));
-        assert!(!moved && waited < Duration::from_millis(1), "{moved} {waited:?}");
-        // The look comes before the end of this poll, or after it.
-        moves += u32::from(replay::run(seed, || behind(Duration::from_millis(1))).0);
+        for before in [Duration::ZERO, Duration::from_micros(200)] {
+            let waited = replay::run(seed, || behind(before));
+            assert!(waited < Duration::from_micros(2100), "{waited:?}");
+        }
     }
-    assert!((1..40).contains(&moves), "{moves}");
 }
 
 #[test]

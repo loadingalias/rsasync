@@ -48,7 +48,7 @@ pub(crate) const MAX_SLOTS: u32 = 1 << 30;
 /// The user data of a cancel result: this tag and the user data of the target.
 const CANCEL_RESULT: u64 = 1 << 63;
 
-/// The user data of another completion of the driver, for example a wake message.
+/// The user data of another completion of the driver, for example of its wake descriptor.
 pub(crate) const CONTROL: u64 = 0b11 << 62;
 
 /// No slot: the end of a list.

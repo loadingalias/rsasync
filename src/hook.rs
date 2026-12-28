@@ -42,7 +42,8 @@ use crate::time::Instant;
 /// The consumer of the events of the runtime.
 pub trait Hook: Sync {
     /// Takes `event` on the thread where it comes, inside the runtime, on the path that it
-    /// observes. So it must not block, and it should not allocate.
+    /// observes. So it must not block, and it should not allocate. A panic of it ends here: the
+    /// runtime continues.
     fn event(&self, event: Event);
 }
 
@@ -188,11 +189,12 @@ std::thread_local! {
     static WORKER: Cell<Option<WorkerId>> = const { Cell::new(None) };
 }
 
-/// Gives `event` to the hook of the process, if it has one.
+/// Gives `event` to the hook of the process, if it has one. The runtime can be between two steps of its state, so a
+/// panic of the hook ends here.
 #[inline]
 pub(crate) fn emit(event: Event) {
     if let Some(hook) = HOOK.get() {
-        hook.event(event);
+        crate::task::contain(|| hook.event(event));
     }
 }
 

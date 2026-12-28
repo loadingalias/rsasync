@@ -60,7 +60,6 @@ mod explore;
 #[cfg(test)]
 mod tests;
 
-use alloc::boxed::Box;
 use core::fmt;
 use core::future::Future;
 use core::num::NonZeroU32;
@@ -69,7 +68,7 @@ use core::task::{Context, Poll};
 use core::time::Duration;
 
 use crate::capacity::{Budget, Exhausted, Permit};
-use crate::memory::items;
+use crate::memory::Groups;
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::{Arc, arc_size, try_arc};
 use crate::time::{ClockDomain, Deadline, Instant, TimeError};
@@ -130,6 +129,8 @@ pub enum Reason {
     Closed,
     /// The deadline is on a different clock domain than the storage.
     Domain,
+    /// The allocator did not give the memory of the first timers in this part of the storage.
+    Allocation,
 }
 
 impl fmt::Display for Reason {
@@ -139,6 +140,7 @@ impl fmt::Display for Reason {
             Self::Range => "the deadline is after the range of the timer storage",
             Self::Closed => "the timer storage is closed",
             Self::Domain => "the deadline is on a different clock domain than the timer storage",
+            Self::Allocation => "the allocator did not give the memory of the timer",
         })
     }
 }
@@ -181,6 +183,16 @@ struct Entry {
     next: AtomicU32,
 }
 
+impl Entry {
+    fn new() -> Self {
+        Self {
+            state: AtomicU32::new(ARMED),
+            waiter: Waiter::new(),
+            next: AtomicU32::new(NIL),
+        }
+    }
+}
+
 /// The part of a storage that its timers share.
 ///
 /// A timer that drops releases its entry: it pushes the entry to the list at `released`, with a
@@ -190,7 +202,7 @@ struct Entry {
 /// most one time, because only the drop of its timer pushes it, and the home gives the entry to a
 /// new timer only after it takes the entry from the list.
 struct Shared {
-    entries: Box<[Entry]>,
+    entries: Groups<Entry>,
     released: AtomicU32,
     /// The number of the storage in the identity of each of its timers for the hook.
     #[cfg(all(feature = "hook", local_io))]
@@ -217,8 +229,8 @@ pub struct Timers {
 
 impl Timers {
     /// A storage of `capacity` timers, with ticks of `resolution`, on the domain of `now`. Its
-    /// first tick is the tick of `now`. It reserves [`Timers::memory`] bytes from `budget`, and
-    /// then allocates one time.
+    /// first tick is the tick of `now`. It reserves [`Timers::memory`] bytes from `budget`. The memory of
+    /// a timer comes from the system at the first use of its place, so an unused storage stays small.
     ///
     /// # Errors
     ///
@@ -234,13 +246,8 @@ impl Timers {
         }
         let charge = budget.reserve(memory).map_err(Error::Budget)?;
         let refused = |_| Error::Allocation;
-        let entries = items(capacity.get(), |_| Entry {
-            state: AtomicU32::new(ARMED),
-            waiter: Waiter::new(),
-            next: AtomicU32::new(NIL),
-        });
         let shared = try_arc(Shared {
-            entries: entries.map_err(refused)?,
+            entries: Groups::new(capacity.get()).map_err(refused)?,
             released: AtomicU32::new(NIL),
             #[cfg(all(feature = "hook", local_io))]
             number: crate::hook::home(),
@@ -258,13 +265,13 @@ impl Timers {
         })
     }
 
-    /// The bytes that a storage of `capacity` timers allocates, and charges to its budget.
+    /// The bytes that a storage of `capacity` timers allocates when it is full, and charges to its budget.
     #[must_use]
     pub fn memory(capacity: NonZeroU32) -> u64 {
-        let fixed = arc_size::<Shared>();
-        let each = size_of::<Entry>() + Wheel::entry_size();
         // No overflow: each part is at most a few hundred bytes, and a capacity has 32 bits.
-        fixed as u64 + u64::from(capacity.get()) * each as u64
+        arc_size::<Shared>() as u64
+            + Groups::<Entry>::size(capacity.get())
+            + u64::from(capacity.get()) * Wheel::entry_size() as u64
     }
 
     /// The clock domain of the storage: each deadline and each turn instant is on it.
@@ -330,13 +337,19 @@ impl Timers {
         } else {
             tick
         };
+        // The place of a dropped timer comes before a new one, so the storage uses the least memory.
         let index = match self.wheel.alloc() {
             Some(index) => index,
             None => {
                 self.reclaim();
-                self.wheel.alloc().ok_or(Reason::Full)?
+                let index = self.wheel.alloc().or_else(|| self.wheel.alloc_new());
+                index.ok_or(Reason::Full)?
             }
         };
+        if self.shared.entries.reach(index, |_| Entry::new()).is_none() {
+            self.wheel.free(index);
+            return Err(Reason::Allocation);
+        }
         self.wheel.insert(index, tick);
         hook!(emit(crate::hook::Event::Arm {
             timer: crate::hook::TimerId {
@@ -374,7 +387,7 @@ impl Timers {
         self.now = self.now.max(now.as_nanos());
         let shared = &*self.shared;
         Ok(self.wheel.advance(self.now / self.resolution, limit, |index| {
-            end(&shared.entries[index as usize], EXPIRED);
+            end(&shared.entries[index], EXPIRED);
             hook!(emit(crate::hook::Event::Fire {
                 timer: crate::hook::TimerId {
                     home: shared.number,
@@ -404,12 +417,18 @@ impl Timers {
         now.as_nanos() >= next.as_nanos() || self.shared.released.load(Ordering::Relaxed) != NIL
     }
 
+    /// Whether no [`Timer`] of the storage exists.
+    #[cfg(local_io)]
+    pub(crate) fn is_unused(&self) -> bool {
+        Arc::strong_count(&self.shared) == 1
+    }
+
     /// Closes the storage: each waiting timer gives [`Closed`] and wakes its consumer, and each
     /// later insert refuses with [`Reason::Closed`].
     pub fn close(&mut self) {
         self.closed = true;
         let entries = &self.shared.entries;
-        self.wheel.clear(|index| end(&entries[index as usize], CLOSED));
+        self.wheel.clear(|index| end(&entries[index], CLOSED));
     }
 
     /// The latest tick of a deadline that the storage takes until the next turn.
@@ -424,7 +443,8 @@ impl Timers {
     fn reclaim(&mut self) {
         // Ordering: see `Shared`.
         let mut index = self.shared.released.swap(NIL, Ordering::Acquire);
-        while let Some(entry) = self.shared.entries.get(index as usize) {
+        while index != NIL {
+            let entry = &self.shared.entries[index];
             let next = entry.next.load(Ordering::Relaxed);
             entry.state.store(ARMED, Ordering::Relaxed);
             self.wheel.free(index);
@@ -478,7 +498,7 @@ impl Timer {
     }
 
     fn entry(&self) -> &Entry {
-        &self.shared.entries[self.index as usize]
+        &self.shared.entries[self.index]
     }
 }
 

@@ -198,7 +198,7 @@ impl Handle {
     fn budget(&self) -> Result<&Budget, GroupError> {
         let first = self.lifecycle.routes().first();
         first
-            .map(|route| route.placer.budget())
+            .map(task::Route::budget)
             .ok_or(GroupError::Spawn(WorkerId::new(0), task::Reason::NoWorker))
     }
 

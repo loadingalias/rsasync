@@ -115,8 +115,12 @@ const RECEIVER_GONE: u32 = 1 << 2;
 /// The cell holds the waker of a waiting receive. The change that sets `ENDED` gives the cell to
 /// the sender.
 const STORED: u32 = 1 << 3;
+/// The flags are below the count of the holds ([`Shared::hold`]).
+#[cfg(feature = "local")]
+const HOLD: u32 = 1 << 4;
 
-struct Shared<T> {
+/// The state of a one-shot, in the memory of its channel or of its task.
+pub(crate) struct Shared<T> {
     state: AtomicU32,
     /// The waker of a waiting receive. The flags of `state` give the cell to one endpoint at a
     /// time.
@@ -126,13 +130,106 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
+    /// A state with a sender when `sender` is true. `charge` pays for its memory.
+    pub(crate) fn new(charge: Permit, sender: bool) -> Self {
+        Self {
+            state: AtomicU32::new(if sender { 0 } else { ENDED }),
+            waker: UnsafeCell::new(None),
+            slot: UnsafeCell::new(MaybeUninit::uninit()),
+            _charge: charge,
+        }
+    }
+
+    /// Keeps the sender from its end until [`release`](Self::release). Gives `false` when it ended.
+    #[cfg(feature = "local")]
+    pub(crate) fn hold(&self) -> bool {
+        // Ordering: `Relaxed`: the sender did not end, so what it made before the receiver got its end lives.
+        self.state
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                (state & ENDED == 0).then_some(state + HOLD)
+            })
+            .is_ok()
+    }
+
+    /// Ends a hold.
+    #[cfg(feature = "local")]
+    pub(crate) fn release(&self) {
+        // Ordering: `Release` orders the use before the end of the sender.
+        self.state.fetch_sub(HOLD, Ordering::Release);
+    }
+
+    /// Ends the sender after each hold: with `value` in the slot, or with none. Wakes a waiting
+    /// receive. Gives `true` when the receiver is gone, and the caller then has the state alone. Else this is
+    /// the last access of the sender.
+    ///
+    /// # Safety
+    ///
+    /// The sender did not end, and the slot holds a value exactly when `value` is true.
+    #[cfg(feature = "local")]
+    #[expect(unsafe_code, reason = "the state word gives the cell to one endpoint at a time")]
+    pub(crate) unsafe fn end(&self, value: bool) -> bool {
+        let ended = if value { ENDED | VALUE } else { ENDED };
+        let (mut state, mut round) = (0, 0);
+        // Ordering: `Release` (module docs). `Acquire` reads the end of the last hold, the stored waker, or
+        // the last access of the receiver.
+        while let Err(now) = (self.state).compare_exchange(state, state | ended, Ordering::AcqRel, Ordering::Relaxed) {
+            state = now % HOLD;
+            if now != state {
+                pause(round);
+                round += 1;
+            }
+        }
+        // SAFETY: the change above ended the sender.
+        unsafe { self.ended(state, ended) }
+    }
+
+    /// The rest of the end of the sender, which changed the state word from `state` to `ended`: wakes a waiting
+    /// receive. Gives `true` when the receiver is gone. Else this is the last access of the sender.
+    ///
+    /// # Safety
+    ///
+    /// The caller made that change, and read `state` with `Acquire`.
+    #[expect(unsafe_code, reason = "the state word gives the cell to one endpoint at a time")]
+    unsafe fn ended(&self, state: u32, ended: u32) -> bool {
+        if state & STORED != 0 {
+            // SAFETY: the change set `ENDED` while `STORED` was set, so it gave the cell to the sender.
+            let waker = unsafe { self.with_waker(Option::take) };
+            // Ordering: `Release` (module docs).
+            self.state.store(ended, Ordering::Release);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        state & RECEIVER_GONE != 0
+    }
+
+    /// Ends the receiver. Gives `true` when the sender ended before: the caller then has the state alone. Else
+    /// this is the last access of the receiver.
+    ///
+    /// # Safety
+    ///
+    /// The receiver did not end, and no other thread uses it.
+    #[cfg(feature = "local")]
+    #[expect(unsafe_code, reason = "the caller is the receiver, which ends one time")]
+    pub(crate) unsafe fn leave(&self) -> bool {
+        self.unwait();
+        // Ordering: as in the drop of a [`Receiver`].
+        self.state.load(Ordering::Acquire) & ENDED != 0
+            || self.state.fetch_add(RECEIVER_GONE, Ordering::AcqRel) & ENDED != 0
+    }
+
+    /// Takes the value that no receive took, for the end that has the state alone.
+    pub(crate) fn rest(&self) -> Option<T> {
+        self.take(self.state.load(Ordering::Acquire)).ok()
+    }
+
     /// Moves `value` into the slot.
     ///
     /// # Safety
     ///
     /// The slot is empty, and only the caller has access to it.
     #[expect(unsafe_code, reason = "the caller has the only access to the empty slot")]
-    unsafe fn write(&self, value: T) {
+    pub(crate) unsafe fn write(&self, value: T) {
         // SAFETY: only the caller has access to the slot.
         self.slot.with_mut(|slot| unsafe { (*slot).write(value) });
     }
@@ -143,7 +240,7 @@ impl<T> Shared<T> {
     ///
     /// The slot holds the value, and only the caller has access to it.
     #[expect(unsafe_code, reason = "the caller has the only access to the written slot")]
-    unsafe fn take(&self) -> T {
+    unsafe fn read(&self) -> T {
         // SAFETY: the slot holds the value, and only the caller has access to it.
         self.slot.with(|slot| unsafe { (*slot).assume_init_read() })
     }
@@ -160,6 +257,106 @@ impl<T> Shared<T> {
     unsafe fn with_waker<R>(&self, f: impl FnOnce(&mut Option<Waker>) -> R) -> R {
         // SAFETY: the caller holds the cell, so no other access to it runs.
         self.waker.with_mut(|cell| f(unsafe { &mut *cell }))
+    }
+
+    /// The handshake of a waiting receive, for a future that holds the receiver. After a
+    /// `Pending`, a future that drops before its result calls [`Receiver::unwait`], unless the
+    /// receiver drops too.
+    #[expect(unsafe_code, reason = "the state word gives the cell to one endpoint at a time")]
+    pub(crate) fn poll_recv(&self, cx: &Context<'_>) -> Poll<Result<T, Closed>> {
+        // Ordering: `Acquire` reads the last access of the sender (module docs). Only the receiver
+        // wrote a waker that it takes back, so the first exchange orders nothing on success.
+        let mut state = self.state.load(Ordering::Acquire);
+        if state == STORED {
+            let taken = self
+                .state
+                .compare_exchange(STORED, 0, Ordering::Relaxed, Ordering::Acquire);
+            state = taken.map_or_else(|now| now, |_| 0);
+        }
+        if state == 0 {
+            // SAFETY: `ENDED` and `STORED` are clear, so the cell is the receiver's.
+            unsafe {
+                self.with_waker(|cell| {
+                    cell.get_or_insert_with(|| cx.waker().clone()).clone_from(cx.waker());
+                });
+            }
+            match self
+                .state
+                .compare_exchange(0, STORED, Ordering::Release, Ordering::Acquire)
+            {
+                Ok(_) => return Poll::Pending,
+                Err(now) => {
+                    state = now;
+                    // SAFETY: the sender ended with `STORED` clear, so the cell stays the receiver's.
+                    drop(unsafe { self.with_waker(Option::take) });
+                }
+            }
+        }
+        Poll::Ready(self.take(state))
+    }
+
+    /// Ends the interest of a waiting receive that gave `Pending`: takes its waker back, unless the
+    /// sender ended.
+    #[expect(
+        unsafe_code,
+        reason = "the exchange that clears `STORED` gives the cell back to the receiver"
+    )]
+    pub(crate) fn unwait(&self) {
+        // Ordering: `Relaxed`, as for each take back. A failure takes nothing.
+        if self.state.load(Ordering::Relaxed) == STORED
+            && self
+                .state
+                .compare_exchange(STORED, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            // SAFETY: the exchange cleared `STORED` with `ENDED` clear, so the cell is the
+            // receiver's.
+            drop(unsafe { self.with_waker(Option::take) });
+        }
+    }
+
+    /// As [`Receiver::try_recv`].
+    fn try_recv(&self) -> Result<T, TryRecvError> {
+        // Ordering: `Acquire` reads the last access of the sender (module docs).
+        let state = self.state.load(Ordering::Acquire);
+        if state & (ENDED | STORED) == ENDED {
+            return self.take(state).map_err(|Closed| TryRecvError::Closed);
+        }
+        Err(TryRecvError::Empty)
+    }
+
+    /// As [`Receiver::recv_blocking`].
+    #[cfg(feature = "std")]
+    pub(crate) fn recv_blocking(&self) -> Result<T, Closed> {
+        block(|waker| match waker {
+            Some(waker) => self.poll_recv(&Context::from_waker(waker)),
+            None => match self.try_recv() {
+                Err(TryRecvError::Empty) => Poll::Pending,
+                received => Poll::Ready(received.map_err(|_| Closed)),
+            },
+        })
+    }
+
+    /// Takes the value of the sender, which ended in `state`, or gives [`Closed`] when there is
+    /// none.
+    #[expect(unsafe_code, reason = "after the sender left, only the receiver has the slot")]
+    fn take(&self, mut state: u32) -> Result<T, Closed> {
+        let mut round = 0;
+        while state & STORED != 0 {
+            // The sender leaves the waker cell after a few instructions.
+            pause(round);
+            round += 1;
+            // Ordering: `Acquire` reads the last access of the sender (module docs).
+            state = self.state.load(Ordering::Acquire);
+        }
+        if state & VALUE == 0 {
+            return Err(Closed);
+        }
+        // Ordering: `Relaxed`: only the receiver uses the word now.
+        self.state.store(ENDED, Ordering::Relaxed);
+        // SAFETY: the sender left with `VALUE`, so the slot holds the value, and only the receiver
+        // has it. The store above says that the slot is empty.
+        Ok(unsafe { self.read() })
     }
 }
 
@@ -186,18 +383,11 @@ unsafe fn end<T>(shared: NonNull<Shared<T>>, ended: u32) -> Option<T> {
     }
     // Ordering: reads the stored waker, or the last access of the receiver.
     fence(Ordering::Acquire);
-    if state & RECEIVER_GONE == 0 {
-        // SAFETY: the change set `ENDED` while `STORED` was set, so it gave the cell to the sender.
-        let waker = unsafe { channel.with_waker(Option::take) };
-        // Ordering: `Release` (module docs).
-        channel.state.store(ended, Ordering::Release);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+    // SAFETY: the change above ended the sender.
+    if !unsafe { channel.ended(state, ended) } {
         return None;
     }
-    // SAFETY: the receiver is gone, and `VALUE` says that the slot holds the value.
-    let value = (ended & VALUE != 0).then(|| unsafe { channel.take() });
+    let value = channel.rest();
     // SAFETY: the receiver is gone, and the slot is empty.
     unsafe { free(shared) };
     value
@@ -213,47 +403,6 @@ unsafe fn free<T>(shared: NonNull<Shared<T>>) {
     // SAFETY: `with_charge` made `shared` with `Box::leak`, and no access follows.
     drop(unsafe { Box::from_raw(shared.as_ptr()) });
 }
-
-/// A value that a sender wrote to its channel, and that the receiver does not see yet. The drop
-/// shows the value to the receiver and wakes it, or drops the value when the receiver is gone, so
-/// the sender frees other resources first. The owner of a task stages its outcome so, and a join
-/// sees the outcome only after the memory, the charge, and the slot of the task are free.
-#[cfg(feature = "local")]
-pub(crate) struct Staged {
-    /// The shared state of the channel, with no type.
-    shared: NonNull<()>,
-    /// [`deliver_staged`] of the type of the value.
-    deliver: unsafe fn(NonNull<()>),
-}
-
-/// Ends the sender of the shared state `shared` of a channel of `T`, as a send does, and drops
-/// the value when the receiver is gone.
-///
-/// # Safety
-///
-/// `shared` is the shared state of a channel of `T` whose sender wrote its slot and did not end.
-#[cfg(feature = "local")]
-#[expect(
-    unsafe_code,
-    reason = "the caller gives the shared state of a sender that wrote its slot"
-)]
-unsafe fn deliver_staged<T>(shared: NonNull<()>) {
-    // SAFETY: see the contract.
-    drop(unsafe { end(shared.cast::<Shared<T>>(), ENDED | VALUE) });
-}
-
-#[cfg(feature = "local")]
-impl Drop for Staged {
-    #[expect(unsafe_code, reason = "a `Staged` delivers its written value once, at its drop")]
-    fn drop(&mut self) {
-        // SAFETY: `stage` made `shared` and `deliver` from one channel whose slot it wrote, and
-        // only this drop delivers it.
-        unsafe { (self.deliver)(self.shared) };
-    }
-}
-
-#[cfg(feature = "local")]
-opaque!(impl Staged);
 
 /// Makes a one-shot channel. It charges the shared state to `budget`, at its size in memory, before
 /// it allocates. The charge ends when both endpoints dropped.
@@ -307,28 +456,10 @@ impl<T> Sender<T> {
     }
 }
 
-// `T: 'static`: a `Staged` names no lifetime, so it must not outlive data that the value borrows.
-#[cfg(feature = "local")]
-impl<T: 'static> Sender<T> {
-    /// Writes `value` to the slot, and ends the sender. The receiver sees the value at the drop of
-    /// the [`Staged`].
-    #[expect(unsafe_code, reason = "before `ENDED`, only the sender has the slot")]
-    pub(crate) fn stage(self, value: T) -> Staged {
-        let shared = ManuallyDrop::new(self).shared;
-        // SAFETY: as in `send`.
-        unsafe { shared.as_ref().write(value) };
-        Staged {
-            shared: shared.cast(),
-            deliver: deliver_staged::<T>,
-        }
-    }
-}
-
 impl<T> Drop for Sender<T> {
     #[expect(unsafe_code, reason = "a sender that drops did not end")]
     fn drop(&mut self) {
-        // SAFETY: a send and a stage end the sender with no drop, so it did not end, and the slot
-        // is empty.
+        // SAFETY: a send ends the sender with no drop, so it did not end, and the slot is empty.
         unsafe { end(self.shared, ENDED) };
     }
 }
@@ -355,12 +486,7 @@ impl<T> Receiver<T> {
     }
 
     fn with_charge(charge: Permit) -> Result<Self, AllocError> {
-        let shared = Box::leak(crate::memory::try_box(Shared {
-            state: AtomicU32::new(ENDED),
-            waker: UnsafeCell::new(None),
-            slot: UnsafeCell::new(MaybeUninit::uninit()),
-            _charge: charge,
-        })?);
+        let shared = Box::leak(crate::memory::try_box(Shared::new(charge, false))?);
         Ok(Self {
             shared: NonNull::from(shared),
         })
@@ -383,7 +509,7 @@ impl<T> Receiver<T> {
         if state & ENDED == 0 {
             return None;
         }
-        drop(self.take(state));
+        drop(self.channel().take(state));
         Some(self.start())
     }
 
@@ -401,12 +527,7 @@ impl<T> Receiver<T> {
     /// [`TryRecvError::Empty`] when no value is sent yet, and [`TryRecvError::Closed`] when the
     /// sender dropped with no send, or the receiver took the value.
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        // Ordering: `Acquire` reads the last access of the sender (module docs).
-        let state = self.channel().state.load(Ordering::Acquire);
-        if state & (ENDED | STORED) == ENDED {
-            return self.take(state).map_err(|Closed| TryRecvError::Closed);
-        }
-        Err(TryRecvError::Empty)
+        self.channel().try_recv()
     }
 
     /// Gives a future that waits for the value. It gives [`Closed`] when the sender dropped with
@@ -419,94 +540,17 @@ impl<T> Receiver<T> {
     /// send, or the receiver took the value.
     #[cfg(feature = "std")]
     pub fn recv_blocking(&mut self) -> Result<T, Closed> {
-        block(|waker| match waker {
-            Some(waker) => self.poll_recv(&Context::from_waker(waker)),
-            None => match self.try_recv() {
-                Err(TryRecvError::Empty) => Poll::Pending,
-                received => Poll::Ready(received.map_err(|_| Closed)),
-            },
-        })
+        self.channel().recv_blocking()
     }
 
-    /// The handshake of a waiting receive, for a future that holds the receiver. After a
-    /// `Pending`, a future that drops before its result calls [`Receiver::unwait`], unless the
-    /// receiver drops too.
-    #[expect(unsafe_code, reason = "the state word gives the cell to one endpoint at a time")]
+    /// As [`Shared::poll_recv`].
     pub(crate) fn poll_recv(&mut self, cx: &Context<'_>) -> Poll<Result<T, Closed>> {
-        let channel = self.channel();
-        // Ordering: `Acquire` reads the last access of the sender (module docs). Only the receiver
-        // wrote a waker that it takes back, so the first exchange orders nothing on success.
-        let mut state = channel.state.load(Ordering::Acquire);
-        if state == STORED {
-            let taken = channel
-                .state
-                .compare_exchange(STORED, 0, Ordering::Relaxed, Ordering::Acquire);
-            state = taken.map_or_else(|now| now, |_| 0);
-        }
-        if state == 0 {
-            // SAFETY: `ENDED` and `STORED` are clear, so the cell is the receiver's.
-            unsafe {
-                channel.with_waker(|cell| {
-                    cell.get_or_insert_with(|| cx.waker().clone()).clone_from(cx.waker());
-                });
-            }
-            match channel
-                .state
-                .compare_exchange(0, STORED, Ordering::Release, Ordering::Acquire)
-            {
-                Ok(_) => return Poll::Pending,
-                Err(now) => {
-                    state = now;
-                    // SAFETY: the sender ended with `STORED` clear, so the cell stays the receiver's.
-                    drop(unsafe { channel.with_waker(Option::take) });
-                }
-            }
-        }
-        Poll::Ready(self.take(state))
+        self.channel().poll_recv(cx)
     }
 
-    /// Ends the interest of a waiting receive that gave `Pending`: takes its waker back, unless the
-    /// sender ended.
-    #[expect(
-        unsafe_code,
-        reason = "the exchange that clears `STORED` gives the cell back to the receiver"
-    )]
+    /// As [`Shared::unwait`].
     pub(crate) fn unwait(&mut self) {
-        let channel = self.channel();
-        // Ordering: `Relaxed`, as for each take back. A failure takes nothing.
-        if channel.state.load(Ordering::Relaxed) == STORED
-            && channel
-                .state
-                .compare_exchange(STORED, 0, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            // SAFETY: the exchange cleared `STORED` with `ENDED` clear, so the cell is the
-            // receiver's.
-            drop(unsafe { channel.with_waker(Option::take) });
-        }
-    }
-
-    /// Takes the value of the sender, which ended in `state`, or gives [`Closed`] when there is
-    /// none.
-    #[expect(unsafe_code, reason = "after the sender left, only the receiver has the slot")]
-    fn take(&self, mut state: u32) -> Result<T, Closed> {
-        let channel = self.channel();
-        let mut round = 0;
-        while state & STORED != 0 {
-            // The sender leaves the waker cell after a few instructions.
-            pause(round);
-            round += 1;
-            // Ordering: `Acquire` reads the last access of the sender (module docs).
-            state = channel.state.load(Ordering::Acquire);
-        }
-        if state & VALUE == 0 {
-            return Err(Closed);
-        }
-        // Ordering: `Relaxed`: only the receiver uses the word now.
-        channel.state.store(ENDED, Ordering::Relaxed);
-        // SAFETY: the sender left with `VALUE`, so the slot holds the value, and only the receiver
-        // has it. The store above says that the slot is empty.
-        Ok(unsafe { channel.take() })
+        self.channel().unwait();
     }
 }
 
@@ -526,7 +570,7 @@ impl<T> Drop for Receiver<T> {
                 return;
             }
         }
-        let value = self.take(state);
+        let value = channel.take(state);
         // SAFETY: the sender left, this receiver makes no access after it, and the slot is empty.
         unsafe { free(self.shared) };
         // The drop of a value can panic, so it comes last.

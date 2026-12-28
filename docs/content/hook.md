@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `event` runs on the thread of the event, inside the runtime, on the path that it observes. Do not
 block in it, and keep it short. The runtime does not allocate, lock, or wait for an event, and no
-event carries the bytes of an operation.
+event carries the bytes of an operation. A panic of `event` ends there: the runtime continues.
 
 ## Events
 

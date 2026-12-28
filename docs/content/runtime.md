@@ -164,7 +164,7 @@ fn main() {
 | `Placement(io::Error)` | The system refused a strict placement | Use a CPU of the CPU set of the process, or `Selection::Permissive` |
 | `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -H -n`, or give smaller driver limits |
 | `Owner(task::Error)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
-| `Inbox(channel::Error)` | The local inbox or the worker's ready report does not fit in the budget | Increase the budget or decrease the number of task slots |
+| `Inbox(channel::Error)` | The channel of the worker's ready report does not fit in the budget | Increase the budget |
 | `Timers(timer::Error)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
 | `Buffers(buffer::PoolError)` | The pool of the provided buffers of the worker does not fit in the budget, or the allocator refused it | Give a larger budget, or fewer or smaller buffers with `receive_buffers` |
 | `Ended` | The thread of the worker ended with no report: it panicked | Report a defect |
@@ -221,26 +221,23 @@ of the factory can thus hold `!Send` state. The factory itself and the output of
 `Send`, because they cross threads. The spawn gives the same `JoinHandle` and the same outcomes as
 `spawn_local` (see [Tasks](tasks.md)).
 
-The spawn reserves the charge of the task, allocates the memory of the task and of the factory,
-and reserves a free slot of the worker on the calling thread, before it sends the factory. So the
-worker spawns the future with no wait and no allocation, and an accepted spawn cannot fail later
-for lack of capacity or memory. The charge also covers the factory while it waits in the
-inbox. A refusal keeps no reservation, and `SpawnRefused::into_inner` gives the factory back:
+The spawn takes the charge, the memory, and a free slot of the task on the calling thread. The memory
+holds the factory, and then its future in the same place. So the worker starts the task with no wait and
+no allocation, and an accepted spawn cannot fail later for lack of capacity or memory. A refusal keeps
+nothing, and `SpawnRefused::into_inner` gives the factory back:
 
 | `Reason` | Cause | What to do |
 | --- | --- | --- |
 | `NoWorker` | The runtime has no worker with this index | Use an index below `handle.workers()` |
-| `NoSlot` | Each free slot of the worker is reserved | Join or cancel a task of the worker, or spawn on another worker |
-| `Budget(Exhausted)` | The budget has fewer free units than the task and its factory | Free units, or spawn a smaller future |
-| `Allocation` | The allocator did not give the memory of the task or of the factory | Spawn again when memory is free |
+| `NoSlot` | Each slot of the worker has a task | Join or cancel a task of the worker, or spawn on another worker |
+| `Budget(Exhausted)` | The budget has fewer free units than the larger one of the factory and its future | Free units, or spawn a smaller future |
+| `Allocation` | The allocator did not give the memory of the task | Spawn again when memory is free |
 | `Closed` | The worker stopped | Spawn before the drop of the runtime |
 
-A cancel works before the worker calls the factory and after, and the task ends with
-`JoinError::Cancelled`. The worker reads the cancel before it calls the factory: if the cancel came
-first, the factory drops and the worker never calls it. A later cancel drops the future before its
-first poll. A factory that panics before the worker sees a cancel ends the task with
-`JoinError::Panicked`. A factory that waits in the inbox when its worker stops also ends with
-`JoinError::Cancelled`, and the worker does not call it.
+The worker calls the factory at the first poll of the task. A cancel that came before drops the factory
+uncalled, and a later one drops the future at the end of a poll. The task then ends with
+`JoinError::Cancelled`, as does a factory that waits when its worker stops. A factory that panics ends the task
+with `JoinError::Panicked`. When its worker failed, a factory that waits ends with `JoinError::OwnerFailed`.
 
 A `Handle` can move to another thread or to a worker task.
 All handles share the routes to the local workers.
@@ -260,12 +257,12 @@ has. Together they poll the tasks of one pool:
 - `spawn_movable` on a movable worker starts the task on that worker. `spawn_movable_spread` on a
   movable worker starts it on a parked worker when one is parked: use it for the task of each
   connection of an accept loop ([where a spawned task starts](scheduling.md#where-a-spawned-task-starts)).
-  A spawn on another thread starts on the next movable worker in turn.
+  A spawn on another thread starts on an idle movable worker, or with none on the next worker in turn.
 - A wake on a movable worker queues the task on that worker. A wake on another thread queues it on
   the worker that polled it last, its location, and wakes that worker if it waits.
 - An idle movable worker searches its cache domain first, then the other domains. It takes the older half of another worker's run queue, rounded down.
   So the newest task stays with that worker, which polls it next while its memory is in the cache of that core.
-  A worker that held its one queued task for a whole look of the [pool monitor](#the-pool-monitor) gives that task too.
+  When that worker leaves its one queued task there for one to three microseconds, the idle worker takes that task too.
   If it finds no task there, it can take up to 128 tasks from that worker's remote-ready list.
   It polls the oldest task and queues the others in order. Other workers can take the rest of the list.
   Only one worker polls a task at one time.
@@ -711,7 +708,7 @@ Call `runtime.shutdown()` to stop both modes and get one `Shutdown` report.
 To finish application work gracefully, signal and join those tasks before you call `shutdown()`.
 
 1. The runtime refuses new tasks with `Reason::Closed` and returns the future or factory.
-2. It closes each local inbox. Queued factories end with `JoinError::Cancelled` without running.
+2. A factory that its worker did not call yet ends with `JoinError::Cancelled` and never runs.
 3. It requests cancellation in both modes. Workers drop cancelled futures at a poll boundary.
 4. Each worker continues to drive I/O while another worker still needs it.
    All workers share one deadline on the [runtime clock](clocks.md#the-clock-of-the-runtime).

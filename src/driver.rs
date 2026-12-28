@@ -101,6 +101,7 @@ mod readiness;
 #[cfg(all(movable_io, linux_kernel))]
 mod ready;
 mod signal;
+mod sleep;
 #[cfg(all(linux_kernel, local_io))]
 mod steer;
 #[cfg(all(linux_kernel, local_io))]
@@ -167,6 +168,7 @@ use crate::uring::{BufferRing, Cqe, Sqe};
 use crate::uring::{Entries, Ring, SetupError, Thread};
 use plan::{Ticket, Tickets};
 use queue::Queue;
+use sleep::Sleep;
 
 #[cfg(linux_kernel)]
 pub use crate::uring::FilePool;
@@ -214,7 +216,7 @@ pub(crate) use {
 use crate::completion::{Entry, Place};
 pub(crate) use completion::Completion;
 #[cfg(local_io)]
-pub(crate) use home::{Cleanup, Home, MESSAGES, Mark};
+pub(crate) use home::{Cleanup, Mark};
 // The operations of the movable I/O types, and their outputs.
 #[cfg(movable_io)]
 pub(crate) use file::{
@@ -2532,9 +2534,8 @@ pub(crate) struct Shared {
     /// the thread of the driver adds, and the shutdown of a runtime reads it ([`WakeHandle::dropped_sent`]).
     #[cfg(local_io)]
     dropped_sent: AtomicU64,
-    /// The state of [`Driver::block_on`].
-    #[cfg(not(all(test, loom)))]
-    blocked: core::sync::atomic::AtomicU8,
+    /// How the thread of the driver waits.
+    sleep: Sleep,
 }
 
 /// A share of `shared` for an operation that starts: the `spare` one of an operation that ended, or
@@ -2547,7 +2548,7 @@ fn share(spare: &mut Option<Arc<Shared>>, shared: &Arc<Shared>) -> Arc<Shared> {
 #[inline(always)]
 fn begin(table: &mut Table<Tag>, shared: &Shared, tag: Tag, shape: Shape) -> Option<OpId> {
     let id = table.begin(tag, shape)?;
-    if shared.entries.reach(id.index(), Entry::new).is_none() {
+    if shared.entries.reach(id.index(), |_| Entry::new()).is_none() {
         table.withdraw(id);
         return None;
     }
@@ -2569,16 +2570,19 @@ impl Shared {
         let _uncounted = sent;
     }
 
-    #[cfg(unix)]
-    fn wake(&self) {
-        // A full counter or a full pipe is a pending wake already. A pipe takes the 8 bytes whole
-        // or not at all, as it takes the writes of a signal handler.
-        drop((&self.wake).write(&1_u64.to_ne_bytes()));
+    /// Ends the wait of the driver, or its next one.
+    pub(crate) fn wake(&self) {
+        self.sleep.wake(|| self.signal());
     }
 
-    #[cfg(target_os = "windows")]
-    fn wake(&self) {
-        self.wake.post();
+    /// Ends a wait in the queue of the driver.
+    fn signal(&self) {
+        cfg_select! {
+            // A full counter or a full pipe is a pending wake already. A pipe takes the 8 bytes whole
+            // or not at all, as it takes the writes of a signal handler.
+            unix => drop((&self.wake).write(&1_u64.to_ne_bytes())),
+            _ => self.wake.post(),
+        }
     }
 
     /// What a signal handler wakes, as a number: the descriptor that a wake writes, and on Windows
@@ -2645,6 +2649,9 @@ pub struct Driver {
     /// wait.
     #[cfg(linux_kernel)]
     waking: bool,
+    /// No host can watch the wake descriptor: a task owner has this driver ([`Driver::home`]).
+    #[cfg(linux_kernel)]
+    private: bool,
     #[cfg(linux_kernel)]
     file_limit: idle::FileLimit,
     /// The wait of a ring that only its owner enters. The owner of another ring always sleeps: the
@@ -2692,9 +2699,6 @@ pub struct Driver {
     /// an operation waits for, in start order: at most one entry for each operation.
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     waiting: Vec<file::Waiting>,
-    /// The home of a local owner on this driver, and the wake messages that it sent.
-    #[cfg(local_io)]
-    wakes: home::Wakes,
     /// The operations that wait here before their submission: an accept for the ticket of its
     /// connection, and an operation of a movable resource for an earlier one of its direction, or for
     /// room in the queue. At most one entry for each operation.
@@ -2734,10 +2738,8 @@ impl fmt::Debug for Driver {
 impl Driver {
     /// Starts a driver with the limits of `config`. It allocates here, one time. On io_uring, it
     /// opens three descriptors: the ring, the wake descriptor, and the timer of the children whose
-    /// status a poll did not find. With the `local` feature, it also
-    /// opens a duplicate of the ring, the target of the wake messages of local tasks. On epoll, the
-    /// epoll descriptor takes the place of the ring. On macOS, it opens one kqueue and the two ends
-    /// of its wake pipe, and on Windows one completion port.
+    /// status a poll did not find. On epoll, the epoll descriptor takes the place of the ring. On
+    /// macOS, it opens one kqueue and the two ends of its wake pipe, and on Windows one completion port.
     ///
     /// # Errors
     ///
@@ -2930,8 +2932,7 @@ impl Driver {
             wake_read,
             #[cfg(local_io)]
             dropped_sent: AtomicU64::new(0),
-            #[cfg(not(all(test, loom)))]
-            blocked: Default::default(),
+            sleep: Sleep::new(),
         })
         .map_err(refused)?;
         let registrar = match &queue {
@@ -2949,13 +2950,6 @@ impl Driver {
                 &queue,
             )
             .map_err(refused)?,
-            #[cfg(local_io)]
-            wakes: home::Wakes::new(
-                #[cfg(unix)]
-                &queue,
-                &shared,
-            )
-            .map_err(Error::System)?,
             // The poller waits on the wake descriptor from its start.
             #[cfg(linux_kernel)]
             watched: Cell::new(matches!(queue, Queue::Soft(_))),
@@ -2975,6 +2969,8 @@ impl Driver {
             completions_per_turn: config.completions_per_turn,
             #[cfg(linux_kernel)]
             waking: false,
+            #[cfg(linux_kernel)]
+            private: false,
             #[cfg(linux_kernel)]
             idle: None,
             #[cfg(linux_kernel)]
@@ -3408,6 +3404,15 @@ impl Driver {
     /// The wait of [`wait`](Self::wait), with no limit or until `until`. On IOCP, a request or a
     /// wake of another thread posts a packet to the port, which ends the wait.
     pub(crate) fn wait_in(&mut self, until: Option<crate::clock::Until>) -> io::Result<()> {
+        let waited = self.wait_in_queue(until);
+        self.shared.sleep.end();
+        waited
+    }
+
+    /// The wait of [`wait_in`](Self::wait_in), before the owner runs again.
+    fn wait_in_queue(&mut self, until: Option<crate::clock::Until>) -> io::Result<()> {
+        #[cfg(all(movable_io, linux_kernel))]
+        self.disarm()?;
         if !self.starts_wait()? {
             return Ok(());
         }
@@ -3449,7 +3454,7 @@ impl Driver {
                 Err(error) => return Err(error),
             }
         }
-        Ok(true)
+        Ok(self.shared.sleep.start())
     }
 
     /// Whether a driver with a control or a polled ring can sleep now.
@@ -3496,7 +3501,15 @@ impl Driver {
     #[expect(unsafe_code, reason = "a poll names no memory")]
     #[inline(never)]
     fn watch_wake(&mut self) -> io::Result<()> {
-        let poll = Sqe::poll_readable(self.shared.wake.as_raw_fd()).with_user_data(WAKE);
+        let wake = self.shared.wake.as_raw_fd();
+        // A host has the kernel write the descriptor at each completion. A poll that stays would then complete for
+        // its own completions.
+        let poll = if self.private {
+            Sqe::poll_each(wake)
+        } else {
+            Sqe::poll_readable(wake)
+        }
+        .with_user_data(WAKE);
         // SAFETY: a poll names no memory.
         unsafe { push_now(&mut self.queue, &poll) }
     }
@@ -3726,7 +3739,7 @@ impl Driver {
         }
         let slot = self.table.next();
         if slot
-            .and_then(|slot| self.shared.entries.reach(slot, Entry::new))
+            .and_then(|slot| self.shared.entries.reach(slot, |_| Entry::new()))
             .is_none()
         {
             Err(Reason::Operations)
@@ -4773,20 +4786,17 @@ impl Driver {
             // the defect of `probe`.
             #[cfg(linux_kernel)]
             Outcome::Control(WAKE) => {
-                self.waking = false;
-                if !self.watched.get() {
-                    self.shared.clear();
+                if !cqe.event().more {
+                    self.waking = false;
+                    if !self.watched.get() {
+                        self.shared.clear();
+                    }
                 }
             }
             // The timer of the children ended: the poll of each child whose time came follows.
             #[cfg(linux_kernel)]
             Outcome::Control(CHILD_TIMER) => self.children.timed(),
-            // A wake message of this driver completed. If it failed, it did not reach its home, and
-            // the wake descriptor wakes the home instead.
-            #[cfg(local_io)]
-            Outcome::Control(data) if home::Wakes::is_message(data) => self.wakes.complete(data, cqe.res),
-            // The other ones, such as a wake message that `ARRIVED` or the result of a cancel,
-            // change nothing.
+            // The other ones, such as the result of a cancel, change nothing.
             _ => {}
         }
     }
@@ -5047,7 +5057,7 @@ impl Driver {
         self.watched.set(true);
         // A completion that came before the registration signalled nothing. The descriptor is
         // readable now, so the host turns the driver one time and takes that work.
-        drop((&self.shared.wake).write(&1_u64.to_ne_bytes()));
+        self.shared.signal();
     }
 }
 
@@ -5066,8 +5076,6 @@ impl Drop for Driver {
         {
             drop(ring.unregister_files());
         }
-        #[cfg(local_io)]
-        self.settle_messages();
         // The kernel uses nothing of an operation that waits for its start, so it leaks nothing.
         self.end_following();
         #[cfg(unix)]
@@ -5084,10 +5092,6 @@ impl Drop for Driver {
             // from admission through the last kernel reference, including after a failed send.
             if ring.fixed.is_some() && idle {
                 drop(ring.unregister_pool());
-            }
-            #[cfg(local_io)]
-            if let Some(pages) = ring.fixed.take() {
-                *self.home().fixed.lock() = Some(pages);
             }
         }
         for entry in self.shared.entries.iter() {

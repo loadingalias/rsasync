@@ -48,6 +48,8 @@ pub trait Count {
     fn add(&self);
     /// Takes one away, and gives whether it was the last one. Each use of the value then happens before the return.
     fn take(&self) -> bool;
+    /// The count now.
+    fn now(&self) -> u64;
 }
 
 impl Count for AtomicU64 {
@@ -71,6 +73,11 @@ impl Count for AtomicU64 {
         }
         last
     }
+
+    #[inline]
+    fn now(&self) -> u64 {
+        self.load(Ordering::Relaxed)
+    }
 }
 
 impl Count for Cell<u64> {
@@ -87,6 +94,11 @@ impl Count for Cell<u64> {
     fn take(&self) -> bool {
         self.set(self.get() - 1);
         self.get() == 0
+    }
+
+    #[inline]
+    fn now(&self) -> u64 {
+        self.get()
     }
 }
 
@@ -193,12 +205,11 @@ impl<T: ?Sized, C: Count> Counted<T, C> {
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         ptr::addr_eq(this.0.as_ptr(), other.0.as_ptr())
     }
-}
 
-impl<T: ?Sized> Arc<T> {
-    /// The number of the pointers now, which another thread can change.
+    /// The number of the pointers now. Another thread can change the number of an [`Arc`].
+    #[inline]
     pub fn strong_count(this: &Self) -> u64 {
-        this.inner().count.load(Ordering::Relaxed)
+        this.inner().count.now()
     }
 }
 

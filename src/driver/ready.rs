@@ -167,7 +167,7 @@ impl ReadyQueue {
                 })
             })?
         };
-        let added = this.slots.reach(slot, || Slot(Mark::new())).is_some_and(|Slot(mark)| {
+        let added = this.slots.reach(slot, |_| Slot(Mark::new())).is_some_and(|Slot(mark)| {
             let data = mark.generation() << 32 | u64::from(slot);
             epoll::control(this.epoll.as_fd(), EPOLL_CTL_ADD, fd, READS, data).is_ok()
         });
@@ -373,6 +373,13 @@ impl Driver {
     ///
     /// As for [`wait_in`](Self::wait_in).
     pub(crate) fn lead(&mut self, until: Option<Until>, events: &mut Events, limit: u32) -> io::Result<()> {
+        let led = self.lead_in(until, events, limit);
+        self.shared.sleep.end();
+        led
+    }
+
+    /// The wait of [`lead`](Self::lead).
+    fn lead_in(&mut self, until: Option<Until>, events: &mut Events, limit: u32) -> io::Result<()> {
         let ring = matches!(self.queue, Queue::Ring(_));
         let mut waits = self.starts_wait()?;
         if waits && (self.queue.unsubmitted() > 0 || ring && self.queue.needs_enter()) {
@@ -423,7 +430,7 @@ impl Driver {
     }
 
     /// The ring of this worker gives no event to the readiness queue during its next wait.
-    pub(crate) fn disarm(&self) -> io::Result<()> {
+    pub(super) fn disarm(&self) -> io::Result<()> {
         if let Some((queue, lane)) = &self.ready {
             // Ordering: `Relaxed`: only this worker sets it, and the holder of the seat clears it only
             // after the one event of this ring, which disarmed it too.

@@ -339,8 +339,8 @@ fn a_storage_that_the_allocator_refuses_keeps_no_charge_and_no_memory() {
     assert_eq!(budget.available(), before);
 }
 
-/// The charge of a storage, `Timers::memory`, equals the bytes that its construction allocates. A
-/// charge that omits the two counts of its `Arc` fails.
+/// The charge of a storage, `Timers::memory`, equals the bytes that it allocates when each place has a
+/// timer. A charge that omits the two counts of its `Arc` fails.
 #[cfg(feature = "std")]
 #[test]
 fn a_storage_charges_each_byte_that_it_allocates() {
@@ -349,11 +349,12 @@ fn a_storage_charges_each_byte_that_it_allocates() {
     let budget = budget();
     let capacity = NonZeroU32::new(8).unwrap();
     let before = (bytes(), budget.available());
-    let timers = Timers::new(capacity, Duration::from_millis(1), at(0), &budget).unwrap();
+    let mut timers = Timers::new(capacity, Duration::from_millis(1), at(0), &budget).unwrap();
+    let full = [(); 8].map(|()| timers.insert(deadline(MS)).unwrap());
     let (allocated, charged) = (bytes() - before.0, before.1 - budget.available());
     assert_eq!(
         (charged, allocated),
         (Timers::memory(capacity), Timers::memory(capacity))
     );
-    drop(timers);
+    drop(full);
 }

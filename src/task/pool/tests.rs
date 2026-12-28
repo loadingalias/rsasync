@@ -11,13 +11,13 @@ use std::io::Write as _;
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
-use super::{PARKED, Place, Pool, Target, Turn};
+use super::{PARKED, Place, Pool, Turn};
 use crate::buffer::Backing;
 use crate::capacity::Budget;
 use crate::driver::{Backend, Config, TcpOptions};
 use crate::runtime::{Outcome, Runtime};
 use crate::sync::Arc;
-use crate::task::{JoinError, JoinHandle, POOL, Reason, spawn_local, spawn_movable, spawn_movable_spread};
+use crate::task::{JoinError, JoinHandle, POOL, Reason, Target, spawn_local, spawn_movable, spawn_movable_spread};
 
 /// The pool of this thread: a worker of a runtime with movable workers.
 fn current() -> Arc<Pool> {
@@ -25,11 +25,11 @@ fn current() -> Arc<Pool> {
         .expect("a worker of the runtime has its pool")
 }
 
-/// The slot of the task of `handle`.
+/// The slot of the live task of `handle`.
 fn slot_of<T>(handle: &JoinHandle<T>) -> u32 {
-    match &handle.cancel.0 {
-        Target::Movable(task) => task.slot,
-        _ => panic!("a movable spawn gives a movable task"),
+    match handle.cancel_handle().0 {
+        Some(Target::Movable(slot, _)) => slot.index(),
+        _ => panic!("the task is movable and did not end"),
     }
 }
 
@@ -111,7 +111,7 @@ fn idle_workers_steal_an_imbalanced_load_and_each_poll_runs_at_the_location_of_i
                         // A poll before the spawn stored the slot has no check.
                         let slot = own.load(Ordering::Relaxed);
                         if slot != u32::MAX {
-                            assert_eq!(pool.shared.slots[slot].location.load(Ordering::Relaxed), lane);
+                            assert_eq!(pool.shared.table[slot].own.load(Ordering::Relaxed), lane);
                             lanes.lock().unwrap().push(lane);
                         }
                         spin(100);
@@ -219,9 +219,7 @@ fn tasks_that_are_always_ready_hold_back_no_spawn_from_another_thread() {
 
 /// Drives this worker until it has no work. Each task in these bursts needs one poll.
 fn drain(pool: &Pool, lane: u32) -> Option<Turn> {
-    (0..=pool.slots)
-        .map(|_| pool.turn(lane, &mut || 0).0)
-        .find(|turn| *turn != Turn::Busy)
+    core::iter::repeat_with(|| pool.turn(lane, &mut || 0).0).find(|turn| *turn != Turn::Busy)
 }
 
 /// A close from another thread publishes every idle task while the one worker is between turns.
@@ -284,11 +282,8 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     assert_eq!(drain(&pool, 0), Some(Turn::Idle));
     std::thread::scope(|scope| scope.spawn(|| pool.close()).join().unwrap());
     assert_eq!(pool.turn(0, &mut || 0).0, Turn::Busy);
-    let steal = || std::thread::scope(|scope| scope.spawn(|| drain(&pool, 1)).join().unwrap());
-    // The newest task stays with its worker until a look of the monitor finds it stuck.
-    assert_eq!(steal(), Some(Turn::Idle));
-    pool.look(&mut 0, 0);
-    assert_eq!(steal(), Some(Turn::Ended));
+    let stolen = std::thread::scope(|scope| scope.spawn(|| drain(&pool, 1)).join().unwrap());
+    assert_eq!(stolen, Some(Turn::Ended));
     assert_eq!(pool.cancelled(), slots);
 }
 
@@ -311,8 +306,7 @@ fn hold_until(ran: &AtomicBool) -> bool {
 
 /// Waits until each other worker of the pool of this thread is parked, so that only a wake can
 /// bring one of them to a task. A worker that still searches after an earlier wake would take the
-/// task with no wake. It yields at each look, so that this worker turns its driver and sends the
-/// wakes of its outbox between the looks.
+/// task with no wake. It yields at each look, so that this worker turns its driver between the looks.
 async fn others_parked() {
     let pool = current();
     let others = pool.shared.lanes.len() - 1;

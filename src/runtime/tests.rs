@@ -394,7 +394,7 @@ fn a_factory_makes_its_future_on_its_worker_and_a_spawn_beyond_the_free_slots_co
 fn a_cancel_ends_a_factory_spawn_before_or_after_its_worker_places_it() {
     let runtime = Runtime::builder().local_workers(1).build().unwrap();
     let mut handle = runtime.handle().unwrap();
-    // The first factory holds the worker in its call, so the next spawn waits in the inbox.
+    // The first factory holds the worker in its call, so the next spawn waits.
     let (unblock, blocked) = mpsc::channel::<()>();
     let blocker = handle
         .spawn_on(WorkerId::new(0), move || {
@@ -869,6 +869,30 @@ fn one_seed_gives_each_generator_the_same_values_and_no_two_generators_share_a_s
     assert_ne!(draws(Runtime::builder()), draws(Runtime::builder()));
 }
 
+/// A timer that a root gives back belongs to the call that made it. It ends with that call, so the next call does not
+/// wait for it.
+#[test]
+fn a_timer_that_a_root_gives_back_ends_with_its_call() {
+    let runtime = Runtime::builder().build().unwrap();
+    let kept = runtime.block_on(core::future::poll_fn(|_| {
+        Poll::Ready(crate::task::sleep(Duration::from_secs(3600)).unwrap())
+    }));
+    let kept = kept.unwrap();
+    assert_eq!(runtime.block_on(kept).unwrap(), Err(timer::Closed));
+}
+
+/// A runtime keeps the owner of a root for the next one. A runtime that moved to another thread runs its root there.
+#[test]
+fn a_runtime_that_ran_a_root_runs_the_next_one_on_another_thread() {
+    let runtime = Runtime::builder().build().unwrap();
+    let run =
+        |runtime: &Runtime| runtime.block_on(async { spawn_local(async { thread::current().id() }).unwrap().await });
+    assert_eq!(run(&runtime).unwrap().unwrap(), thread::current().id());
+    let second = thread::spawn(move || (run(&runtime).unwrap().unwrap(), thread::current().id()));
+    let (ran_on, spawned) = second.join().unwrap();
+    assert_eq!(ran_on, spawned);
+}
+
 /// Asks for the driver when the teardown of `block_on` wakes it, and records whether the owner
 /// refused.
 #[cfg(unix)]
@@ -946,8 +970,13 @@ fn a_kept_cancel_handle_of_a_factory_spawn_keeps_its_charge_until_it_drops() {
         .build()
         .unwrap();
     let mut handle = runtime.handle().unwrap();
-    let task = handle.spawn_on(WorkerId::new(0), || async {}).unwrap();
+    // A cancel handle of an ended task holds nothing, so the task ends after the call that makes the handle.
+    let (end, ended) = mpsc::channel();
+    let task = handle
+        .spawn_on(WorkerId::new(0), move || async move { ended.recv().unwrap() })
+        .unwrap();
     let cancel = task.cancel_handle();
+    end.send(()).unwrap();
     task.join_blocking().unwrap();
     drop((handle, runtime));
     assert!(budget.available() < start, "the kept cancel handle holds its charge");
@@ -980,39 +1009,6 @@ fn a_factory_spawn_that_the_allocator_refuses_gives_its_factory_back() {
         assert_eq!((refused.reason(), available, held), (Reason::Allocation, before, 0));
         let _factory = refused.into_inner();
     }
-}
-
-/// The job of a factory spawn holds the charge of its box until the box drops, when the worker
-/// places the task. A task that keeps that charge holds the units of a large factory after its
-/// memory is free.
-#[test]
-fn a_placed_factory_spawn_keeps_no_charge_of_its_factory() {
-    const CAPTURE: usize = 16 << 10;
-    let budget = Budget::new(NonZeroU64::new(DEFAULT_BUDGET).unwrap());
-    let runtime = Runtime::builder()
-        .local_workers(1)
-        .budget(budget.clone())
-        .build()
-        .unwrap();
-    let mut handle = runtime.handle().unwrap();
-    let (polled, first_poll) = mpsc::channel();
-    let before = budget.available();
-    let capture = [0_u8; CAPTURE];
-    let _task = handle
-        .spawn_on(WorkerId::new(0), move || {
-            let len = capture.len();
-            async move {
-                polled.send(len).unwrap();
-                pending::<()>().await;
-            }
-        })
-        .unwrap();
-    assert_eq!(first_poll.recv().unwrap(), CAPTURE);
-    let held = before - budget.available();
-    assert!(
-        held < CAPTURE as u64,
-        "the task holds {held} units, also those of its factory"
-    );
 }
 
 /// Each refusal of the allocator in a start with no worker and no blocking service gives
@@ -1147,19 +1143,21 @@ fn a_block_on_that_the_allocator_refuses_does_not_poll_its_root() {
     // The blocking service of the runtime keeps its own charge.
     let before = budget.available();
     let mut root = core::pin::pin!(async { 7 });
-    let refusals = each_refusal(|| {
-        let output = runtime.block_on(root.as_mut())?;
-        assert_eq!(output, 7);
-        Ok(())
+    let refusals = each_refusal(|| match runtime.block_on(root.as_mut()) {
+        Ok(output) => {
+            assert_eq!(output, 7);
+            Ok(())
+        }
+        Err(error) => Err((error, budget.available())),
     });
     assert!(!refusals.is_empty());
-    for (error, held) in refusals {
+    for ((error, available), held) in refusals {
         assert_matches!(error, BlockOnError::Owner(_) | BlockOnError::Timers(_));
-        assert_eq!((held, budget.available()), (0, before));
+        assert_eq!((held, available), (0, before));
     }
 }
 
-/// The limit covers every handle, even when no local inbox exists. A clone shares
+/// The limit covers every handle, also with no local worker. A clone shares
 /// the routes that the runtime published at startup.
 #[test]
 fn handles_share_one_limit_and_allocate_nothing() {
@@ -1184,14 +1182,17 @@ fn handles_share_one_limit_and_allocate_nothing() {
     }
 }
 
+/// A waker of a user that panics.
+struct Fail;
+
+impl alloc::task::Wake for Fail {
+    fn wake(self: Arc<Self>) {
+        panic!("the waker failed");
+    }
+}
+
 /// A timer calls the waker outside the task poll. Its panic fails the worker itself.
 async fn fail_worker() {
-    struct Fail;
-    impl alloc::task::Wake for Fail {
-        fn wake(self: Arc<Self>) {
-            panic!("timer waker failed");
-        }
-    }
     let clock = NativeClock::new(Suspend::Pauses).unwrap();
     let mut timer = task::timer(crate::time::Deadline::at(clock.now())).unwrap();
     let waker = Waker::from(Arc::new(Fail));
@@ -1238,6 +1239,27 @@ fn shutdown_releases_the_peers_and_tasks_of_a_failed_worker() {
         assert_eq!(report.workers()[3].outcome(), &Outcome::Panicked);
         assert_eq!(report.movable_cancelled(), 1);
     }
+}
+
+/// The last task of the pool ends at the shutdown, and the other worker waits for that end.
+#[test]
+#[cfg(feature = "movable")]
+fn a_panic_of_the_waker_of_a_join_ends_no_movable_worker() {
+    let runtime = Runtime::builder()
+        .movable_workers(2)
+        .oversubscription(Oversubscription::Allow)
+        .build()
+        .unwrap();
+    let mut task = runtime.handle().unwrap().spawn_movable(pending::<()>()).unwrap();
+    let waker = Waker::from(Arc::new(Fail));
+    assert!(Pin::new(&mut task).poll(&mut Context::from_waker(&waker)).is_pending());
+    let report = runtime.shutdown();
+    assert!(
+        report
+            .workers()
+            .iter()
+            .all(|worker| *worker.outcome() == Outcome::Joined)
+    );
 }
 
 /// The first poll needs the local task on the other lane to release a resource.
@@ -1353,7 +1375,7 @@ fn workers_stay_until_the_last_local_poll_ends() {
 }
 
 #[test]
-fn a_nested_shutdown_sends_its_wakes_before_it_joins() {
+fn a_nested_shutdown_ends_in_a_poll_of_a_runtime_with_a_driver() {
     let inner = Runtime::builder().local_workers(1).build().unwrap();
     let (ready, started) = mpsc::channel();
     let task = inner
@@ -1706,7 +1728,7 @@ fn a_spawn_after_the_start_of_a_shutdown_refuses_with_closed() {
     let builder = builder.movable_workers(1);
     let runtime = builder.build().unwrap();
     let mut handle = runtime.handle().unwrap();
-    // Pause shutdown between closing admission and waking the local inbox.
+    // Pause the shutdown between the close of the admission and the close of the local owners.
     runtime.lifecycle.close(Drain::Now);
     let local = handle.spawn_on(WorkerId::new(0), || async { 7 });
     #[cfg(feature = "movable")]

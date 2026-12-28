@@ -29,7 +29,7 @@ use std::os::unix::thread::{JoinHandleExt as _, RawPthread};
 use std::sync::mpsc;
 use std::thread;
 
-use super::RingOwner;
+use super::{Local, RingOwner};
 use crate::blocking::{self, Service};
 #[cfg(unix)]
 use crate::buffer::{Backing, Buffer as _};
@@ -94,12 +94,11 @@ fn pend_once(wakers: mpsc::Sender<Waker>) -> impl Future<Output = ()> {
     })
 }
 
-/// Only the wake that finds the remote-ready list empty signals the home, so a burst of wakes
-/// from many threads with no ring writes the wake descriptor one time for each batch. No wake
-/// allocates.
+/// The wakes of other threads write no wake descriptor while the home runs, and they allocate nothing. The home takes
+/// each of them before it waits.
 #[test]
 #[cfg(unix)]
-fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
+fn a_burst_of_wakes_from_other_threads_makes_no_write_while_the_home_runs() {
     const TASKS: usize = 16;
     const THREADS: usize = 4;
     let owner = owner(TASKS);
@@ -114,8 +113,7 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
                 yield_now().await;
                 let wakers: Vec<Waker> = receiver.try_iter().collect();
                 assert_eq!(wakers.len(), TASKS);
-                // The owner stays in this poll of the root during the burst, so it takes the
-                // whole burst as one batch.
+                // The owner stays in this poll of the root during the burst.
                 let allocations = thread::scope(|scope| {
                     let threads: Vec<_> = wakers
                         .chunks(TASKS / THREADS)
@@ -130,7 +128,7 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
                     threads.into_iter().map(|thread| thread.join().unwrap()).sum::<u64>()
                 });
                 assert_eq!(allocations, 0);
-                assert_eq!(take(&interrupts), 1);
+                assert_eq!(take(&interrupts), 0);
                 for task in tasks {
                     assert_matches!(task.await, Ok(()));
                 }
@@ -139,54 +137,8 @@ fn a_burst_of_wakes_from_threads_with_no_ring_signals_once_for_each_batch() {
         .unwrap();
 }
 
-/// A wake from a thread whose owner has a ring sends a message from that ring, and the message
-/// alone ends the wait of the home in its ring: the wake descriptor of the home gets no
-/// write. The wakes, the message, and its submit allocate nothing.
-#[test]
-#[cfg(linux_kernel)]
-fn a_wake_from_a_thread_with_a_ring_ends_the_wait_of_its_home_by_a_message() {
-    const TASKS: usize = 8;
-    let (wakers, received) = mpsc::channel::<Vec<Waker>>();
-    let target = thread::spawn(move || {
-        let owner = owner(TASKS);
-        let interrupts = interrupts(&driver(&owner));
-        owner
-            .block_on(pin!(async move {
-                let (sender, receiver) = mpsc::channel();
-                let tasks: Vec<_> = (0..TASKS)
-                    .map(|_| spawn_local(pend_once(sender.clone())).unwrap())
-                    .collect();
-                yield_now().await;
-                wakers.send(receiver.try_iter().collect()).unwrap();
-                // The owner waits in its ring until the wakes come.
-                for task in tasks {
-                    assert_matches!(task.await, Ok(()));
-                }
-                take(&interrupts)
-            }))
-            .unwrap()
-    });
-    let wakers = received.recv().unwrap();
-    assert_eq!(wakers.len(), TASKS);
-    // The target then waits in its ring with near certainty. If it does not, it takes the wakes
-    // before its wait, and the test still holds.
-    thread::sleep(Duration::from_millis(50));
-    let sender = owner(1);
-    let allocations = sender
-        .block_on(pin!(async move {
-            let before = allocations::count();
-            wakers.iter().for_each(Waker::wake_by_ref);
-            // The owner sends the message before its next turn of the driver.
-            yield_now().await;
-            allocations::count() - before
-        }))
-        .unwrap();
-    assert_eq!(allocations, 0);
-    assert_eq!(target.join().unwrap(), 0);
-}
-
-/// A job of the blocking service wakes its local task from a thread with no ring, and the wake
-/// reaches the home, which waits in its ring.
+/// A job of the blocking service wakes its local task from another thread, and the wake ends the wait
+/// of the home in its driver.
 #[test]
 fn a_wake_from_a_blocking_service_thread_reaches_its_home() {
     let budget = Budget::new(NonZeroU64::new(4 << 20).unwrap());
@@ -377,15 +329,16 @@ fn signals_do_not_delay_the_timer_of_a_parked_owner_on_kqueue() {
     signals_do_not_delay_the_timer_of_a_parked_owner(Backend::Kqueue);
 }
 
-/// The charge of an owner with a ring equals the bytes that its construction allocates. A home
-/// that boxes its ring in an allocation that no charge counts fails.
+/// The charge of an owner with a ring equals the bytes that it allocates up to its first task, which takes
+/// the memory of the slots. A home that boxes its ring in an allocation that no charge counts fails.
 #[test]
 fn a_ring_owner_charges_each_byte_that_it_allocates() {
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     let driver = Driver::new(Config::new()).expect("the test host allows io_uring");
     let before = allocations::bytes();
     let owner = RingOwner::new(&budget, 3, driver).unwrap();
+    let _task = Local::spawn(Some(&owner.local), async {}).unwrap();
     let allocated = allocations::bytes() - before;
     assert_eq!((1 << 20) - budget.available(), allocated);
-    drop(owner);
+    owner.block_on(pin!(async {})).unwrap();
 }

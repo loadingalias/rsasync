@@ -9,8 +9,6 @@ use core::task::{Context, Poll, Waker};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
-#[cfg(all(local_io, unix))]
-use std::os::fd::OwnedFd;
 
 #[cfg(target_os = "windows")]
 use super::iocp::{Port as Soft, Token};
@@ -348,17 +346,6 @@ impl Queue {
         cfg_select! {
             linux_kernel => matches!(self, Self::Ring(_)),
             _ => false,
-        }
-    }
-
-    /// A new descriptor of the backend, the target of the wake messages of local tasks. A message
-    /// to the descriptor of a poller fails, and the home is then woken by its wake descriptor.
-    #[cfg(all(local_io, unix))]
-    pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
-        match self {
-            #[cfg(linux_kernel)]
-            Self::Ring(ring) => ring.duplicate(),
-            Self::Soft(poller) => poller.fd().try_clone_to_owned(),
         }
     }
 
