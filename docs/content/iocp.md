@@ -297,7 +297,7 @@ The [runtime](runtime.md) gives each local worker, and each call of `block_on`, 
 port. The types of `rsasync::local` run their TCP, UDP, file, and IPC stream operations on the port
 of their worker, and a wake of a local task from another thread posts the wake packet of that port.
 A socket stays associated with one port, so a local stream goes to another worker only through
-`into_fd` and `adopt` ([Give a connection to another worker](tcp.md#give-a-connection-to-another-worker)).
+`detach` and `attach` ([Give a connection to another worker](tcp.md#give-a-connection-to-another-worker)).
 Windows has no reuse-port group, so this is how the connections of one listener reach each worker.
 The runtime binds no worker to a CPU on Windows ([Placement](runtime.md#placement-on-macos-and-windows)).
 

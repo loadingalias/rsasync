@@ -61,7 +61,7 @@
 
 mod entropy;
 // Windows has no reuse-port group: there one acceptor gives each connection to a worker
-// (`local::TcpStream::into_fd` and `local::TcpStream::adopt`).
+// (`local::TcpStream::detach` and `local::TcpStream::attach`).
 #[cfg(unix)]
 mod group;
 mod placement;

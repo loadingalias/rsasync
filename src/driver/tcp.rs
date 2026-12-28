@@ -849,6 +849,9 @@ impl Closed {
     }
 }
 
+/// A connection that no driver holds, with its place in the limit of the runtime and its socket memory.
+pub(crate) type Detached = (Handle, Option<Ticket>);
+
 /// The count of the bytes that the dropped sends of a stream sent, which [`WriteFailed::sent`] and
 /// [`Closed::sent`] give one time, from the first byte of the first send whose result no future
 /// took.
@@ -3531,18 +3534,32 @@ impl Driver {
             Ok(ticket) => ticket,
             Err(reason) => return Refused::err(reason, fd),
         };
-        let resource = cfg_select! {
+        let stream = self
+            .attach_stream((fd, ticket))
+            .map_err(|refused| refused.map(|(fd, _)| fd))?;
+        if let Some(socket) = self.resources.get(stream.read.resource) {
+            Ticket::fit(socket.ticket.as_ref(), socket.fd.as_ref());
+        }
+        Ok(stream)
+    }
+
+    /// Takes a connection as a stream of this driver, with its ticket. The refusals are those of
+    /// [`Driver::adopt_stream`] for a TCP socket whose memory is paid.
+    pub(crate) fn attach_stream(&mut self, (fd, ticket): Detached) -> Result<TcpStream, Refused<Detached>> {
+        let adopted = cfg_select! {
             unix => self.adopt(fd, Medium::Stream),
             _ => self.resources.adopt_given(fd, Medium::Stream),
-        }
-        .map_err(|(reason, value)| Refused::new(reason, value))?;
+        };
+        let resource = match adopted {
+            Ok(resource) => resource,
+            Err((reason, fd)) => return Refused::err(reason, (fd, ticket)),
+        };
         if let Some(socket) = self.resources.get(resource) {
             // A raw descriptor carries no history of MSG_ZEROCOPY calls on its socket.
             #[cfg(linux_kernel)]
             {
                 socket.zero_copy = super::zero_copy::Socket::Unavailable;
             }
-            Ticket::fit(ticket.as_ref(), socket.fd.as_ref());
             socket.ticket = ticket;
         }
         Ok(TcpStream::new(resource))
@@ -3562,8 +3579,19 @@ impl Driver {
     /// association of the socket with its port first, so that another port can take it, and
     /// [`Reason::Register`] says that the system refused that.
     pub fn release_stream(&mut self, stream: TcpStream) -> Result<Handle, Refused<TcpStream>> {
+        let (fd, _ticket) = self.detach_stream(stream)?;
+        #[cfg(linux_kernel)]
+        if let Some(ticket) = _ticket {
+            ticket.leave(borrow(&fd));
+        }
+        Ok(fd)
+    }
+
+    /// Gives the descriptor of `stream` as [`Driver::release_stream`] does, with the ticket of its connection.
+    pub(crate) fn detach_stream(&mut self, stream: TcpStream) -> Result<Detached, Refused<TcpStream>> {
         let resource = stream.read.resource;
         let table = &self.table;
+        let mut ticket = None;
         let reason = match self.resources.get(resource) {
             // A release notice needs the slot of its stream.
             Some(owned) if !running(owned) && owned.directions.idle(|id| table.runs(id)) => {
@@ -3573,17 +3601,14 @@ impl Driver {
                 {
                     return Refused::err(Reason::Register, stream);
                 }
-                #[cfg(linux_kernel)]
-                if let (Some(ticket), Some(fd)) = (owned.ticket.take(), &owned.fd) {
-                    ticket.leave(borrow(fd));
-                }
+                ticket = owned.ticket.take();
                 None
             }
             Some(_) => Some(Reason::Busy),
             None => Some(Reason::Resource),
         };
         match reason.map_or_else(|| self.resources.release(resource).ok_or(Reason::Resource), Err) {
-            Ok(fd) => Ok(fd),
+            Ok(fd) => Ok((fd, ticket)),
             Err(reason) => Refused::err(reason, stream),
         }
     }

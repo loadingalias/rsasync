@@ -133,6 +133,13 @@ impl TcpListener {
     }
 }
 
+/// A connection on its way to another worker, from [`TcpStream::detach`] to [`TcpStream::attach`]. It can go to
+/// another thread. It keeps its place in the limit of the runtime
+/// ([`Builder::connections`](crate::runtime::Builder::connections)). A drop closes the connection.
+#[derive(Debug)]
+#[must_use = "a drop closes the connection"]
+pub struct DetachedStream(driver::Detached);
+
 /// A connected TCP stream whose home is the driver of the owner of this thread.
 ///
 /// The rules of [`driver::TcpStream`] apply: a dropped receive leaves its bytes to the next
@@ -210,8 +217,7 @@ impl TcpStream {
     }
 
     /// Takes `fd`, a connected TCP socket, as a stream whose home is the driver of this thread, as
-    /// [`Driver::adopt_stream`] does: for example a connection that another worker accepted and
-    /// gave with [`TcpStream::into_fd`].
+    /// [`Driver::adopt_stream`] does. For a connection of another worker, use [`TcpStream::attach`].
     ///
     /// # Errors
     ///
@@ -225,10 +231,26 @@ impl TcpStream {
         })
     }
 
-    /// Gives the descriptor of the stream, with no close, as [`Driver::release_stream`] does: for
-    /// example to give a connection that this worker accepted to another worker, which takes it
-    /// with [`TcpStream::adopt`]. An accepted stream that ran no operation has no state, so its
-    /// release succeeds.
+    /// Makes a stream of `stream`, a connection that another worker gave with [`TcpStream::detach`]. Its
+    /// home is the driver of this thread.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, with `stream`: `Reason::Resources` or `Reason::Register`, as for
+    /// [`Driver::adopt_stream`], or `Reason::NoDriver` when no driver runs on this thread.
+    pub fn attach(stream: DetachedStream) -> Result<Self, Refused<DetachedStream>> {
+        submit(stream.0, |driver, detached| {
+            let stream = driver.attach_stream(detached)?;
+            let cleanup = driver.cleanup(stream.resource());
+            Ok(Self::of(Homed::new(stream, cleanup)))
+        })
+        .map_err(|refused| refused.map(DetachedStream))
+    }
+
+    /// Takes the stream from this worker, with no close, to give its connection to another worker, which
+    /// calls [`TcpStream::attach`]. The connection keeps its place in the limit of the runtime
+    /// ([`Builder::connections`](crate::runtime::Builder::connections)). An accepted stream that ran no
+    /// operation has no state, so its detach succeeds.
     ///
     /// ```
     /// use rsasync::buffer::{Backing, Buffer as _, Lease};
@@ -247,9 +269,9 @@ impl TcpStream {
     ///     let mut client = connect.await??;
     ///
     ///     // The acceptor gives the connection to worker 0, which echoes one message.
-    ///     let fd = accepted.into_fd().map_err(|refused| refused.reason())?;
+    ///     let connection = accepted.detach().map_err(|refused| refused.reason())?;
     ///     let echo = handle.spawn_on(WorkerId::new(0), move || async move {
-    ///         let mut stream = TcpStream::adopt(fd)?;
+    ///         let mut stream = TcpStream::attach(connection)?;
     ///         let (received, buffer) = stream.recv(Backing::from(Vec::with_capacity(64)))?.await?;
     ///         received?;
     ///         let (sent, _lease) = stream.send(Lease::from(buffer))?.await?;
@@ -270,11 +292,28 @@ impl TcpStream {
     ///
     /// A refusal, with the stream, with the reason of [`Driver::release_stream`], or
     /// `Reason::NoDriver` when no driver runs on this thread.
-    pub fn into_fd(mut self) -> Result<OwnedFd, Refused<Self>> {
+    pub fn detach(self) -> Result<DetachedStream, Refused<Self>> {
+        self.end(Driver::detach_stream).map(DetachedStream)
+    }
+
+    /// Gives the descriptor of the stream, with no close, as [`Driver::release_stream`] does, for code that
+    /// does not use this runtime. The connection leaves the limit of the runtime. To give it to another
+    /// worker, use [`TcpStream::detach`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`TcpStream::detach`].
+    pub fn into_fd(self) -> Result<OwnedFd, Refused<Self>> {
+        self.end(Driver::release_stream)
+    }
+
+    /// Takes the stream from its driver with `end`.
+    fn end<T>(
+        mut self,
+        end: impl FnOnce(&mut Driver, driver::TcpStream) -> Result<T, Refused<driver::TcpStream>>,
+    ) -> Result<T, Refused<Self>> {
         self.end_polled();
-        self.inner
-            .end(Driver::release_stream)
-            .map_err(|refused| refused.map(Self::of))
+        self.inner.end(end).map_err(|refused| refused.map(Self::of))
     }
 
     /// The read half and the write half, so that a receive and a send run at one time.

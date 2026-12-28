@@ -594,6 +594,7 @@ same as on the driver.
 | `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
+| `stream.detach()`, `TcpStream::attach(connection)` | See [Give a connection to another worker](#give-a-connection-to-another-worker) |
 
 `stream.split()` gives a `rsasync::local::ReadHalf` and a `WriteHalf`, so a receive and a
 send run at one time. `recv_selected()` waits with no buffer and gives a buffer from the provided
@@ -764,32 +765,40 @@ buffer out of `buffer`. `Ready` gives the count and the buffer.
 ## Give a connection to another worker
 
 One acceptor can give each connection to another worker. On Windows, which has no reuse-port
-group, this is how the connections of one listener reach each worker. The acceptor accepts, calls
-`stream.into_fd()`, and sends the descriptor (`OwnedFd`, or `OwnedSocket` on Windows) to the
-worker, for example in the factory of [`handle.spawn_on`](runtime.md#spawn-on-a-worker). There,
-`TcpStream::adopt(fd)` makes a stream whose home is that worker.
+group, this is how the connections of one listener reach each worker.
 
-- `into_fd` gives the descriptor with no close only when the stream has no state: no operation
-  runs or waits, and no bytes, error, report, or multishot receive stays from an earlier
-  operation. An accepted stream that ran no operation has no state. Else the call refuses with
-  `Reason::Busy` and gives the stream back. So bytes that a dropped receive took stay with the
-  stream.
+1. The acceptor accepts and calls `stream.detach()`. The `DetachedStream` has no home, so it can go to another
+   thread.
+2. Send it to the worker, for example in the factory of [`handle.spawn_on`](runtime.md#spawn-on-a-worker).
+3. There, `TcpStream::attach(connection)` makes a stream whose home is that worker.
+
+The connection keeps its place in [the limit of the runtime](runtime.md#limit-the-connections). A drop of a
+`DetachedStream` closes the connection.
+
+`stream.into_fd()` gives the descriptor (`OwnedFd`, or `OwnedSocket` on Windows) to code that does not use the
+runtime, and the place goes back. `TcpStream::adopt(fd)` takes a connected socket from such code. In a container
+with a memory limit, it refuses with `Reason::Budget` when no socket memory is free.
+
+- `detach` and `into_fd` succeed only when the stream has no state: no operation runs or waits, and no bytes,
+  error, report, or multishot receive stays from an earlier operation. An accepted stream that ran no
+  operation has no state. Else the call refuses with `Reason::Busy` and gives the stream back. So bytes that a
+  dropped receive took stay with the stream.
 - `adopt` takes only a connected TCP socket. It refuses a UDP socket, a listener, a Unix-domain
   socket, or a socket with no peer, with `Reason::NotTcp`, and gives the descriptor back. On Linux
   and macOS, it sets `O_NONBLOCK` of the open file description.
-- On epoll and kqueue, the release removes the registration of the descriptor, and the adopt
-  registers it with the poller of the new home.
-- On epoll, an adopted descriptor has no known zero-copy send counter. The queue uses copy sends.
+- On epoll and kqueue, `detach` and `into_fd` remove the registration of the descriptor. `attach` and `adopt`
+  register it with the poller of the new home.
+- On epoll, an adopted or attached stream has no known zero-copy send counter. The queue uses copy sends.
   An explicit zero-copy request returns `Reason::Unsupported` with its payload.
-- On IOCP, the release ends the association of the socket with the port of its home
-  (`FileReplaceCompletionInformation`, Windows 8.1 and later), and the adopt associates it with the
-  port of the new home. A release that the system refuses gives `Reason::Register` and the stream.
-  An adopt refuses with `Reason::Register` a socket that another port holds, for example a socket
+- On IOCP, `detach` and `into_fd` end the association of the socket with the port of its home
+  (`FileReplaceCompletionInformation`, Windows 8.1 and later). `attach` and `adopt` associate it with the
+  port of the new home. When the system refuses the first change, the call gives `Reason::Register` and the
+  stream. `adopt` refuses with `Reason::Register` a socket that another port holds, for example a socket
   of another runtime. A socket keeps its skip-on-success mode from its first port, because no call
   turns the mode off: the new home then skips the packets of that socket too, and a driver with
   controlled delivery refuses the socket with `Reason::Register`.
 
-The example of `rsasync::local::TcpStream::into_fd` accepts on the `block_on` owner, and worker 0
+The example of `rsasync::local::TcpStream::detach` accepts on the `block_on` owner, and worker 0
 echoes one message on the connection.
 
 ## Use TCP from a movable task

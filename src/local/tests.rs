@@ -45,10 +45,9 @@ use crate::driver::{
 use crate::driver::{ChildOptions, End, Escalation, Signal};
 #[cfg(unix)]
 use crate::runtime::GroupError;
-use crate::runtime::Runtime;
-#[cfg(unix)]
-use crate::runtime::WorkerId;
+use crate::runtime::{Runtime, WorkerId};
 use crate::task;
+use crate::task::tests::wake_after;
 use crate::task::yield_now;
 
 fn loopback() -> SocketAddr {
@@ -106,6 +105,51 @@ fn a_local_stream_gives_the_addresses_that_its_peer_sees(backend: Backend) {
                 (other.peer_addr().unwrap(), other.local_addr().unwrap())
             );
             drop((listener, adopted, connected));
+        })
+        .unwrap();
+}
+
+/// A connection that an acceptor gives to another worker keeps its place in the limit of the runtime: the
+/// next client waits in the backlog until that connection closed.
+fn a_connection_that_goes_to_another_worker_keeps_its_place_in_the_limit(backend: Backend) {
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .connections(NonZeroU32::MIN)
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    runtime
+        .block_on(async {
+            let mut listener = TcpListener::bind(loopback(), TcpOptions::default())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let mut first = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+            let (accepted, _) = listener.accept().unwrap().await.unwrap().unwrap();
+            let connection = accepted.detach().unwrap();
+            let served = handle
+                .spawn_on(WorkerId::new(0), move || async move {
+                    let mut stream = TcpStream::attach(connection).unwrap();
+                    let request = stream.recv_selected().unwrap().await.unwrap().unwrap();
+                    stream.send_all(Lease::from(request)).unwrap().await.unwrap().0.unwrap();
+                })
+                .unwrap();
+            let _second = std::net::TcpStream::connect(listener.local_addr()).unwrap();
+            let mut accept = listener.accept().unwrap();
+            wake_after(Duration::from_millis(50)).await;
+            let early = poll_fn(|cx| Poll::Ready(Pin::new(&mut accept).poll(cx))).await;
+            assert!(
+                early.is_pending(),
+                "the next client came while the first one has the only place"
+            );
+            first.write_all(b"ping").unwrap();
+            assert!(matches!(served.await, Ok(())));
+            accept.await.unwrap().unwrap();
+            let mut reply = Vec::new();
+            first.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, b"ping");
         })
         .unwrap();
 }
@@ -1684,6 +1728,7 @@ macro_rules! backends {
 
 backends! {
     a_local_stream_gives_the_addresses_that_its_peer_sees,
+    a_connection_that_goes_to_another_worker_keeps_its_place_in_the_limit,
     the_drop_of_a_local_stream_with_the_reset_mode_resets_the_connection,
     a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call,
     a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte,

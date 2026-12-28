@@ -530,6 +530,8 @@ connection closes. `runtime.report().connections()` gives the limit:
 | Many idle connections, such as WebSockets | A larger number, such as `connections(10_000)`. An idle connection takes 4 KiB in the kernel. If more of them are full than the memory holds, Linux can kill the process. With [buffers of 4 KiB](tcp.md#socket-options) on the listener, a full one takes 56 KiB, not 160 KiB |
 | Large transfers over a long network | A smaller number. The socket memory that the accepted connections do not need pays for larger buffers |
 
+- A connection that one worker accepts and [gives to another](tcp.md#give-a-connection-to-another-worker) keeps its
+  place.
 - Close a connection that is silent for too long, as the [first service](service.md) does. At the limit, no other
   client gets a connection, also not a health probe.
 - In a container, a connection starts with a receive buffer of 40 KiB and a send buffer of 16 KiB. A buffer that

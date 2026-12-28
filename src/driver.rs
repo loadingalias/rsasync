@@ -202,7 +202,7 @@ pub use zero_copy::{Release, SendUsage, ZeroCopy};
 #[cfg(local_io)]
 pub(crate) use process::{ChildState, spawned_child};
 #[cfg(local_io)]
-pub(crate) use tcp::{Want, accepted, bound as tcp_bound, connected};
+pub(crate) use tcp::{Detached, Want, accepted, bound as tcp_bound, connected};
 #[cfg(local_io)]
 pub(crate) use udp::{ReceivedFrom, SelectedFrom, bound as udp_bound};
 #[cfg(local_io)]

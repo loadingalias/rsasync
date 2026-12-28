@@ -10,7 +10,7 @@
 //! and each operation ends there. To use a resource on each worker, make it there: on Linux and
 //! macOS, the `tcp_group` and `udp_group` calls of [`Handle`](crate::runtime::Handle) bind one
 //! socket of a reuse-port group on each worker. Windows has no such group, so there one acceptor
-//! gives each connection to a worker ([`TcpStream::into_fd`] and [`TcpStream::adopt`]).
+//! gives each connection to a worker ([`TcpStream::detach`] and [`TcpStream::attach`]).
 //!
 //! ```compile_fail,E0277
 //! use rsasync::driver::TcpOptions;
@@ -87,7 +87,7 @@ pub use file::{Directory, File, rename, unlink};
 pub use ipc::{IpcListener, IpcStream};
 pub use pipe::{PipeReader, PipeWriter};
 pub use process::Child;
-pub use tcp::{TcpListener, TcpStream};
+pub use tcp::{DetachedStream, TcpListener, TcpStream};
 pub use udp::UdpSocket;
 
 /// The marker of a type that stays on the thread of its home: it is neither `Send` nor `Sync`.
