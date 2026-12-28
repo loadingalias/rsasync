@@ -68,10 +68,11 @@ evidence="${GUARD_EVIDENCE:?the evidence directory}"
 trees="${GUARD_TREES:?the trees, as name:commit}"
 repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 perf="${GUARD_PERF:-stat}"
-# Start one second inside the client window. Allow eight seconds for each counter run.
-# CONNECT_TIME in probe/src/client.rs reserves three seconds before warmup.
+# Count eight seconds of the load, which has one rate from the start of the warmup. CONNECT_TIME in probe/src/client.rs
+# reserves three seconds before it. perf goes to each CPU of the server to start its counters, and on c8i.4xlarge it held
+# one for 50 ms: a worker that is bound to that CPU waited. So the counters start two seconds before the window.
 warmup=4
-sample_start=$((3 + warmup + 1))
+sample_start=$((3 + warmup - 2))
 seconds="${GUARD_WINDOW:-$([ "$perf" = stat ] && echo 10 || echo 20)}"
 minimum=10
 [ "$perf" = stat ] || minimum=20
@@ -314,7 +315,6 @@ for cell in $cells; do
             client=\$!
             sleep $sample_start
             $profile
-            [ \$((\$(date +%s%N) - start)) -ge $(((3 + warmup) * 1000000000)) ] || { echo 'counters before warmup ended' >&2; exit 1; }
             sudo taskset -c 14-15 perf stat -x, -e $software -p \$(cat /tmp/server.pid) -- sleep 8 2>&1 &
             software_pid=\$!
             sudo taskset -c 14-15 perf stat -x, -e $events $scope -- sleep 8 2>&1
