@@ -27,19 +27,19 @@ Linux also supports [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md
 
 ## Evidence today
 
-The code of 0.1.0 passed on each host.
-Each run used the pinned nightly and Rust 1.101.0, but on musl and Windows 11 ARM64 only the nightly.
+The code of 0.2.0 passed on each host.
+The runs on Ubuntu x86_64 and Debian ARM64 used the pinned nightly and then Rust 1.101.0. Each other run used the nightly.
 The counts exclude [tests with additional host requirements](#tests-that-need-a-host-setup).
 
 | Host | Run | Passed |
 | --- | --- | --- |
-| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T181004Z-14834` | 1,332 tests, 170 doctests, 85 [Loom tests](concurrency-exploration.md) |
-| Linux x86_64, `6.1.0-59` (Debian 12) | `20261227T184346Z-62264` | 1,332 tests, 170 doctests. On musl, 1,332 tests |
-| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261227T181004Z-14841` | 1,332 tests, 170 doctests. On musl, 1,332 tests |
-| Linux ARM64, `6.1.0-59` (Debian 12) | `20261227T184346Z-62297` | 1,332 tests, 170 doctests |
-| macOS 27.2 ARM64 | Local | 670 tests, 164 doctests |
-| Windows Server 2025 x86_64 | `20261227T184344Z-62405` | 649 tests, 76 doctests |
-| Windows 11 ARM64 | [CI at `befb51f`](https://github.com/loadingalias/rsasync/actions/runs/52174681427/job/161337749505) | 649 tests, 76 doctests |
+| Linux x86_64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261229T223139Z-91546` | 1,330 tests, 167 doctests |
+| Linux x86_64, `6.1.0-59` (Debian 12) | `20261229T223139Z-91548` | 1,330 tests, 167 doctests. On musl, 1,330 tests |
+| Linux ARM64, `7.0.0-1021-aws` (Ubuntu 26.04) | `20261229T223139Z-91547` | 1,330 tests, 167 doctests. On musl, 1,330 tests |
+| Linux ARM64, `6.1.0-59` (Debian 12) | `20261229T223138Z-91549` | 1,330 tests, 167 doctests |
+| macOS 27.2 ARM64 | Local | 688 tests, 165 doctests |
+| Windows Server 2025 x86_64 | `20261229T223136Z-91550` | 674 tests, 77 doctests |
+| Windows 11 ARM64 | [CI](https://github.com/loadingalias/rsasync/actions/workflows/ci.yml) at each push | 674 tests, 77 doctests |
 | WebAssembly in Wasmtime 51.0.0 | Local | 118 tests |
 
 ### Tests that need a host setup
