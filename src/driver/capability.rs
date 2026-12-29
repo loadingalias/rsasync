@@ -335,6 +335,7 @@ pub struct Report {
     required: Features,
     probed: Features,
     rearms_wake: bool,
+    pinned_bytes: usize,
     pub(super) files: Files,
     pub(super) receives: Shot,
     pub(super) datagram_receives: Shot,
@@ -353,6 +354,7 @@ impl Report {
             required,
             probed,
             rearms_wake: false,
+            pinned_bytes: 0,
             files: Files::Plain,
             receives: Shot::Single,
             datagram_receives: Shot::Single,
@@ -389,6 +391,13 @@ impl Report {
     #[must_use]
     pub const fn receives(&self) -> Shot {
         self.receives
+    }
+
+    /// The bytes of the file pools that the kernel keeps pinned now
+    /// ([`Driver::file_pool`](super::Driver::file_pool)).
+    #[must_use]
+    pub const fn pinned_bytes(&self) -> usize {
+        self.pinned_bytes
     }
 
     /// The descriptors that the operations of the resources name: [`Files::Registered`] when the
@@ -513,10 +522,14 @@ impl Report {
         self.rearms_wake
     }
 
-    /// The report with what the first use of the wake descriptor found.
+    /// The report with what the first use of the wake descriptor found, and the bytes of the pinned pools.
     #[cfg(linux_kernel)]
-    pub(super) const fn with_rearms_wake(self, rearms_wake: bool) -> Self {
-        Self { rearms_wake, ..self }
+    pub(super) const fn with_ring(self, rearms_wake: bool, pinned_bytes: usize) -> Self {
+        Self {
+            rearms_wake,
+            pinned_bytes,
+            ..self
+        }
     }
 }
 

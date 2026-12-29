@@ -16,10 +16,11 @@ mod group;
 pub(crate) use group::Group;
 
 use alloc::vec::Vec;
-use core::alloc::AllocError;
+use core::alloc::{AllocError, Layout};
 #[cfg(unix)]
 use core::ffi::{c_int, c_void};
 use core::fmt;
+use core::num::NonZeroU32;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 #[cfg(unix)]
@@ -63,7 +64,8 @@ use super::{
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use crate::blocking::Reservation;
 use crate::blocking::{Job, Submitter};
-use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
+use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, PoolError, WriteLoan};
+use crate::capacity::Budget;
 use crate::memory::{self, put};
 use crate::sync::Arc;
 use crate::uring::Sqe;
@@ -1302,42 +1304,24 @@ impl memory::Wake for DriverWaker {
 }
 
 impl Driver {
-    /// Pins one pool on this ring. Local reads and writes can use any part of a slot.
-    /// Movable files, vectored I/O and other rings still use ordinary buffers.
-    /// A driver that polls ([`FileWait::Polled`](super::FileWait::Polled)) pins the pool only for the
-    /// transfers that end with a poll.
+    /// Makes a pool of buffers for the files of this driver. On io_uring, the kernel keeps the memory of up to
+    /// 8 pools pinned, so each [`read_at`](Self::read_at) and [`write_at`](Self::write_at) of a part of one slot
+    /// costs less. When it refuses, for example at the locked-memory limit (`RLIMIT_MEMLOCK`), and on each other
+    /// backend, the pool is an ordinary one. [`Report::pinned_bytes`](super::Report::pinned_bytes) tells which.
+    ///
+    /// The budget pays for whole pages. It gets them back after the pool and each slot drop, at the next turn.
     ///
     /// # Errors
     ///
-    /// Returns the pool with [`Reason::Full`] if a pool already occupies the ring,
-    /// [`Reason::Unsupported`] on epoll, or [`Reason::Register`] if Linux refuses the pin.
-    #[cfg(linux_kernel)]
-    pub fn register_file_pool(
-        &mut self,
-        pool: super::FilePool,
-    ) -> Result<crate::buffer::Pool, Refused<super::FilePool>> {
-        let Some(ring) = self.file_ring() else {
-            return Refused::err(Reason::Unsupported, pool);
-        };
-        if ring.fixed.is_some() {
-            return Refused::err(Reason::Full, pool);
+    /// As for [`LocalPool::new`].
+    pub fn file_pool(&mut self, budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<LocalPool, PoolError> {
+        #[cfg(linux_kernel)]
+        let waker = self.waker.clone();
+        #[cfg(linux_kernel)]
+        if let Some(ring) = self.file_ring() {
+            return ring.file_pool(budget, slots, slot, waker);
         }
-        ring.register_pool(pool)
-            .map_err(|value| Refused::new(Reason::Register, value))
-    }
-
-    /// Unpins the pool before teardown. Each live slot stays usable for ordinary I/O.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ResourceBusy` while operations run, `Unsupported` on epoll or the kernel error.
-    /// A refusal keeps the registration.
-    #[cfg(linux_kernel)]
-    pub fn unregister_file_pool(&mut self) -> io::Result<()> {
-        if self.busy() {
-            return Err(io::ErrorKind::ResourceBusy.into());
-        }
-        self.file_ring().ok_or(io::ErrorKind::Unsupported)?.unregister_pool()
+        LocalPool::new(budget, slots, slot)
     }
 
     /// Gives the driver the blocking service of `submitter`, for the operations that the kernel
@@ -1968,15 +1952,16 @@ impl Driver {
         }))
     }
 
-    /// Poll new jobs on their first turn. After a wake, check all pending replies.
+    /// Poll new jobs on their first turn. After a wake, check all pending replies, and the file pools.
     #[inline(always)]
     pub(super) fn poll_jobs(&mut self) {
-        if self.jobs.is_empty() {
-            return;
-        }
         // Acquire the replies before looking. A later wake sets the flag again.
-        if self.shared.jobs_woken.swap(false, Ordering::Acquire) {
+        if self.shared.jobs_woken.load(Ordering::Relaxed) && self.shared.jobs_woken.swap(false, Ordering::Acquire) {
             self.armed_jobs = 0;
+            #[cfg(linux_kernel)]
+            if let Some(ring) = self.file_ring() {
+                ring.unpin_dropped();
+            }
         }
         if self.armed_jobs < self.jobs.len() {
             self.poll_each_job(self.armed_jobs);
@@ -2231,7 +2216,7 @@ impl Driver {
         let sqe = sqe.file_slot(fd, place);
         #[cfg(linux_kernel)]
         let sqe = match (file, self.queue.as_ring()) {
-            (Target::Resource(..), Some(ring)) => sqe.file_buffer(ring.file_region()),
+            (Target::Resource(..), Some(ring)) => sqe.file_buffer(ring),
             _ => sqe,
         };
         // SAFETY: the entry names only the loan, the lease, the regions, the buffers, the paths,
@@ -2262,7 +2247,7 @@ impl Driver {
     #[inline(never)]
     fn push_polled(&mut self, id: OpId, sqe: Sqe) {
         let ring = &mut self.resources.polled.as_mut().expect("the driver polls").ring;
-        let sqe = sqe.file_buffer(ring.file_region()).with_user_data(id.user_data());
+        let sqe = sqe.file_buffer(ring).with_user_data(id.user_data());
         // SAFETY: as in `start_file`.
         unsafe { ring.push(sqe) }.expect("the polled ring has room for the entry");
     }

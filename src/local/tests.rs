@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::assert_matches;
 use core::cell::{Cell, RefCell};
 #[cfg(unix)]
@@ -32,7 +33,7 @@ use std::process::{Command, Stdio};
 
 #[cfg(unix)]
 use super::{Child, PipeReader, PipeWriter, signal};
-use super::{Directory, File, IpcListener, IpcStream, TcpListener, TcpStream, UdpSocket, rename, unlink};
+use super::{Directory, File, IpcListener, IpcStream, TcpListener, TcpStream, UdpSocket, file, rename, report, unlink};
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::Budget;
 use crate::channel::oneshot;
@@ -1452,6 +1453,39 @@ fn the_close_of_a_file_returns_after_its_dropped_write_ends(backend: Backend) {
     );
 }
 
+/// A file pool works on each backend, and only a ring pins it. Its units come back when its last slot drops
+/// on another thread while the only task waits for them.
+fn a_file_pool_gives_its_units_back_after_its_last_slot_drops_on_another_thread(backend: Backend) {
+    let scratch = Scratch::new("pool");
+    let path = scratch.join("data");
+    fs::write(&path, b"hello").unwrap();
+    let budget = Budget::new(NonZeroU64::new(64 << 10).unwrap());
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let mut pool = file::pool(&budget, NonZeroU32::MIN, Layout::new::<[u8; 4096]>()).unwrap();
+            assert_eq!(report().unwrap().pinned_bytes() > 0, backend == Backend::IoUring);
+            let file = File::open(&path, OpenOptions::new().read(true))
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let (read, data) = file.read_at(pool.acquire().unwrap(), 0).unwrap().await.unwrap();
+            assert_eq!((read.unwrap(), data.bytes()), (5, &b"hello"[..]));
+            drop(pool);
+            let last = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                drop(data);
+            });
+            drop(budget.acquire(budget.bound()).await.unwrap());
+            last.join().unwrap();
+        })
+        .unwrap();
+}
+
 /// An IPC listener and its streams run each operation with no driver argument, and the peer has
 /// the user of the socket file, or on Windows the process of the client of the pipe. The close of a
 /// stream cancels a receive that waits in the kernel and returns after its terminal event: the
@@ -1748,6 +1782,7 @@ backends! {
     a_listener_that_drops_in_a_turn_of_its_driver_closes_in_a_later_turn,
     a_socket_that_a_thread_local_value_keeps_drops_at_the_exit_of_the_thread,
     a_file_and_a_directory_run_their_operations_with_no_driver_argument,
+    a_file_pool_gives_its_units_back_after_its_last_slot_drops_on_another_thread,
     the_close_of_a_file_returns_after_its_dropped_write_ends,
     an_ipc_stream_carries_bytes_and_its_close_cancels_a_waiting_receive,
     a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream,

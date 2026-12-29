@@ -77,7 +77,6 @@ pub(super) const IORING_ENTER_ABS_TIMER: u32 = 1 << 5;
 pub(super) const IORING_OFF_SQ_RING: i64 = 0;
 pub(super) const IORING_OFF_SQES: i64 = 0x1000_0000;
 
-pub(super) const IORING_REGISTER_BUFFERS: u32 = 0;
 pub(super) const IORING_UNREGISTER_BUFFERS: u32 = 1;
 /// `IORING_UNREGISTER_FILES`: the end of the file table, which drops its references of the files.
 pub(super) const IORING_UNREGISTER_FILES: u32 = 3;
@@ -85,6 +84,10 @@ pub(super) const IORING_UNREGISTER_FILES: u32 = 3;
 pub(super) const IORING_REGISTER_FILES_UPDATE: u32 = 6;
 /// `IORING_REGISTER_FILES2` (Linux 5.13): a file table from an `io_uring_rsrc_register`.
 pub(super) const IORING_REGISTER_FILES2: u32 = 13;
+/// `IORING_REGISTER_BUFFERS2` (Linux 5.13): a buffer table from an `io_uring_rsrc_register`.
+pub(super) const IORING_REGISTER_BUFFERS2: u32 = 15;
+/// `IORING_REGISTER_BUFFERS_UPDATE` (Linux 5.13): new regions for places of the buffer table.
+pub(super) const IORING_REGISTER_BUFFERS_UPDATE: u32 = 16;
 /// `IORING_RSRC_REGISTER_SPARSE` (Linux 5.19): each place of the table starts empty.
 pub(super) const IORING_RSRC_REGISTER_SPARSE: u32 = 1;
 pub(super) const IORING_REGISTER_EVENTFD: u32 = 4;
@@ -328,7 +331,7 @@ const _: () = {
     assert!(offset_of!(NvmeCommand, timeout_ms) == 64);
 };
 
-/// `struct io_uring_rsrc_register`, the argument of `IORING_REGISTER_FILES2`.
+/// `struct io_uring_rsrc_register`, the argument of `IORING_REGISTER_FILES2` and `IORING_REGISTER_BUFFERS2`.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub(super) struct RsrcRegister {
@@ -347,6 +350,19 @@ pub(super) struct RsrcUpdate {
     pub(super) offset: u32,
     pub(super) resv: u32,
     pub(super) data: u64,
+}
+
+/// `struct io_uring_rsrc_update2`, the argument of `IORING_REGISTER_BUFFERS_UPDATE`: the first place, and
+/// the address and the count of the regions for it and the places after it.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub(super) struct RsrcUpdate2 {
+    pub(super) offset: u32,
+    pub(super) resv: u32,
+    pub(super) data: u64,
+    pub(super) tags: u64,
+    pub(super) nr: u32,
+    pub(super) resv2: u32,
 }
 
 /// `struct io_uring_cqe`, 16 bytes: a ring without `IORING_SETUP_CQE32`.
@@ -483,4 +499,6 @@ const _: () = {
     assert!(size_of::<BufReg>() == 40);
     assert!(offset_of!(BufReg, bgid) == 12);
     assert!(offset_of!(BufReg, flags) == 14);
+    assert!(size_of::<RsrcUpdate2>() == 32);
+    assert!(offset_of!(RsrcUpdate2, nr) == 24);
 };

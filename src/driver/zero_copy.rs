@@ -70,18 +70,16 @@ pub(super) fn epoll_features() -> super::Features {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Form {
     Plain,
-    Registered,
+    /// The bytes are in the pinned pool at this place.
+    Registered(u8),
     Message,
     EmptyDatagram,
 }
 
 impl Form {
     pub(super) fn scalar(bytes: &[u8], ring: Option<&Ring>) -> Self {
-        if ring.is_some_and(|ring| ring.registered(bytes.as_ptr().addr() as u64, bytes.len() as u64)) {
-            Self::Registered
-        } else {
-            Self::Plain
-        }
+        ring.and_then(|ring| ring.pinned(bytes.as_ptr().addr() as u64, bytes.len() as u64))
+            .map_or(Self::Plain, Self::Registered)
     }
 
     fn datagram(datagram: &Datagram, ring: Option<&Ring>) -> Self {
@@ -136,10 +134,9 @@ impl Form {
 
     fn bytes(self, fd: i32, bytes: &[u8]) -> Sqe {
         let entry = Sqe::send_zc(fd, bytes.as_ptr(), u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-        if self == Self::Registered {
-            entry.fixed_send()
-        } else {
-            entry
+        match self {
+            Self::Registered(place) => entry.fixed_send(place),
+            _ => entry,
         }
     }
 }

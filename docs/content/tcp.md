@@ -203,7 +203,7 @@ The table compares host CPU time per byte for one TCP flow between two hosts on 
 Each ratio divides the cost of `send` by the cost of zero-copy. Values above 1 favor zero-copy.
 The ranges cover ARM64 and x86_64.
 
-| Bytes of one send | Ordinary buffer | Buffer of the registered pool |
+| Bytes of one send | Ordinary buffer | Buffer of a pinned [pool](files.md#buffers-for-files) |
 | ---: | --- | --- |
 | 8,192 or less | 0.6 to 0.8: a loss | 0.7 to 0.9: a loss |
 | 16,384 to 24,576 | 0.9 to 1.1: no clear change | 1.0 to 1.4: no certain gain on x64 |
@@ -319,14 +319,14 @@ A close cancels any send that still runs.
 
 On io_uring, set `zero_copy_bytes_min: NonZeroUsize::new(65_536)` in the `SendLimits` of a stream that sends large regions. Its queue then selects [zero-copy sends](#request-a-zero-copy-send).
 The setting also applies if the driver falls back to [epoll](epoll.md#zero-copy-sends). Measure your workload before you enable it there.
-The queue counts bytes in one kernel send. A single large region goes alone and can use a registered buffer.
+The queue counts bytes in one kernel send. A single large region goes alone and can use a pinned buffer.
 Small regions already waiting can reach the threshold together. An idle queue sends immediately without waiting for more regions.
 
 The send result advances `accepted` and permits the next send. The driver keeps each accepted region until its release notice.
 After a partial send, the unsent suffix goes first.
 
 Between two hosts on Linux 7.0, an io_uring sender that admitted regions of 65,536 bytes used 1.8 times
-less CPU for each byte on ARM64, and 3.5 times less from the registered pool. On x64 the estimate
+less CPU for each byte on ARM64, and 3.5 times less from a pinned pool. On x64 the estimate
 was 1.5 to 1.6 times, and the measurement proved only that the setting is no loss there.
 
 `Accepted::zero_copy_bytes` counts the bytes that the kernel released with no copy. `Accepted::copied_bytes` counts the bytes

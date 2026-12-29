@@ -4,35 +4,29 @@
 //! file run at one time, and each borrows the file. A close waits until each operation of the file
 //! ends, also each one whose future dropped, and a drop of the file starts the same close.
 
+use core::alloc::Layout;
+use core::num::NonZeroU32;
 use std::io;
 use std::path::Path;
 
 use super::{Homed, Operation, submit};
-use crate::buffer::{Backing, Lease};
+use crate::buffer::{Backing, Lease, LocalPool, PoolError};
+use crate::capacity::Budget;
 use crate::driver::{
     self, Alignment, Buffers, Cleanup, Driver, Length, OpenOptions, Reason, Refused, Regions, Shared, SyncMode,
     WriteMode,
 };
 use crate::sync::Arc;
 
-/// Registers the pool on this thread as [`Driver::register_file_pool`] does.
+/// Makes a pool of buffers for the files of this thread, as [`Driver::file_pool`] does. With no driver on
+/// this thread, the pool is an ordinary one.
 ///
 /// # Errors
 ///
-/// As for the driver, plus [`driver::Reason::NoDriver`] when this thread has no driver.
-#[cfg(linux_kernel)]
-pub fn register_pool(pool: driver::FilePool) -> Result<crate::buffer::Pool, Refused<driver::FilePool>> {
-    super::submit_any(pool, Driver::register_file_pool)
-}
-
-/// Unpins the file pool of this thread. Each live slot stays usable.
-///
-/// # Errors
-///
-/// As for [`Driver::unregister_file_pool`], plus `NotFound` when this thread has no driver.
-#[cfg(linux_kernel)]
-pub fn unregister_pool() -> io::Result<()> {
-    super::call(Driver::unregister_file_pool)
+/// As for [`LocalPool::new`].
+pub fn pool(budget: &Budget, slots: NonZeroU32, slot: Layout) -> Result<LocalPool, PoolError> {
+    super::with_driver((), |driver, ()| driver.file_pool(budget, slots, slot))
+        .unwrap_or_else(|()| LocalPool::new(budget, slots, slot))
 }
 
 /// A file whose home is the driver of the owner of this thread.

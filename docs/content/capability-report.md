@@ -1,7 +1,7 @@
 # Capability report
 
 `Driver::report()` gives a snapshot of the selected backend, kernel features, operation routes and worker settings.
-Read the report again after you register incremental buffers or first use the wake descriptor.
+Read the report again after you register incremental buffers, make a [pool for files](files.md#buffers-for-files) or first use the wake descriptor.
 
 ## Read the report
 
@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Resolved | `incremental_streams()` | Whether the driver registered a separate [incremental stream pool](driver-only.md#use-incremental-stream-buffers). These receives use `Shot::Single`. |
 | Resolved | `datagram_receives()` | [Selected UDP receives](udp.md#select-a-buffer-on-arrival) on driver and local sockets. The default is `Shot::Single`. Only io_uring supports `Shot::Multi`. Movable sockets always use single receives. |
 | Applied | `files()` | `Files::Registered` if the driver registered its [file table](driver-only.md#registered-files). Otherwise, `Files::Plain`. |
+| Applied | `pinned_bytes()` | The bytes of the [pools for files](files.md#buffers-for-files) that the kernel keeps pinned now. Zero on each backend other than io_uring. |
 | Applied | `helper_threads()` | One for a driver of your own with `FileWait::PolledOn` ([polled I/O](files.md#polled-io)). Otherwise, zero. A call on `Route::BlockingService` uses a thread from your service. |
 | Applied | `rearms_wake()` | Whether the driver registers its [wake descriptor](driver-only.md#drive-it-from-another-reactor) again after a wake. False before the first `as_fd()` call. |
 

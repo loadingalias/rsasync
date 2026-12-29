@@ -18,10 +18,6 @@ mod buffers;
 mod fixed;
 pub(crate) mod sys;
 
-#[cfg(linux_kernel)]
-pub use fixed::FilePool;
-#[cfg(linux_kernel)]
-pub(crate) use fixed::Pages as FilePages;
 // Two attributes each, so that Clippy sees the test modules (`allow-unwrap-in-tests`).
 #[cfg(all(test, not(loom)))]
 #[cfg(linux_kernel)]
@@ -30,6 +26,8 @@ mod table_tests;
 #[cfg(all(linux_kernel, not(loom)))]
 pub(crate) mod tests;
 
+#[cfg(linux_kernel)]
+use alloc::vec::Vec;
 #[cfg(linux_kernel)]
 use core::{
     ffi::{c_long, c_void},
@@ -465,11 +463,14 @@ impl Sqe {
         self
     }
 
-    /// The ring registers one iovec, at index zero.
+    /// The send of bytes of the pinned pool at `place`.
     #[cfg(linux_kernel)]
-    pub(crate) fn fixed_send(mut self) -> Self {
-        self.ioprio |= sys::IORING_RECVSEND_FIXED_BUF;
-        self
+    pub(crate) fn fixed_send(self, place: u8) -> Self {
+        Self {
+            ioprio: self.ioprio | sys::IORING_RECVSEND_FIXED_BUF,
+            buf_index: place.into(),
+            ..self
+        }
     }
 
     /// A send of the message `message` on the socket `fd` (`IORING_OP_SENDMSG`): the regions that
@@ -760,8 +761,9 @@ pub(crate) struct Ring {
     sqes: Mapping,
     fd: OwnedFd,
     entries: Entries,
-    /// The file pool of this ring. Drop its share after the descriptor.
-    pub(crate) fixed: Option<crate::sync::Arc<FilePages>>,
+    /// The pools that the kernel pins, at their places in its buffer table: empty before the first pool.
+    /// They drop after the descriptor.
+    pools: Vec<Option<crate::sync::Arc<fixed::Pages>>>,
     /// `IORING_FEAT_*` of the kernel.
     features: u32,
     sq_mask: u32,
@@ -868,7 +870,7 @@ impl Ring {
             sqes,
             fd,
             entries,
-            fixed: None,
+            pools: Vec::new(),
             features: params.features,
             sq_mask: params.sq_entries.wrapping_sub(1),
             sq_entries: params.sq_entries,
@@ -942,12 +944,17 @@ impl Ring {
             "a narrow entry has no room for a command"
         );
         let index = 2 * (self.sq_pushed & self.sq_mask) as usize;
-        let fixed = self.registered(command.addr, u64::from(command.data_len));
+        let pinned = self.pinned(command.addr, u64::from(command.data_len));
         let entry = Sqe {
             opcode: sys::IORING_OP_URING_CMD,
             fd,
             off: sys::NVME_URING_CMD_IO,
-            rw_flags: if fixed { sys::IORING_URING_CMD_FIXED } else { 0 },
+            rw_flags: if pinned.is_some() {
+                sys::IORING_URING_CMD_FIXED
+            } else {
+                0
+            },
+            buf_index: pinned.map_or(0, u16::from),
             user_data,
             ..Sqe::default()
         };
@@ -1170,7 +1177,7 @@ impl Ring {
     /// keeps no table, and the error is `Unsupported`. [`update_file`] fills a place. Call it on a
     /// ring with no entry or completion.
     pub(crate) fn register_files(&mut self, places: u32) -> io::Result<()> {
-        self.register_file_table(places.max(2))?;
+        self.register_table(sys::IORING_REGISTER_FILES2, places.max(2))?;
         let probed = self.frees_at_removal();
         if !matches!(probed, Ok(true)) {
             // No operation runs on the table, so its end waits for none.
@@ -1216,10 +1223,10 @@ impl Ring {
         Ok(freed)
     }
 
-    /// Registers a file table of `places` empty places (`IORING_REGISTER_FILES2` with
-    /// `IORING_RSRC_REGISTER_SPARSE`, Linux 5.19).
+    /// Registers a table of `places` empty places for the files or the buffers of `opcode`
+    /// (`IORING_RSRC_REGISTER_SPARSE`, Linux 5.19).
     #[expect(unsafe_code, reason = "the kernel reads the structure of the registration")]
-    fn register_file_table(&self, places: u32) -> io::Result<()> {
+    fn register_table(&self, opcode: u32, places: u32) -> io::Result<()> {
         let mut table = sys::RsrcRegister {
             nr: places,
             flags: sys::IORING_RSRC_REGISTER_SPARSE,
@@ -1227,8 +1234,8 @@ impl Ring {
         };
         let size = u32::try_from(size_of::<sys::RsrcRegister>()).unwrap_or(u32::MAX);
         // SAFETY: `table` is one `io_uring_rsrc_register`, valid for reads during the call, and the
-        // call takes its size as `nr_args`. A sparse table reads no array of descriptors.
-        unsafe { register(self.fd(), sys::IORING_REGISTER_FILES2, (&raw mut table).cast(), size) }.map(drop)
+        // call takes its size as `nr_args`. A sparse table reads no array.
+        unsafe { register(self.fd(), opcode, (&raw mut table).cast(), size) }.map(drop)
     }
 
     /// Ends the file table of `register_files` (`IORING_UNREGISTER_FILES`): the table drops its

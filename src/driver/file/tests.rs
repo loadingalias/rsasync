@@ -24,6 +24,8 @@ use super::super::tests::{Log, drive, hold, note, numbered, posted, recorded, ta
 use super::super::{Call, Config, Delivery, Driver, Reason, Route};
 use super::{Buffers, Cache, File, Incomplete, Length, OpenOptions, SyncMode, WriteMode};
 use crate::blocking::{self, Service};
+#[cfg(linux_kernel)]
+use crate::buffer::LocalPool;
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::Budget;
 use crate::driver::Regions;
@@ -175,14 +177,14 @@ fn file_data_uses_its_registered_slot_and_a_refused_registration_keeps_the_descr
     assert_eq!(fs::read(&path).unwrap(), b"plain");
 }
 
+/// A pool of `slots` pages that the kernel pins.
 #[cfg(linux_kernel)]
-fn file_pool(budget: &Budget, slots: u32) -> crate::driver::FilePool {
-    crate::driver::FilePool::new(
-        budget,
-        NonZeroU32::new(slots).unwrap(),
-        Layout::from_size_align(4096, 4096).unwrap(),
-    )
-    .unwrap()
+fn pinned_pool(driver: &mut Driver, budget: &Budget, slots: u32) -> LocalPool {
+    let before = driver.report().pinned_bytes();
+    let slot = Layout::from_size_align(4096, 4096).unwrap();
+    let pool = driver.file_pool(budget, NonZeroU32::new(slots).unwrap(), slot).unwrap();
+    assert_eq!(driver.report().pinned_bytes(), before + slots as usize * 4096);
+    pool
 }
 
 /// A view can start partway into a slot. A dropped write keeps the only slot until delivery.
@@ -206,7 +208,7 @@ fn a_registered_file_slot_returns_only_after_its_dropped_write_completes() {
         let mut driver = driver(Config::new().files(files).delivery(Delivery::Controlled));
         let file = open(&mut driver, &scratch.join("data"), writable().truncate(true));
         let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-        let mut pool = driver.register_file_pool(file_pool(&budget, 1)).unwrap();
+        let mut pool = pinned_pool(&mut driver, &budget, 1);
         let log = Log::default();
         let mut loan = WriteLoan::new(pool.acquire().unwrap());
         loan.fill_from(b"-data");
@@ -219,10 +221,6 @@ fn a_registered_file_slot_returns_only_after_its_dropped_write_completes() {
             .unwrap();
         let id = hold(&mut driver, &write);
         drop(write);
-        assert_eq!(
-            driver.unregister_file_pool().unwrap_err().kind(),
-            io::ErrorKind::ResourceBusy
-        );
         assert_eq!(posted(&mut driver, id).unwrap(), 4);
         let before_delivery = pool.acquire();
         note(&log, "completed");
@@ -237,39 +235,52 @@ fn a_registered_file_slot_returns_only_after_its_dropped_write_completes() {
         assert_eq!(count.unwrap(), 4);
         assert_eq!(slot.bytes(), b"+data");
         drop(pool);
-        driver.unregister_file_pool().unwrap();
+        driver.turn().unwrap();
         assert!(budget.bound() - budget.available() >= 4096);
         assert_eq!(slot.bytes(), b"+data");
         drop(slot);
-        assert_eq!(budget.available(), budget.bound());
+        driver.turn().unwrap();
+        assert_eq!(
+            (budget.available(), driver.report().pinned_bytes()),
+            (budget.bound(), 0)
+        );
     }
 }
 
-/// Take away the kernel registration after submission preparation. Only the two entries that
-/// use its index must fail. A slot of the refused pool still works on this ring.
+/// Each pinned pool has its own place in the table of the kernel, also after an earlier pool left it. One pool
+/// more is an ordinary one: when the table ends before the submission, only the entries that name it fail.
 #[cfg(linux_kernel)]
 #[test]
-fn only_the_home_pool_needs_the_kernel_registration_for_file_reads_and_writes() {
+fn each_pinned_pool_moves_its_own_bytes_and_one_pool_more_is_ordinary() {
     // Linux io_uring reports EFAULT for an index with no registered buffer.
     const EFAULT: i32 = 14;
-    let scratch = Scratch::new("file-pool-refusal");
+    let scratch = Scratch::new("file-pools");
     let mut driver = driver(Config::new());
     let file = open(&mut driver, &scratch.join("data"), writable());
     write(&mut driver, &file, b"plain", 0);
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let mut pool = driver.register_file_pool(file_pool(&budget, 2)).unwrap();
-    let refused = driver.register_file_pool(file_pool(&budget, 1)).unwrap_err();
-    assert_eq!(refused.reason(), Reason::Full);
-    let mut plain = refused.into_inner().into_plain();
+    let mut pools = Vec::from_iter((0..8).map(|_| pinned_pool(&mut driver, &budget, 2)));
+    drop(pools.remove(3));
+    driver.turn().unwrap();
+    pools.push(pinned_pool(&mut driver, &budget, 2));
+    let mut ordinary = driver
+        .file_pool(&budget, NonZeroU32::MIN, Layout::new::<[u8; 4096]>())
+        .unwrap();
+    assert_eq!(driver.report().pinned_bytes(), 8 * 2 * 4096);
+    for pool in &mut pools {
+        let read = driver.read_at(&file, pool.acquire().unwrap(), 0).unwrap();
+        let (count, slot) = drive(&mut driver, read).unwrap();
+        assert_eq!((count.unwrap(), slot.bytes()), (5, &b"plain"[..]));
+    }
 
-    let mut loan = WriteLoan::new(pool.acquire().unwrap());
+    let mut loan = WriteLoan::new(pools[7].acquire().unwrap());
     loan.fill_from(b"wrong");
     let write = driver
         .write_at(&file, Lease::from(loan.into_inner()), 0, WriteMode::Plain)
         .unwrap();
-    let read = driver.read_at(&file, pool.acquire().unwrap(), 0).unwrap();
-    let other = driver.read_at(&file, plain.acquire().unwrap(), 0).unwrap();
-    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    let read = driver.read_at(&file, pools[7].acquire().unwrap(), 0).unwrap();
+    let other = driver.read_at(&file, ordinary.acquire().unwrap(), 0).unwrap();
+    driver.queue.ring().unwrap().unpin_all().unwrap();
     assert_eq!(
         drive(&mut driver, write).unwrap().0.unwrap_err().raw_os_error(),
         Some(EFAULT)
@@ -279,8 +290,7 @@ fn only_the_home_pool_needs_the_kernel_registration_for_file_reads_and_writes() 
         Some(EFAULT)
     );
     let (count, slot) = drive(&mut driver, other).unwrap();
-    assert_eq!(count.unwrap(), 5);
-    assert_eq!(slot.bytes(), b"plain");
+    assert_eq!((count.unwrap(), slot.bytes()), (5, &b"plain"[..]));
 }
 
 /// A read gives the exact count of the bytes that it put in, fewer at the end of the file and 0
@@ -1339,8 +1349,13 @@ fn polled_transfers(path: &Path, polling: fn(Device) -> Polling) {
         let options = writable().read(true).cache(Cache::Direct);
         let file = open(&mut driver, path, options);
         let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-        let mut pool = driver.register_file_pool(file_pool(&budget, 3)).unwrap();
-        let mut plain = file_pool(&budget, 2).into_plain();
+        let mut pool = pinned_pool(&mut driver, &budget, 3);
+        let mut plain = Pool::new(
+            &budget,
+            NonZeroU32::new(2).unwrap(),
+            Layout::from_size_align(4096, 4096).unwrap(),
+        )
+        .unwrap();
         let block = |mut loan: WriteLoan<Backing>, start| {
             loan.fill_from(&numbered(start, 4096));
             Lease::from(loan.into_inner())
@@ -1428,7 +1443,7 @@ fn an_abandoned_polled_read_keeps_its_buffer_until_its_completion() {
         for forgotten in [false, true] {
             let mut driver = driver(Config::new().file_wait(mode).delivery(Delivery::Controlled));
             let file = open(&mut driver, &polled_device(), options);
-            let mut pool = driver.register_file_pool(file_pool(&budget, 1)).unwrap();
+            let mut pool = pinned_pool(&mut driver, &budget, 1);
             let read = driver.read_at(&file, pool.acquire().unwrap(), 0).unwrap();
             let id = hold(&mut driver, &read);
             if forgotten {
@@ -1447,7 +1462,7 @@ fn an_abandoned_polled_read_keeps_its_buffer_until_its_completion() {
         }
         let mut driver = driver(Config::new().file_wait(mode));
         let file = open(&mut driver, &polled_device(), options);
-        let mut pool = driver.register_file_pool(file_pool(&budget, 2)).unwrap();
+        let mut pool = pinned_pool(&mut driver, &budget, 2);
         for offset in [0, 4096] {
             mem::forget(driver.read_at(&file, pool.acquire().unwrap(), offset).unwrap());
         }

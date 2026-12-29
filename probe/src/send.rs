@@ -242,19 +242,17 @@ impl Flight {
     }
 }
 
-/// The pages of the sender: slots of one pool of the driver on Linux, registered for
-/// [`Mode::Registered`].
+/// The pages of the sender: slots of one pool, which the kernel pins for [`Mode::Registered`].
 #[cfg(target_os = "linux")]
 fn pages(mode: Mode, budget: &rsasync::capacity::Budget) -> Result<Vec<Lease>> {
     use core::num::NonZeroU32;
 
     let layout = core::alloc::Layout::from_size_align(PAGE, 4096)?;
     let slots = NonZeroU32::new(u32::try_from(PAGES)?).ok_or("no page")?;
-    let pool = rsasync::driver::FilePool::new(budget, slots, layout)?;
     let mut pool = if mode == Mode::Registered {
-        rsasync::local::file::register_pool(pool)?
+        rsasync::local::file::pool(budget, slots, layout)?
     } else {
-        pool.into_plain()
+        rsasync::buffer::LocalPool::new(budget, slots, layout)?
     };
     let contents = vec![0x5a; PAGE];
     (0..PAGES)
@@ -503,12 +501,6 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
             datagrams(&plan, &pages, &mut meter).await?;
         }
         drop(pages);
-        // A region of the queue can still wait for its release, and its pool is busy until then.
-        // The shutdown then ends the pool.
-        #[cfg(target_os = "linux")]
-        if plan.mode == Mode::Registered && !plan.queue {
-            rsasync::local::file::unregister_pool()?;
-        }
         Ok::<_, Box<dyn core::error::Error>>((plan, meter.record))
     })??;
     // The shutdown waits one grace period for the releases of the queue. A drop of the runtime

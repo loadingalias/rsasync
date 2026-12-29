@@ -23,10 +23,6 @@ use crate::uring::{BufferRing, Cqe, Group, Sqe, sys};
 
 /// The queues of the backend of a driver.
 #[derive(Debug)]
-#[cfg_attr(
-    linux_kernel,
-    expect(clippy::large_enum_variant, reason = "each driver has one queue")
-)]
 pub(crate) enum Queue {
     #[cfg(linux_kernel)]
     Ring(Ring),

@@ -761,6 +761,11 @@ pub fn signal(
     with_driver((), |driver, ()| driver.signal(signal, escalation)).unwrap_or(Err(driver::SignalError::NoDriver))
 }
 
+/// What the driver of this thread runs with now ([`Driver::report`]), or `None` when this thread has none.
+pub fn report() -> Option<driver::Report> {
+    with_driver((), |driver, ()| driver.report()).ok()
+}
+
 /// Calls `f` with the driver of the owner of this thread and `value`. With no driver, it refuses
 /// with [`Reason::NoDriver`] and gives `value` back.
 /// Each operation that `f` starts has its consumer at the home: a type of this module.

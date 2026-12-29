@@ -24,9 +24,9 @@ mod measure {
     use core::num::{NonZeroU32, NonZeroU64};
     use std::time::Instant;
 
-    use rsasync::buffer::{Lease, Pool, WriteLoan};
+    use rsasync::buffer::{Lease, LocalPool, WriteLoan};
     use rsasync::capacity::Budget;
-    use rsasync::driver::{Backend, Config, Datagram, Feature, FilePool, SendUsage, UdpOptions};
+    use rsasync::driver::{Backend, Config, Datagram, Feature, SendUsage, UdpOptions};
     use rsasync::local::{UdpSocket, file};
     use rsasync::runtime::Runtime;
 
@@ -44,7 +44,7 @@ mod measure {
         Registered,
     }
 
-    fn leases(mut pool: Pool) -> Result<Vec<Lease>> {
+    fn leases(mut pool: LocalPool) -> Result<Vec<Lease>> {
         let contents = vec![0x5a; SLOT];
         (0..SLOTS)
             .map(|_| {
@@ -97,9 +97,9 @@ mod measure {
                 let mut socket = UdpSocket::bind(([192, 0, 2, 1], 0).into(), UdpOptions::default())?.await??;
                 let budget = Budget::new(NonZeroU64::new(4 << 20).expect("nonzero pool budget"));
                 let layout = Layout::from_size_align(SLOT, 4096)?;
-                let pool = || FilePool::new(&budget, NonZeroU32::new(SLOTS).expect("nonzero slots"), layout);
-                let plain = leases(pool()?.into_plain())?;
-                let registered = leases(file::register_pool(pool()?)?)?;
+                let slots = NonZeroU32::new(SLOTS).expect("nonzero slots");
+                let plain = leases(LocalPool::new(&budget, slots, layout)?)?;
+                let registered = leases(file::pool(&budget, slots, layout)?)?;
                 let pages = |mode| match mode {
                     P => &plain,
                     O | R => &registered,
@@ -117,9 +117,7 @@ mod measure {
                     }
                 }
                 socket.close()?.await?;
-                file::unregister_pool()?;
                 drop((plain, registered));
-                assert_eq!(budget.available(), budget.bound());
                 for (bytes, mode, ns, copies) in rows {
                     println!("udp_send {bytes} {mode:?} {SENDS} {ns} {copies}");
                 }

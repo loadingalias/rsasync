@@ -743,8 +743,8 @@ It also checks capacity, ownership of the registration and the absence of loans 
 | `Result` | `completed` moves the payload to the release slot. It keeps the loan if the completion promises a notice, even after an error. Otherwise `released` gives the payload to the release future immediately. |
 | `Notice(g)` | `Table::take_notice` matches the generation. `notified` ends its loan. The release future takes the payload, and a dropped future drops it. |
 | `Stop`, `Reset` | Stop admission, then reset a stream with outstanding notices after the last send result. A reset releases no charge. |
-| `Retire` | After the last loan, `Driver::teardown` can call `Ring::unregister_pool`. This step models a successful removal. |
-| `Drop`, `LastWake` | If removal fails or the driver skips it, `Home::fixed` keeps the charge through the last duplicate descriptor. A busy drop leaves the live loans intact. |
+| `Retire` | After the last loan, `Driver::teardown` calls `Ring::unpin_all`. When each owner of a pool dropped, a turn calls `Ring::unpin_dropped` earlier, and no loan can then exist. This step models a successful removal. |
+| `Drop`, `LastWake` | If removal fails or the driver skips it, the `Pages` of the pool keep the charge until the ring closes. A busy drop leaves the live loans intact. |
 
 Each step represents one decision at the home. No other turn can see part of that decision.
 The model starts after registration. It omits other pool users, which can extend the mapping lifetime.

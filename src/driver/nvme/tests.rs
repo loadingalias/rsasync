@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 
 use super::super::tests::{Log, drive, driver, hold, note, numbered, posted, recorded, taken};
-use super::super::{Config, Delivery, Driver, Feature, FilePool, FileWait, Reason, WriteMode, sys};
+use super::super::{Config, Delivery, Driver, Feature, FileWait, Reason, WriteMode, sys};
 use super::{Namespace, Status};
 use crate::buffer::{Backing, Buffer as _, Lease};
 use crate::capacity::Budget;
@@ -90,8 +90,10 @@ fn a_command_moves_exactly_the_blocks_that_it_names() {
         let mut buffer = Vec::with_capacity(4 + len);
         buffer.extend(b"kept");
         let slot = Layout::from_size_align(len, 4096).unwrap();
-        let pool = FilePool::new(&Budget::new(NonZeroU64::MAX), NonZeroU32::MIN, slot).unwrap();
-        let mut pool = driver.register_file_pool(pool).unwrap();
+        let mut pool = driver
+            .file_pool(&Budget::new(NonZeroU64::MAX), NonZeroU32::MIN, slot)
+            .unwrap();
+        assert!(driver.report().pinned_bytes() >= len);
         for buffer in [Backing::from(buffer), pool.acquire().unwrap()] {
             let kept = buffer.initialized();
             let read = driver.nvme_read(&namespace, buffer, FIRST).unwrap();

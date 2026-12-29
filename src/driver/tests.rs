@@ -2923,8 +2923,9 @@ fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
     let mut socket = udp(&mut driver, "[::1]:0", UdpOptions::default());
     let address = socket.local_addr();
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let pages = super::FilePool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(4096, 4096).unwrap()).unwrap();
-    let mut pool = driver.register_file_pool(pages).unwrap();
+    let mut pool = driver
+        .file_pool(&budget, NonZeroU32::MIN, Layout::new::<[u8; 4096]>())
+        .unwrap();
     let datagram = |slot| {
         let mut loan = WriteLoan::new(slot);
         loan.fill_from(b"-fixed");
@@ -2937,10 +2938,6 @@ fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
     assert_eq!(drive(&mut driver, send).unwrap().unwrap(), 1);
     driver.control().unwrap().hold(id).unwrap();
     assert_eq!(receive(&mut driver, &mut socket, 16).1, b"fixed");
-    assert_eq!(
-        driver.unregister_file_pool().unwrap_err().kind(),
-        ErrorKind::ResourceBusy
-    );
     assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
     driver.control().unwrap().deliver(id).unwrap();
     assert_eq!(drive(&mut driver, release).unwrap().0, super::SendUsage::Copied);
@@ -2948,7 +2945,7 @@ fn zero_copy_udp_keeps_a_registered_view_until_its_own_notice() {
     let (send, release) = driver
         .send_to_zero_copy(&mut socket, datagram(pool.acquire().unwrap()))
         .unwrap();
-    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    driver.queue.ring().unwrap().unpin_all().unwrap();
     const EFAULT: i32 = 14;
     assert_eq!(
         drive(&mut driver, send).unwrap().unwrap_err().raw_os_error(),
@@ -3137,8 +3134,9 @@ fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
     );
     let (mut stream, mut peer) = connected(&mut driver, "[::1]:0");
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let pages = super::FilePool::new(&budget, NonZeroU32::MIN, Layout::from_size_align(4096, 4096).unwrap()).unwrap();
-    let mut pool = driver.register_file_pool(pages).unwrap();
+    let mut pool = driver
+        .file_pool(&budget, NonZeroU32::MIN, Layout::new::<[u8; 4096]>())
+        .unwrap();
     let view = |slot| {
         let mut loan = WriteLoan::new(slot);
         loan.fill_from(b"-fixed");
@@ -3153,10 +3151,6 @@ fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
     let mut received = [0; 5];
     peer.read_exact(&mut received).unwrap();
     assert_eq!(&received, b"fixed");
-    assert_eq!(
-        driver.unregister_file_pool().unwrap_err().kind(),
-        ErrorKind::ResourceBusy
-    );
     assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
     driver.control().unwrap().deliver(id).unwrap();
     assert_eq!(drive(&mut driver, release).unwrap().0, super::SendUsage::Copied);
@@ -3164,7 +3158,7 @@ fn zero_copy_stream_keeps_a_registered_view_until_its_own_notice() {
     let (send, release) = driver
         .send_zero_copy(&mut stream, view(pool.acquire().unwrap()))
         .unwrap();
-    driver.queue.ring().unwrap().unregister_pool().unwrap();
+    driver.queue.ring().unwrap().unpin_all().unwrap();
     const EFAULT: i32 = 14;
     assert_eq!(
         drive(&mut driver, send).unwrap().unwrap_err().raw_os_error(),
@@ -3189,13 +3183,9 @@ fn a_reset_keeps_each_registered_slot_until_its_own_late_notice() {
     let mut driver = driver(config);
     let (mut stream, _peer) = connected(&mut driver, "127.0.0.1:0");
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let pages = super::FilePool::new(
-        &budget,
-        NonZeroU32::new(2).unwrap(),
-        Layout::from_size_align(4096, 4096).unwrap(),
-    )
-    .unwrap();
-    let mut pool = driver.register_file_pool(pages).unwrap();
+    let mut pool = driver
+        .file_pool(&budget, NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 4096]>())
+        .unwrap();
     let [(first, _), (second, address)] = [1, 2].map(|marker| {
         let mut page = WriteLoan::new(pool.acquire().unwrap());
         let address = page.as_mut_ptr();
@@ -3220,10 +3210,6 @@ fn a_reset_keeps_each_registered_slot_until_its_own_late_notice() {
     });
     let returned = pool.acquire().unwrap();
     assert_eq!(returned.as_ptr(), address.cast_const());
-    assert_eq!(
-        driver.unregister_file_pool().unwrap_err().kind(),
-        ErrorKind::ResourceBusy
-    );
     assert_eq!(pool.acquire().unwrap_err(), crate::buffer::PoolEmpty);
     driver.control().unwrap().deliver(first).unwrap();
     turn_until(&mut driver, "the first registered page", |driver| {

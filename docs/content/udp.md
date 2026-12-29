@@ -127,14 +127,14 @@ On `Reason::Operations`, collect or drop outstanding reports and turn the driver
 Never resend solely because the kernel reported a copy.
 
 On epoll, the driver uses `sendmsg`. An empty datagram still goes to the peer and gives `NoNotice`.
-On io_uring, a datagram without control messages uses `SEND_ZC`. A lease inside the [home ring's registered pool](files.md#registered-file-buffers)
-uses the registered index, including a view into a slot. ECN, source selection and segmentation use `SENDMSG_ZC` without that index.
+On io_uring, a datagram without control messages uses `SEND_ZC`. A lease of a pinned [pool for files](files.md#buffers-for-files) of the same driver,
+also a view into a slot, saves the pin of its pages. ECN, source selection and segmentation use `SENDMSG_ZC`, which always pins them.
 
 ### Measure before you opt in
 
 The [send benchmark](../../benches/udp_send.rs) timed one local send through buffer release on Linux `7.0.0-1021-aws`.
 An isolated dummy device counted 225,792 packets per host without drops or errors. It has no physical network or receiver.
-The table gives the median elapsed time for registered sends relative to ordinary sends across six orders.
+The table gives the median elapsed time for zero-copy sends from a pinned pool relative to ordinary sends across six orders.
 
 | UDP payload | x64 (c8i.xlarge) | ARM64 (c8g.xlarge) |
 | --- | ---: | ---: |

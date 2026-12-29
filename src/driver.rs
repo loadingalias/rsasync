@@ -170,8 +170,6 @@ use plan::{Ticket, Tickets};
 use queue::Queue;
 use sleep::Sleep;
 
-#[cfg(linux_kernel)]
-pub use crate::uring::FilePool;
 pub use capability::{Backend, Call, Durability, Feature, Features, Files, Report, Route, Shot};
 pub use control::{Control, ControlError, Delivery, OperationId};
 #[cfg(unix)]
@@ -1279,7 +1277,7 @@ pub enum Reason {
     /// ([`Driver::admit`]), and an admission while another send runs or waits.
     Busy,
     /// The region, the file range, or the record exceeds the room or offset range of the send queue.
-    /// See [`Driver::poll_room`]. For file buffers, the ring already has a registered pool.
+    /// See [`Driver::poll_room`].
     Full,
     /// The write direction of the stream failed, so its send queue admits nothing:
     /// [`Driver::accepted`] gives the error and the bytes that went.
@@ -1332,7 +1330,7 @@ pub enum Reason {
     /// ([`Driver::adopt_process`]).
     #[cfg(target_os = "windows")]
     NoJob,
-    /// The kernel refused to register the file pool or descriptor. On epoll, `epoll_ctl` failed, for example at the
+    /// The kernel refused to register the descriptor. On epoll, `epoll_ctl` failed, for example at the
     /// limit of `fs.epoll.max_user_watches`. On kqueue, `kevent64` refused a registration, for
     /// example with no kernel memory. On IOCP, the association of the socket with the port failed
     /// (`CreateIoCompletionPort`), or the socket handle has significant bits above the low 32.
@@ -1352,7 +1350,7 @@ impl fmt::Display for Reason {
             Self::NotPipe => "the descriptor is not a pipe",
             Self::NotTcp => "the descriptor is not a connected TCP socket",
             Self::Busy => "an earlier operation of the stream did not end",
-            Self::Full => "the send queue has no room, or the ring has a file pool",
+            Self::Full => "the send queue has no room",
             Self::Failed => "the write direction of the stream failed",
             Self::Direction => "the pipe end has the other direction",
             Self::Unsupported => "the resource or the backend does not have this operation",
@@ -1370,7 +1368,7 @@ impl fmt::Display for Reason {
             Self::Access => "the handle does not give the access that the driver needs",
             #[cfg(target_os = "windows")]
             Self::NoJob => "the job object does not hold the child",
-            Self::Register => "the system did not register the descriptor or the file pool",
+            Self::Register => "the system did not register the descriptor",
         })
     }
 }
@@ -3014,7 +3012,17 @@ impl Driver {
     #[must_use]
     pub fn report(&self) -> Report {
         #[cfg(linux_kernel)]
-        return self.report.with_rearms_wake(self.rearm_wake.get());
+        return self.report.with_ring(
+            self.rearm_wake.get(),
+            [
+                self.queue.as_ring(),
+                self.resources.polled.as_ref().map(|polled| &polled.ring),
+            ]
+            .into_iter()
+            .flatten()
+            .map(Ring::pinned_bytes)
+            .sum(),
+        );
         #[cfg(not(linux_kernel))]
         self.report
     }
@@ -3677,7 +3685,7 @@ impl Driver {
         self.take_requests();
         #[cfg(linux_kernel)]
         if let Some(ring) = self.file_ring() {
-            ring.unregister_pool()?;
+            ring.unpin_all()?;
         }
         Ok(Teardown {
             cancelled,
@@ -3689,7 +3697,7 @@ impl Driver {
         })
     }
 
-    /// The ring of the registered file pool ([`Driver::register_file_pool`]).
+    /// The ring of the file pools ([`Driver::file_pool`]).
     #[cfg(linux_kernel)]
     fn file_ring(&mut self) -> Option<&mut Ring> {
         match &mut self.resources.polled {
@@ -5090,8 +5098,8 @@ impl Drop for Driver {
         if let Some(ring) = self.file_ring() {
             // Linux can wait for a fixed operation during removal. A release slot stays live
             // from admission through the last kernel reference, including after a failed send.
-            if ring.fixed.is_some() && idle {
-                drop(ring.unregister_pool());
+            if idle {
+                drop(ring.unpin_all());
             }
         }
         for entry in self.shared.entries.iter() {

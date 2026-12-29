@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::task::Wake;
 use std::time::Instant;
 
-use rsasync::buffer::{Buffer as _, BufferMut as _, Pool};
+use rsasync::buffer::{Buffer as _, BufferMut as _, LocalPool};
 use rsasync::capacity::Budget;
-use rsasync::driver::{Backend, Cache, Config, Driver, File, FilePool, FileWait, Files, OpenOptions, Polling};
+use rsasync::driver::{Backend, Cache, Config, Driver, File, FileWait, Files, OpenOptions, Polling};
 
 use crate::histogram::Histogram;
 use crate::value;
@@ -36,8 +36,8 @@ pub(crate) struct Plan {
     depth: NonZeroU32,
     files: Files,
     file_wait: FileWait,
-    /// Compare two identical mappings. With no selection, keep the original heap pool.
-    pool: Option<Files>,
+    /// Whether the kernel pins the buffers.
+    pool: Files,
     check_offsets: bool,
     budget: NonZeroU64,
 }
@@ -104,9 +104,13 @@ impl Plan {
             } else {
                 files.unwrap_or_default()
             },
-            pool: if fixed { Some(Files::Registered) } else { pool },
-            file_wait: file_wait(arguments)?,
             check_offsets: pool.is_some(),
+            pool: if fixed {
+                Files::Registered
+            } else {
+                pool.unwrap_or_default()
+            },
+            file_wait: file_wait(arguments)?,
             size: value(arguments, "size")?,
             count: value::<NonZeroU64>(arguments, "count")?.get(),
             seed: value(arguments, "seed")?,
@@ -260,7 +264,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     }
     let mut output = Vec::new();
     let mut latency = Histogram::default();
-    if plan.pool.is_some() {
+    if plan.check_offsets {
         // Warm the driver and release the first mapping before the baseline sample.
         let warm = Plan {
             count: 512,
@@ -298,28 +302,19 @@ fn sample(
             plan.block
         ));
     }
-    let warm = plan.pool.map(|_| pss()).transpose()?;
+    let warm = plan.check_offsets.then(pss).transpose()?;
     let budget = Budget::new(plan.budget);
     let setup = Instant::now();
-    let (mut mapped, mut registration) = (0, 0);
-    let mut pool = if let Some(mode) = plan.pool {
-        let pool = FilePool::new(&budget, plan.depth, slot).map_err(|error| format!("pool: {error}"))?;
-        mapped = pool.mapped_bytes();
-        match mode {
-            Files::Plain => pool.into_plain(),
-            Files::Registered => {
-                let start = Instant::now();
-                let pool = driver
-                    .register_file_pool(pool)
-                    .map_err(|error| format!("pin: {error}"))?;
-                registration = nanos(start);
-                pool
-            }
-        }
-    } else {
-        Pool::new(&budget, plan.depth, slot).map_err(|error| format!("pool: {error}"))?
+    let pool = match plan.pool {
+        Files::Plain => LocalPool::new(&budget, plan.depth, slot),
+        Files::Registered => driver.file_pool(&budget, plan.depth, slot),
     };
+    let mut pool = pool.map_err(|error| format!("pool: {error}"))?;
     let setup = nanos(setup);
+    let pinned = driver.report().pinned_bytes();
+    if (plan.pool == Files::Registered) != (pinned > 0) {
+        return Err(format!("the kernel pins {pinned} bytes"));
+    }
     let charged = budget.bound() - budget.available();
     // xorshift64: a seed of 0 would stay 0.
     let mut offsets = Offsets {
@@ -336,17 +331,10 @@ fn sample(
     let (cpu, switches) = usage()?;
     let cpu = cpu.checked_sub(cpu_before).ok_or("CPU time went back")?;
     let switches = switches.checked_sub(switches_before).ok_or("switch count went back")?;
-    let loaded = plan.pool.map(|_| pss()).transpose()?;
+    let loaded = plan.check_offsets.then(pss).transpose()?;
     let drain = Instant::now();
-    let pinned = if plan.pool == Some(Files::Registered) {
-        driver
-            .unregister_file_pool()
-            .map_err(|error| format!("unpin: {error}"))?;
-        mapped
-    } else {
-        0
-    };
     drop(pool);
+    driver.turn().map_err(|error| format!("turn: {error}"))?;
     let teardown = nanos(drain);
     if budget.available() != budget.bound() {
         return Err("the file pool kept a charge after drain".to_owned());
@@ -360,8 +348,8 @@ fn sample(
         output,
         "{{\"block\":{},\"depth\":{},\"count\":{},\"latency_ns\":{{\"p50\":{},\
          \"p99\":{},\"p999\":{},\"max\":{}}},\"turns\":{},\"waits\":{},\"switches\":{switches},\"cpu_ns\":{cpu},\
-         \"elapsed_ns\":{elapsed},\"files\":\"{files:?}\",\"mapped_bytes\":{mapped},\"pinned_bytes\":{pinned},\
-         \"charged_bytes\":{charged},\"setup_ns\":{setup},\"registration_ns\":{registration},\"teardown_ns\":{teardown}{memory}}}",
+         \"elapsed_ns\":{elapsed},\"files\":\"{files:?}\",\"pinned_bytes\":{pinned},\
+         \"charged_bytes\":{charged},\"setup_ns\":{setup},\"teardown_ns\":{teardown}{memory}}}",
         plan.block,
         plan.depth,
         latency.total(),
@@ -408,7 +396,7 @@ impl Wake for Place {
 fn read(
     driver: &mut Driver,
     file: &File,
-    pool: &mut Pool,
+    pool: &mut LocalPool,
     plan: &Plan,
     offsets: &mut Offsets,
     latency: &mut Histogram,

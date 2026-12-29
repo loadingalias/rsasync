@@ -305,13 +305,11 @@ pub(super) fn driver(config: Config, backend: Backend) -> Driver {
     if backend == Backend::Registered {
         assert_eq!(driver.report().files(), super::tests::registered_files());
         let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-        let pool = super::FilePool::new(
-            &budget,
-            core::num::NonZeroU32::MIN,
-            core::alloc::Layout::new::<[u8; 4096]>(),
-        )
-        .unwrap();
-        drop(driver.register_file_pool(pool).unwrap());
+        let slot = core::alloc::Layout::new::<[u8; 4096]>();
+        drop(driver.file_pool(&budget, core::num::NonZeroU32::MIN, slot).unwrap());
+        // The drop woke the driver, which now unpins the pool. No wait of a case then ends early.
+        driver.wait().unwrap();
+        driver.turn().unwrap();
     }
     if backend == Backend::Single {
         assert_eq!(driver.report().receives(), super::Shot::Single);

@@ -144,15 +144,15 @@ each buffer. A device that reports no sector size gets 4096 bytes.
 
 A read or write whose buffer, length, or offset does not have that alignment refuses with
 `Reason::Alignment` before the submission, and gives the buffer back. A read uses the capacity of
-the buffer after its initialized bytes, so that part needs the alignment. Use a `Pool` whose slots
-have the alignment:
+the buffer after its initialized bytes, so that part needs the alignment. Use a
+[pool for files](#buffers-for-files) whose slots have the alignment:
 
 ```rust
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use rsasync::blocking::{self, Service};
-use rsasync::buffer::{Buffer as _, Pool};
+use rsasync::buffer::Buffer as _;
 use rsasync::capacity::Budget;
 use rsasync::driver::{Cache, Config, Driver, OpenOptions};
 
@@ -171,7 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // alignment.
     let align = alignment.memory().max(alignment.offset()) as usize;
     let slot = Layout::from_size_align(align.max(4096), align)?;
-    let mut pool = Pool::new(&budget, NonZeroU32::MIN, slot)?;
+    let mut pool = driver.file_pool(&budget, NonZeroU32::MIN, slot)?;
     let read = driver.read_at(&file, pool.acquire()?, 0)?;
     let (read, buffer) = driver.block_on(read)??;
     assert_eq!(read?, slot.size());
@@ -184,38 +184,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Registered file buffers
+## Buffers for files
 
-On Linux, an io_uring driver can pin one pool. Pinning keeps the pages in memory between operations.
-Use it only when repeated reads or writes justify the locked memory. Ordinary buffers remain the default.
-You can use either setting of the [file table](driver-only.md#registered-files).
+Take the buffers of your files from `local::file::pool(&budget, slots, slot)` on a local worker, or from
+`driver.file_pool(&budget, slots, slot)` in a loop of your own. The call works on each backend and gives a
+[`LocalPool`](buffer-ownership.md#receive-into-pool-slots). Use the [file alignment](#direct-io) for the slots.
 
-1. Make a `driver::FilePool` with `FilePool::new(&budget, slots, slot)`. Use the [file alignment](#direct-io).
-   The alignment cannot exceed the page size. The budget pays for whole pages and pool metadata.
-   `mapped_bytes()` gives the number of bytes that registration will pin.
-2. Pass the pool to `driver.register_file_pool(pool)`, or to `local::file::register_pool(pool)` on a local worker.
-   Success gives a [`Pool`](buffer-ownership.md#receive-into-pool-slots). Acquire its slots as usual.
-3. On refusal, inspect `error.reason()`. Use `error.into_inner().into_plain()` to keep the same memory for ordinary I/O.
-4. To release the pin early, finish the operations and call `driver.unregister_file_pool()` or `local::file::unregister_pool()`.
-   A busy driver returns `ResourceBusy` and keeps the registration. Teardown also ends the registration.
+On io_uring, the kernel keeps the pages of the pool pinned. A direct read or write of a part of one slot then
+needs no pin of its own. On Linux 7.0, a 4 KiB read took up to 7% less CPU on the NVMe drives of two EC2 VMs,
+and 11% to 21% less on a null block device, which has no cost of a drive. A zero-copy send of
+[UDP](udp.md#request-a-zero-copy-send) or [TCP](tcp.md#request-a-zero-copy-send) and an
+[NVMe command](nvme.md#rules-for-a-command) use the same pin.
 
-| Refusal | Meaning |
+Where the kernel does not pin the pool, it is an ordinary pool, and each operation still works.
+`local::report()` or `driver.report()` gives the `pinned_bytes()`. When they are fewer than you expect, find the cause:
+
+| Cause | Correction |
 | --- | --- |
-| `Full` | This ring already has a registered pool. |
-| `Register` | Linux refused the pin. Check the locked memory limit. |
-| `Unsupported` | The driver uses epoll. |
-| `NoDriver` | The local call has no driver on this thread. |
+| The locked-memory limit of the user (`RLIMIT_MEMLOCK`, often 8 MiB) | Raise it: `ulimit -l`, or `LimitMEMLOCK=` in a systemd unit. |
+| The worker has 8 pinned pools already | Use fewer pools with more slots. |
+| One pool is larger than 1 GiB | Divide it. |
+| The backend is not io_uring | None. |
 
-Single-buffer file reads and writes on the home ring use the registration.
-A [UDP zero-copy send](udp.md#request-a-zero-copy-send) without control messages can use the same pool.
-A [TCP zero-copy send](tcp.md#request-a-zero-copy-send) of one lease can use it too.
-This includes a read after an initialized prefix and a write from a lease view.
-Other rings, movable files and vectored operations use ordinary I/O.
-A dropped future keeps its slot until the [terminal event](#dropped-forgotten-and-cancelled-operations).
-The registration, the pool and each live slot keep the pages charged. Dropping the pool alone leaves the pin in place.
-A driver that [polls](#polled-io) uses the registration only for the reads and writes that end with a poll.
-Call [`Driver::teardown`](driver-only.md#end-the-driver) before dropping a busy driver.
-Otherwise, a local waker can keep the ring open and the pages charged after the driver drops.
+- The memory of a pinned pool is resident from the start. The budget pays for its whole pages.
+- The pages stay pinned and charged until the pool and each slot drop. The next turn of the driver then unpins them.
+- Vectored operations and movable files use the slots as ordinary buffers.
+- A driver that [polls](#polled-io) pins its pools only for the reads and writes that end with a poll.
 
 ## Polled I/O
 

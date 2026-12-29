@@ -501,8 +501,7 @@ workers served 450,000 requests of 1 KiB each second on 10,000 connections. With
 CPU of a request was 0.7% lower with one form of the receive and 0.7% higher with the other. Two
 runs of one server differ by up to 0.9%.
 
-Use [registered file buffers](files.md#registered-file-buffers) independently of the file table.
-Each io_uring driver can pin one pool for reads and writes. Ordinary buffers remain the default.
+The [buffers for files](files.md#buffers-for-files) do not use this table.
 
 ## End the driver
 
