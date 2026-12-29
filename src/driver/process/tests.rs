@@ -19,13 +19,13 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::thread;
-use std::time::Instant;
+#[cfg(linux_kernel)]
+use std::{thread, time::Instant};
 
 use super::super::suite::{self, Backend};
 #[cfg(linux_kernel)]
 use super::super::tests::driver;
-use super::super::tests::{Bound, drive, drive_until, drop_ready_spawn, numbered};
+use super::super::tests::{Bound, drive, drive_until, drop_ready_spawn, numbered, wait_until};
 #[cfg(linux_kernel)]
 use super::super::{Call, Route};
 use super::super::{Config, Driver, ECANCELED, PipeReader, Reason, Signal};
@@ -106,18 +106,6 @@ pub(crate) fn state(pid: u32) -> State {
             State::Reaped
         }
     }
-}
-
-/// Turns nothing, and waits until `done` holds, at most 10 s. Gives whether it held.
-fn wait_until(mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        if Instant::now() > deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    true
 }
 
 /// Whether a child of this process ended and waits for its reap. The look reaps nothing.

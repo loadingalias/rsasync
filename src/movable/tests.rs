@@ -28,7 +28,7 @@ use super::{
     Child, Directory, File, IpcListener, IpcStream, PipeReader, PipeWriter, TcpListener, TcpStream, UdpSocket,
 };
 use crate::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
-use crate::driver::tests::{assert_waiting, held, numbered};
+use crate::driver::tests::{assert_waiting, held, numbered, wait_until};
 use crate::driver::{
     Backend, Close, Config, Datagram, Datagrams, ECANCELED, Reason, SendCount, SendLimits, TcpOptions, UdpOptions,
 };
@@ -2419,14 +2419,7 @@ fn a_movable_task_adopts_children_and_closes_one_by_its_end_policy(backend: Back
         .unwrap();
     let pid = task.join_blocking().unwrap();
     // The home kills and reaps the child, so its process ID ends.
-    let start = Instant::now();
-    while exists(pid) {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "the closed child still exists"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+    assert!(wait_until(|| !exists(pid)), "the closed child still exists");
 }
 
 #[cfg(unix)]
@@ -2842,13 +2835,15 @@ fn a_large_request_and_its_reply_wait_for_no_timer_of_tcp(backend: Backend) {
     let service = handle.spawn_movable(service).unwrap();
     client.read_exact(&mut numbered(0, WHOLE)).unwrap();
     assert_matches!(service.join_blocking(), Ok(WHOLE));
-    // `TCP_INFO` is 11. In `struct tcp_info`, `tcpi_rcv_mss` is at byte 20 and `tcpi_total_retrans` at byte 100.
-    let info: [i32; 26] = rssocket::option::get(client.as_fd(), rssocket::sys::IPPROTO_TCP, 11).unwrap();
-    assert_eq!(info[25], 0, "the client sent a segment again");
+    // `TCP_INFO` is 11. In `struct tcp_info`, `tcpi_rcv_mss` is at byte 20, `tcpi_total_retrans` at byte 100, and
+    // `tcpi_dsack_dups` at byte 216. When an acknowledgment is late, as on a busy host, Linux also sends a segment
+    // again that the peer has. Only the peer knows, and it reports each of them.
+    let info = || -> [i32; 55] { rssocket::option::get(client.as_fd(), rssocket::sys::IPPROTO_TCP, 11).unwrap() };
+    assert!(wait_until(|| info()[25] <= info()[54]), "Linux dropped a segment");
+    let segment = info()[5];
     assert!(
-        info[5] <= 16 << 10,
-        "a segment of {} bytes filled the send buffer",
-        info[5]
+        segment <= 16 << 10,
+        "a segment of {segment} bytes filled the send buffer"
     );
 }
 

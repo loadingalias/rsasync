@@ -134,6 +134,18 @@ pub(crate) fn interrupts(driver: &Driver) -> File {
 /// The order of the events of a test, from any thread.
 pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 
+/// Turns nothing, and waits until `done` holds, at most 10 s. Gives whether it held.
+pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed() > core::time::Duration::from_secs(10) {
+            return false;
+        }
+        thread::sleep(core::time::Duration::from_millis(1));
+    }
+    true
+}
+
 /// The bytes of one send that fills the socket buffers.
 #[cfg(local_io)]
 pub(crate) const FILL: usize = 64 << 20;

@@ -14,6 +14,7 @@ use std::time::Instant;
 use super::{PARKED, Place, Pool, Turn};
 use crate::buffer::Backing;
 use crate::capacity::Budget;
+use crate::driver::tests::wait_until;
 use crate::driver::{Backend, Config, TcpOptions};
 use crate::runtime::{Outcome, Runtime};
 use crate::sync::Arc;
@@ -519,15 +520,11 @@ fn a_movable_task_that_a_poll_makes_ready_runs_while_that_poll_holds_the_worker(
 
 /// Waits until the monitor marks the pool idle, after which it waits with no deadline.
 fn wait_idle(pool: &Pool, backend: Backend) {
-    let end = Instant::now() + STALL;
     // Ordering: `Relaxed`: the mark only tells when the pool became idle.
-    while !pool.shared.idle.load(Ordering::Relaxed) {
-        assert!(
-            Instant::now() < end,
-            "on {backend:?}, the monitor of the idle pool did not wait with no deadline"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    assert!(
+        wait_until(|| pool.shared.idle.load(Ordering::Relaxed)),
+        "on {backend:?}, the monitor of the idle pool did not wait with no deadline"
+    );
 }
 
 /// The pool was idle long enough that its monitor waits with no deadline. Then a spawn from another

@@ -12,11 +12,11 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
 
 use super::sys::{self, SigAction};
 use super::{REGISTRY, Signal, SignalError, SignalStream};
 use crate::driver::suite::{self, Backend};
+use crate::driver::tests::wait_until;
 use crate::driver::{Config, Driver, Escalation};
 use crate::wait::tests::counter;
 
@@ -224,14 +224,11 @@ pub(in crate::driver) fn escalation_at_the_second_delivery_ends_a_child_that_nev
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10), "the child did not end");
-        thread::sleep(Duration::from_millis(10));
-    };
+    assert!(
+        wait_until(|| child.try_wait().unwrap().is_some()),
+        "the child did not end"
+    );
+    let status = child.wait().unwrap();
     assert_eq!(status.signal(), Some(SIGINT), "{status}");
 }
 

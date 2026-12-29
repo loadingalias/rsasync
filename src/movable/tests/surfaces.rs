@@ -606,13 +606,17 @@ surfaces! {
                     send.cancel();
                 }
                 drop(send);
-                let refused = stream.admit(Lease::from(numbered(0, 10))).unwrap_err();
-                assert_eq!(refused.reason(), Reason::Busy);
+                let mut region = Lease::from(numbered(0, 10));
+                // A cancelled send can end before this call: another worker can turn the driver of its home.
+                if !cancels {
+                    let refused = stream.admit(region).unwrap_err();
+                    assert_eq!(refused.reason(), Reason::Busy);
+                    region = refused.into_inner();
+                }
                 let reader = thread::spawn(move || {
                     let mut bytes = Vec::new();
                     peer.read_to_end(&mut bytes).map(|_| bytes)
                 });
-                let mut region = refused.into_inner();
                 let admitted = loop {
                     match stream.admit(region) {
                         Err(refused) if refused.reason() == Reason::Busy => region = refused.into_inner(),

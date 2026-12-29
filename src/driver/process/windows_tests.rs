@@ -15,10 +15,9 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::os::windows::process::CommandExt as _;
 use std::process::{Command, Stdio};
-use std::time::Instant;
 
 use super::super::iocp::sys::{Handle, WaitForSingleObject};
-use super::super::tests::{Bound, drive, drop_ready_spawn, numbered};
+use super::super::tests::{Bound, drive, drop_ready_spawn, numbered, wait_until};
 use super::super::{Call, Config, Driver, Escalation, PipeReader, Reason, Route, Signal};
 use super::{Child, ChildOptions, End, Tree};
 use crate::blocking::{self, Service};
@@ -845,16 +844,10 @@ fn a_break_reaches_the_stream_of_a_child_and_the_second_ends_it_by_escalation() 
     send_break(child.id());
     assert!(until("first"), "the first event reaches the stream");
     send_break(child.id());
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("the test waits") {
-            break status;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "the second event ends the child"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    assert!(
+        wait_until(|| child.try_wait().expect("the test waits").is_some()),
+        "the second event ends the child"
+    );
+    let status = child.wait().expect("the test waits");
     assert_eq!(status.code(), Some(STATUS_CONTROL_C_EXIT.cast_signed()));
 }
