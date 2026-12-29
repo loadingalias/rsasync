@@ -106,15 +106,15 @@
 //!
 //! # The harvest
 //!
-//! Only a worker turns its driver, so a completion of its ring or poller waits while that worker
-//! holds its thread in a long poll or a long turn. The monitor also counts the drives of each worker:
-//! the driver of a worker that ran for `STALE` with no drive waited that long. A call that a poll
-//! makes to its driver takes no completion, so it does not count. The monitor then gives the
-//! lane of the driver to the first worker that drives or parks, and it wakes a parked worker for it.
-//! That worker turns the driver under its gate (`Pool::harvest`), when the busy worker does not use
-//! it. While the worker does not drive, each look gives its driver to a harvest again. Each
-//! completion of the turn wakes its movable task into the queue of the harvester, and a local task
-//! of the busy worker through the remote word of its owner.
+//! Only a worker turns its engine, which is its driver and its timers. So a completion of its ring or
+//! poller and a due timer wait while that worker holds its thread in a long poll or a long turn. The
+//! monitor also counts the drives of each worker: the engine of a worker that ran for `STALE` with no
+//! drive waited that long. A call that a poll makes to its driver takes no completion, so it does not
+//! count. The monitor then gives the lane of the worker to the first worker that drives or parks, and
+//! it wakes a parked worker for it. That worker turns the engine under its gate (`Pool::harvest`),
+//! when the busy worker does not use it. While the worker does not drive, each look gives its engine
+//! to a harvest again. Each completion and each timer of the turn wakes its movable task into the
+//! queue of the harvester, and a local task of the busy worker through the remote word of its owner.
 //!
 //! # Admission and close
 //!
@@ -134,7 +134,7 @@ use super::cell;
 use super::deque::{self, Deque};
 use super::gate::Gate;
 use super::late::{Late, Read};
-use super::owner::{End, contain};
+use super::owner::{End, Engine, contain};
 use super::slot::{self, Shared as Home};
 use super::table::{self, END, Owner, Slot, SlotRef, Table, Taker};
 use super::{DEFAULT_POLL_BUDGET, Error, JoinHandle, Reason, SpawnRefused, Target};
@@ -280,7 +280,7 @@ struct Lane {
     newest: AtomicU32,
     /// The worker can wake another one for such a task. Only the worker writes it.
     offers: AtomicBool,
-    /// The monitor wants a harvest of the driver of the worker, which ran for `STALE` with no drive.
+    /// The monitor wants a harvest of the engine of the worker, which ran for `STALE` with no drive.
     wanted: AtomicBool,
     /// The cache domain of the worker: its first place in `Shared::order`, and its length.
     group: (u32, u32),
@@ -300,8 +300,8 @@ struct Lane {
     /// The shared part of the owner of the worker: a wake of its root future ends its park. The
     /// worker sets it before it runs, and detaches it at its end.
     owner: Late<Home>,
-    /// The driver of the worker, which a parked worker harvests while the worker runs.
-    gate: Gate<Option<crate::driver::Driver>>,
+    /// The engine of the worker, which a parked worker harvests while the worker runs.
+    gate: Gate<Engine>,
 }
 
 impl Lane {
@@ -748,6 +748,14 @@ impl Shared {
         woke
     }
 
+    /// Gives the engine of `lane` to a harvest of the next worker that drives or parks.
+    fn want(&self, lane: &Lane) {
+        // Ordering: `Release`: the harvester takes the flag with `Acquire`.
+        if !lane.wanted.swap(true, Ordering::Release) {
+            self.wanted.fetch_add(1, Ordering::Release);
+        }
+    }
+
     /// Wakes one parked worker, as `claim_parked` selects it.
     fn unpark_one(&self) {
         if let Some(lane) = self.claim_parked(LOOKS, 0) {
@@ -1082,29 +1090,36 @@ impl Pool {
         self.shared.lanes[lane as usize].owner.set(owner);
     }
 
-    /// The gate of the driver of worker `lane`, which its owner enters for each use of its driver.
-    pub(super) fn gate(&self, lane: u32) -> &Gate<Option<crate::driver::Driver>> {
+    /// The gate of the engine of worker `lane`, which its owner enters for each use of its engine.
+    #[inline(always)]
+    pub(super) fn gate(&self, lane: u32) -> &Gate<Engine> {
         &self.shared.lanes[lane as usize].gate
     }
 
-    /// Worker `lane` harvests each driver that the monitor wants harvested, which no other worker
-    /// took: it runs `turn` on that driver under its gate. A completion of a local task of the busy
+    /// Worker `lane` harvests each engine that the monitor wants harvested, which no other worker
+    /// took: it turns that engine under its gate. A completion of a local task of the busy
     /// worker wakes that task through the remote word of its owner. The caller holds the borrow of
-    /// its own driver, so a call of `with_driver` in the harvest refuses, as in a turn of the busy
-    /// worker. A failure of `turn` comes again at the next turn of the owner of that driver.
-    pub(crate) fn harvest<R>(&self, lane: u32, turn: impl Fn(&mut crate::driver::Driver) -> R) {
-        let shared = &*self.shared;
-        // Ordering: `Relaxed`: most drives and parks find no wanted driver, and skip the look.
-        if shared.wanted.load(Ordering::Relaxed) == 0 {
-            return;
+    /// its own engine, so a call of `with_driver` in the harvest refuses, as in a turn of the busy
+    /// worker.
+    #[inline(always)]
+    pub(crate) fn harvest(&self, lane: u32) {
+        // Ordering: `Relaxed`: most drives and parks find no wanted engine, and skip the look.
+        if self.shared.wanted.load(Ordering::Relaxed) != 0 {
+            self.harvest_wanted(lane);
         }
+    }
+
+    /// The work of [`Pool::harvest`] for one wanted engine or more.
+    #[cold]
+    fn harvest_wanted(&self, lane: u32) {
+        let shared = &*self.shared;
         for (index, busy) in (0..).zip(shared.lanes.iter()) {
             // Ordering: `Acquire` reads the store of the monitor.
             if !busy.wanted.load(Ordering::Relaxed) || !busy.wanted.swap(false, Ordering::Acquire) {
                 continue;
             }
             shared.wanted.fetch_sub(1, Ordering::Relaxed);
-            // The busy worker that came here uses its own driver again.
+            // The busy worker that came here uses its own engine again.
             if index == lane {
                 continue;
             }
@@ -1112,9 +1127,12 @@ impl Pool {
                 continue;
             };
             HARVESTED.with(|cell| cell.set(Arc::as_ptr(&home)));
-            // Before the drop of `home`, also when `turn` panics.
+            // Before the drop of `home`, also when the turn panics.
             let _clear = core::mem::DropGuard::new((), |()| HARVESTED.with(|cell| cell.set(ptr::null())));
-            let _turned = busy.gate.harvest(|driver| driver.as_mut().map(&turn));
+            // The next worker that drives or parks takes the rest.
+            if busy.gate.harvest(Engine::turn) == Some(true) {
+                shared.want(busy);
+            }
         }
     }
 
@@ -1327,15 +1345,15 @@ impl Pool {
         self.shared.lanes[lane as usize].has_work()
     }
 
-    /// Worker `lane` counts itself parked, at the park of its home. Gives `false`, with no mark, when a task came: the
-    /// worker then does not wait.
+    /// Worker `lane` counts itself parked, at the park of its home. Gives `false`, with no mark, when a task came or an
+    /// engine is wanted: the worker then does not wait.
     #[cfg(local_io)]
     pub(crate) fn park(&self, lane: u32) -> bool {
         let mine = &self.shared.lanes[lane as usize];
         mine.parked.store(PARKED, Ordering::Relaxed);
         // Ordering: `SeqCst`, as in `Shared::push_outside`. A push that does not see the mark is in the list here.
         atomic::fence(Ordering::SeqCst);
-        let waits = !mine.has_work();
+        let waits = !mine.has_work() && self.shared.wanted.load(Ordering::Relaxed) == 0;
         if !waits {
             self.unpark(lane);
         }
@@ -1411,12 +1429,8 @@ impl Pool {
             if drove || lane.gate.used() || lane.parked.load(Ordering::Relaxed) == PARKED {
                 lane.stale_since.store(now, Ordering::Relaxed);
             } else if now.saturating_sub(lane.stale_since.load(Ordering::Relaxed)) >= STALE {
-                // The next worker that drives or parks harvests it, and a parked worker wakes for
-                // it. A worker that holds its driver is not parked, so the look gives `Busy`.
-                // Ordering: `Release`: the harvester takes the flag with `Acquire`.
-                if !lane.wanted.swap(true, Ordering::Release) {
-                    shared.wanted.fetch_add(1, Ordering::Release);
-                }
+                // A worker that holds its engine is not parked, so the look gives `Busy`.
+                shared.want(lane);
                 shared.unpark_one();
             }
         }

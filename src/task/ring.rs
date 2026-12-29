@@ -13,7 +13,7 @@ use std::io;
 use rscrypto::ChaCha20Rng;
 
 use super::Error;
-use super::owner::{Awaited, Enter, Local, Park, Source, Thread};
+use super::owner::{Awaited, Engine, Enter, Local, Park, Source, Thread};
 use super::slot::Home;
 use crate::buffer::LocalPool;
 use crate::capacity::Budget;
@@ -34,7 +34,7 @@ impl RingOwner {
     /// Makes an owner with `slots` task slots, on this thread, whose home is `driver`.
     pub(crate) fn new(budget: &Budget, slots: u32, mut driver: Driver) -> Result<Self, Error> {
         let local = Local::new(budget, slots, Home::new(thread::current(), Some(driver.home())))?;
-        local.driver.replace(Some(driver));
+        local.engine.borrow_mut().driver = Some(driver);
         Ok(Self {
             local: Rc::try_new(local).map_err(|_| Error::Allocation)?,
         })
@@ -91,11 +91,11 @@ impl RingOwner {
     #[cfg(feature = "movable")]
     pub(crate) fn attach(&mut self, pool: &Arc<super::Pool>, lane: u32) -> io::Result<()> {
         #[cfg(linux_kernel)]
-        if let (Some(queue), Some(driver)) = (pool.ready(), self.local.driver.borrow_mut().as_mut()) {
+        if let (Some(queue), Some(driver)) = (pool.ready(), &mut self.local.engine.borrow_mut().driver) {
             driver.join(Arc::clone(queue), lane)?;
         }
         pool.attach(lane, Arc::clone(self.local.shared()));
-        pool.gate(lane).publish(self.local.driver.as_ptr());
+        pool.gate(lane).publish(self.local.engine.as_ptr());
         let _set = self.local.worker.set((Arc::clone(pool), lane));
         Ok(())
     }
@@ -151,7 +151,8 @@ impl RingOwner {
         drop(active);
         let drain = *crate::sync::wait(&lifecycle.drain);
         let cancelled = self.local.cancelled.get();
-        let mut driver = self.local.driver.take().expect("a worker starts with its driver");
+        let driver = self.local.engine.borrow_mut().driver.take();
+        let mut driver = driver.expect("a worker starts with its driver");
         let needed = |driver: &Driver| driver.busy() || lifecycle.done.get().is_none();
         let mut expired = false;
         while needed(&driver) {
@@ -204,10 +205,10 @@ impl RingOwner {
         );
         enter.ended = output.is_ok();
         let output = output?;
-        // The slot stays borrowed through the teardown: a waker that the teardown calls and that asks
+        // The engine stays borrowed through the teardown: a waker that the teardown calls and that asks
         // for the driver gets `InUse`.
-        let mut slot = self.local.driver.borrow_mut();
-        if let Some(driver) = slot.take() {
+        let mut engine = self.local.engine.borrow_mut();
+        if let Some(driver) = engine.driver.take() {
             // The report counts the operations that the teardown cancelled, which their futures saw.
             let _cancelled = driver.teardown().map_err(Failure::Driver)?;
         }
@@ -222,7 +223,7 @@ impl RingOwner {
         self.local.lazy.set(lazy);
         let unused = !started
             && Rc::strong_count(&self.local) == 1
-            && (self.local.timers.borrow().as_ref()).is_none_or(|(timers, _)| timers.is_unused());
+            && (self.local.engine.borrow().timers.as_ref()).is_none_or(|(timers, _)| timers.is_unused());
         unused.then_some(Resting(self))
     }
 }
@@ -330,13 +331,10 @@ struct Drive<'a> {
 impl Park for Drive<'_> {
     type Error = Failure;
 
-    fn drive(&mut self, local: &Local) -> Result<(), Failure> {
-        let mut driver = local.driver.borrow_mut();
-        let Some(driver) = driver.as_mut() else {
+    fn drive(&mut self, local: &Local, engine: &mut Engine) -> Result<(), Failure> {
+        let Some(driver) = &mut engine.driver else {
             return self.check(local);
         };
-        #[cfg(feature = "movable")]
-        let _use = local.use_driver();
         self.harvest_given();
         #[cfg(all(feature = "movable", linux_kernel))]
         self.look(driver)?;
@@ -349,20 +347,22 @@ impl Park for Drive<'_> {
         local.failure.take().map_or(Ok(()), |error| Err(Failure::Start(error)))
     }
 
-    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Failure> {
-        let mut driver = local.driver.borrow_mut();
-        let Some(driver) = driver.as_mut() else {
-            drop(driver);
+    fn park(
+        &mut self,
+        local: &Local,
+        engine: &mut Engine,
+        until: Option<Until>,
+        awaited: Awaited,
+    ) -> Result<(), Failure> {
+        let Some(driver) = &mut engine.driver else {
             self.check(local)?;
-            let Ok(()) = Thread.park(local, until, awaited);
+            let Ok(()) = Thread.park(local, engine, until, awaited);
             return Ok(());
         };
         #[cfg(feature = "movable")]
         if let Some((pool, lane)) = self.worker {
             pool.looks(lane);
         }
-        #[cfg(feature = "movable")]
-        let _use = local.use_driver();
         self.harvest_given();
         #[cfg(all(feature = "movable", linux_kernel))]
         let mut waited = false;
@@ -395,13 +395,12 @@ impl Park for Drive<'_> {
 }
 
 impl Drive<'_> {
-    /// Turns the driver of a busy worker that the monitor gave this worker. A failure of that turn
-    /// comes again at the next turn of its owner.
+    /// Turns the engine of a busy worker that the monitor gave this worker.
     #[inline(always)]
     fn harvest_given(&self) {
         #[cfg(feature = "movable")]
         if let Some((pool, lane)) = self.worker {
-            pool.harvest(lane, Driver::turn);
+            pool.harvest(lane);
         }
     }
 
@@ -441,8 +440,7 @@ impl Drive<'_> {
         pool.unpark(lane);
         #[cfg(linux_kernel)]
         driver.publish(&mut self.events);
-        // The driver of a busy worker that the monitor gave this worker, as in `drive`.
-        pool.harvest(lane, Driver::turn);
+        pool.harvest(lane);
         waited
     }
 
@@ -464,64 +462,32 @@ impl Drive<'_> {
     }
 }
 
-/// One use of the driver of a movable worker: no harvest holds the driver until its drop
-/// ([`Gate`](super::gate::Gate)).
-#[cfg(feature = "movable")]
-struct Use<'a>(Option<&'a super::gate::Gate<Option<Driver>>>);
-
-#[cfg(feature = "movable")]
-impl Drop for Use<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if let Some(gate) = self.0 {
-            gate.leave();
-        }
-    }
-}
-
-#[cfg(feature = "movable")]
 impl Local {
-    /// Enters the gate of the driver of a movable worker for one use, after the borrow of the
-    /// driver. The owner of `block_on` has no gate.
-    #[inline(always)]
-    fn use_driver(&self) -> Use<'_> {
-        Use(self.worker.get().map(|(pool, lane)| {
-            let gate = pool.gate(*lane);
-            gate.enter();
-            gate
-        }))
-    }
-
-    /// The driver of a movable worker leaves the harvests, before its teardown: a harvest that
-    /// runs ends first, and a later one finds no driver.
+    /// The engine of a movable worker leaves the harvests, before its teardown: a harvest that
+    /// runs ends first, and a later one finds no engine.
+    #[cfg(feature = "movable")]
     fn withdraw(&self) {
         if let Some((pool, lane)) = self.worker.get() {
             let gate = pool.gate(*lane);
             gate.publish(core::ptr::null_mut());
-            gate.enter();
-            gate.leave();
+            drop(gate.enter());
         }
     }
-}
 
-impl Local {
     /// Calls `f` with the driver of this owner and `value`, or gives `value` back. The owner of
     /// `block_on` makes its driver here the first time, and its home gets its ring. A driver that
-    /// does not start fails the owner: the next turn gives its error (`Drive`). It is inline in each
-    /// call of the driver: the access is a few loads, and a call costs a frame.
+    /// does not start fails the owner: the next turn gives its error (`Drive`).
     #[inline(always)]
     pub(super) fn with_driver<V, R>(&self, value: V, f: impl FnOnce(&mut Driver, V) -> R) -> Result<R, V> {
-        let Ok(mut slot) = self.driver.try_borrow_mut() else {
+        let Some(mut held) = self.engine() else {
             return Err(value);
         };
-        // After the borrow: a call in a use of the driver refuses above, and leaves the gate.
-        #[cfg(feature = "movable")]
-        let _use = self.use_driver();
+        let slot = &mut held.engine.driver;
         // The start is one call of its own: inline, each instance kept a stack frame for a driver.
         if slot.is_none() {
-            self.start_driver(&mut slot);
+            self.start_driver(slot);
         }
-        match slot.as_mut() {
+        match slot {
             Some(driver) => Ok(f(driver, value)),
             None => Err(value),
         }
@@ -531,12 +497,7 @@ impl Local {
     /// that did not start has no detached stream, and a call in a use of the driver resets none.
     #[cfg(all(movable_io, linux_kernel))]
     pub(super) fn relieve(&self, amount: u64) {
-        let Ok(mut slot) = self.driver.try_borrow_mut() else {
-            return;
-        };
-        #[cfg(feature = "movable")]
-        let _use = self.use_driver();
-        if let Some(driver) = slot.as_mut() {
+        if let Some(driver) = self.engine().as_mut().and_then(|held| held.engine.driver.as_mut()) {
             driver.relieve(amount);
         }
     }

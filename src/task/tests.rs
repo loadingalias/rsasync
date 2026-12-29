@@ -622,13 +622,14 @@ struct Record {
 impl super::owner::Park for Record {
     type Error = !;
 
-    fn drive(&mut self, _local: &super::owner::Local) -> Result<(), Self::Error> {
+    fn drive(&mut self, _local: &super::owner::Local, _engine: &mut super::owner::Engine) -> Result<(), Self::Error> {
         Ok(())
     }
 
     fn park(
         &mut self,
         _local: &super::owner::Local,
+        _engine: &mut super::owner::Engine,
         until: Option<crate::clock::Until>,
         _awaited: super::owner::Awaited,
     ) -> Result<(), Self::Error> {

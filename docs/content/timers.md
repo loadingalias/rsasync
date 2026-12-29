@@ -81,15 +81,17 @@ loop run the timers.
 - The operating system then wakes the owner thread, and its wake delay comes on top of the
   coarsening. The runtime does not bound that delay: on a host with a heavy load, a timer can fire
   later.
+- A long poll of a local worker delays its timers. A timer of a movable worker waits at most about 2 ms for a
+  long poll [while another worker is free](scheduling.md#a-task-that-waits-for-a-busy-worker).
 - On a home with a driver, a handled signal, such as the `SIGPROF` of a profiler, does not make
   the park longer. A wait that a signal ends early waits again for the time that remains.
 - A drop of the timer cancels it. Its place is free for the next timer, and its deadline wakes no
   task.
 
 `timer` and `sleep` refuse with `TimerError`: `NoOwner` when no `block_on` runs on the thread, `NoTimers`
-when the owner has no storage, and `Storage` with the `Reason` of the storage. A waker that
-calls `timer` while the owner fires its due timers also gets `NoTimers`. Make the timer in the task
-that the waker wakes.
+when the owner has no storage, and `Storage` with the `Reason` of the storage. A waker or a destructor
+that calls `timer` while the owner turns its driver or fires its due timers also gets `NoTimers`. Make
+the timer in the task that the waker wakes.
 
 ```rust
 use core::num::{NonZeroU32, NonZeroU64};

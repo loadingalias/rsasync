@@ -54,8 +54,8 @@ fn owner(slots: usize) -> RingOwner {
 /// The driver of `owner`, which a worker has from its start.
 #[cfg(unix)]
 fn driver(owner: &RingOwner) -> core::cell::RefMut<'_, Driver> {
-    core::cell::RefMut::map(owner.local.driver.borrow_mut(), |driver| {
-        driver.as_mut().expect("a worker has its driver")
+    core::cell::RefMut::map(owner.local.engine.borrow_mut(), |engine| {
+        engine.driver.as_mut().expect("a worker has its driver")
     })
 }
 

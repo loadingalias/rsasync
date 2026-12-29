@@ -203,12 +203,15 @@ worker came back from its park for 4 ms, it waits with no deadline, so an idle p
 it. The first worker that comes back wakes it. A pool of one movable worker has no monitor, because
 no other worker can take its tasks.
 
-A completion of an operation of the pool does not wait for its whole home poll either. The monitor
-also looks at the driver of each worker. When a worker that is not parked did not turn its driver for
-a whole millisecond, the monitor wants that driver harvested, and it wakes a parked worker for it.
-The first other worker that turns its own driver or parks takes the completions of the busy driver,
-and each completion then wakes its task on that worker. Until the busy worker turns its driver, the
-monitor wants it again each millisecond.
+A completion of an operation of the pool does not wait for its whole home poll either, and neither
+does a [timer](timers.md#timers-of-a-task). The monitor also looks at the driver of each worker. When a
+worker that is not parked did not turn its driver for a whole millisecond, the monitor wants that
+driver harvested, and it wakes a parked worker for it. The first other worker that turns its own driver
+or parks takes the completions of the busy driver and fires the due timers of the busy worker. Each
+one then wakes its task on that worker. When more of them are ready than one turn takes, the next
+worker that turns its driver takes the rest. Until the busy worker turns its driver, the monitor wants
+it again each millisecond. So while another worker is free, a due timer waits at most about 2 ms for a
+busy worker.
 
 On an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0, a movable echo server with 4 workers at
 100,000 requests each second held its worker for 10 ms before 1% of its responses. Its latency at
@@ -223,19 +226,17 @@ request. With no stall, the CPU of each request was 2% to 3% above a pool with n
   harvester pays a `membarrier` call for each harvest. On macOS and Windows, each side makes a
   fence. On Windows, the harvester takes the packets of the port of the busy worker.
 - On Linux, a harvest needs the `membarrier` call (Linux 4.14 or later), which a filter of system
-  calls can refuse. With no such call, no harvest runs, and a completion waits for its busy home.
+  calls can refuse. With no such call, no harvest runs, and completions and timers wait for their busy home.
 - On Linux, the runtime registers the process for `membarrier` when it builds its pool, so no
   harvest waits for the registration. In a process that already runs other threads, the kernel
   then waits for a grace period of RCU, a few milliseconds, one time for each process. A process
   with no other thread when the runtime builds its pool pays no such wait. With the registration
   done, a completion at a held worker reached its task within 2.3 ms in each of 600 runs (p50
   1.6 ms) on an AWS EC2 c8i.2xlarge (8 vCPUs, Intel Xeon 6) with Linux 7.0.
-- The harvest takes no timers. Only the worker where a task made a timer fires it. So a long poll of
-  that worker delays the timer, also when the task runs on another worker.
 - The ring of a movable worker has no single issuer and no deferred task work, so the kernel posts
   a completion while its worker runs. The ring of a local worker keeps both.
 - A local worker keeps the thread-per-core rule: only it takes the completions of its driver, and
-  a long poll of one of its tasks delays its other tasks and their completions.
+  a long poll of one of its tasks delays its other tasks, their completions and their timers.
 
 Keep each poll short: give CPU work that cannot yield to the
 [compute service](blocking-service.md#the-compute-service), and a blocking call to the

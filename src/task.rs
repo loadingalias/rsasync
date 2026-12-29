@@ -431,12 +431,10 @@ pub async fn yield_now() {
 /// Makes a timer at the deadline that `deadline` gives for the clock of the timers.
 fn make_timer(deadline: impl FnOnce(&NativeClock) -> Result<Deadline, timer::Reason>) -> Result<Timer, TimerError> {
     let local = current().ok_or(TimerError::NoOwner)?;
-    // The turn of the timers holds the storage while it wakes: a waker that makes a timer then
-    // gets the refusal of an owner with no storage.
-    let mut timers = local.timers.try_borrow_mut().map_err(|_| TimerError::NoTimers)?;
-    let (timers, clock) = timers.as_mut().ok_or(TimerError::NoTimers)?;
+    let mut held = local.engine().ok_or(TimerError::NoTimers)?;
+    let (timers, clock) = held.engine.timers.as_mut().ok_or(TimerError::NoTimers)?;
     let deadline = deadline(clock).map_err(TimerError::Storage)?;
-    // The owner turns a storage only when a timer is due (`Local::fire_timers`), so its tick can be
+    // The owner turns a storage only when a timer is due (`Engine::fire_timers`), so its tick can be
     // old. A turn brings it to the clock, so the range of the deadline counts from now.
     // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
     let made = match timers.insert(deadline) {
@@ -455,8 +453,9 @@ fn make_timer(deadline: impl FnOnce(&NativeClock) -> Result<Deadline, timer::Rea
 pub enum TimerError {
     /// No `block_on` runs on this thread.
     NoOwner,
-    /// The owner has no timer storage: give it one with [`LocalOwner::use_timers`]. A waker that
-    /// calls [`timer()`] while the owner fires its due timers also gets this refusal.
+    /// The owner has no timer storage: give it one with [`LocalOwner::use_timers`]. A waker or a
+    /// destructor that calls [`timer()`] while the owner turns its driver or fires its due timers
+    /// also gets this refusal.
     NoTimers,
     /// The storage refused the timer: it is full, the deadline is after its range, or the deadline
     /// is on another clock domain.

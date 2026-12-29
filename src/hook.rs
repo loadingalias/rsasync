@@ -242,6 +242,7 @@ pub(crate) fn wake(task: TaskId) {
 }
 
 /// The poll of a movable `task` on this worker starts, and the task `moved` from another worker.
+#[cfg(movable_io)]
 pub(crate) fn transfer(task: TaskId, moved: bool) {
     if moved && let Some(worker) = worker() {
         emit(Event::Transfer { task, worker });

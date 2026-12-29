@@ -1,6 +1,6 @@
 //! The use of a value by its owner thread, and its harvest by another thread while the owner does
-//! not use it: the driver of a movable worker, which a parked worker turns while that worker runs
-//! a long poll.
+//! not use it: the driver and the timers of a movable worker, which a parked worker turns while that
+//! worker runs a long poll.
 //!
 //! The owner pays no read-modify-write and no fence of the CPU for a use on Linux. Only the owner
 //! writes the use flag: it sets the flag, makes a light barrier, and loads the claim. A harvester
@@ -30,6 +30,17 @@ pub(super) struct Gate<T> {
     value: AtomicPtr<T>,
 }
 
+/// One use of the value by its owner. Its drop ends the use.
+pub(super) struct Use<'a>(&'a AtomicBool);
+
+impl Drop for Use<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // Ordering: `Release` publishes the changes of the use to the next harvest.
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl<T> Gate<T> {
     pub(super) fn new() -> Self {
         Self {
@@ -47,9 +58,9 @@ impl<T> Gate<T> {
         self.value.store(value, Ordering::Release);
     }
 
-    /// The owner starts a use: no harvest holds the value until [`Gate::leave`].
+    /// The owner starts a use: no harvest holds the value until the drop of the use. A use starts in no other one.
     #[inline(always)]
-    pub(super) fn enter(&self) {
+    pub(super) fn enter(&self) -> Use<'_> {
         // Ordering: `Relaxed`: the barrier orders the store.
         self.used.store(true, Ordering::Relaxed);
         light_barrier();
@@ -58,13 +69,7 @@ impl<T> Gate<T> {
         while self.claim.load(Ordering::Acquire) {
             hint::spin_loop();
         }
-    }
-
-    /// The owner ends its use.
-    #[inline(always)]
-    pub(super) fn leave(&self) {
-        // Ordering: `Release` publishes the changes of the use to the next harvest.
-        self.used.store(false, Ordering::Release);
+        Use(&self.used)
     }
 
     /// Whether the owner uses the value now.

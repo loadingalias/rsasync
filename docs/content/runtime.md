@@ -296,7 +296,7 @@ one across an `await`.
 A runtime with two or more movable workers runs one more thread, the monitor of the pool. Its name
 is `rsasync-monitor`. While a movable worker runs, the monitor wakes each millisecond. When a task
 waited a whole millisecond in the queue of a busy worker, the monitor wakes a parked worker, which
-takes the task. So a ready task waits at most about 2 ms for a worker that a long poll holds. See
+takes the task. So a ready task, or a due timer, waits at most about 2 ms for a worker that a long poll holds. See
 [A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker).
 
 - In an idle pool, the monitor waits with no deadline and uses no CPU. The first worker that comes

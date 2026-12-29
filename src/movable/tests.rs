@@ -6,7 +6,7 @@ use core::assert_matches;
 use core::future::{Future, poll_fn};
 use core::mem;
 use core::net::SocketAddr;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -984,6 +984,30 @@ fn a_receive_ends_soon_after_its_bytes_while_its_home_holds_its_thread(backend: 
     assert!(
         waited < Duration::from_millis(20),
         "on {backend:?}, the receive waited {waited:?} for the poll of its home"
+    );
+}
+
+/// A local task holds the worker of 10,000 timers in one poll of 500 ms, and the other worker is parked. The
+/// parked worker fires all of them, so the task of the timers goes on within 100 ms after their deadline.
+#[test]
+fn timers_fire_soon_after_their_deadline_while_their_home_holds_its_thread() {
+    const TIMERS: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
+    const AFTER: Duration = Duration::from_millis(20);
+    let runtime = Runtime::builder().movable_workers(2);
+    let runtime = runtime.timers(TIMERS, Duration::from_millis(1)).build().unwrap();
+    let task = runtime.handle().unwrap().spawn_movable(async {
+        let timers: Vec<_> = (0..TIMERS.get()).map(|_| task::sleep(AFTER).unwrap()).collect();
+        let deadline = Instant::now() + AFTER;
+        drop(task::spawn_local(async { thread::sleep(Duration::from_millis(500)) }).unwrap());
+        for timer in timers {
+            timer.await.unwrap();
+        }
+        deadline.elapsed()
+    });
+    let late = task.unwrap().join_blocking().unwrap();
+    assert!(
+        late < Duration::from_millis(100),
+        "the timers waited {late:?} for the poll of their home"
     );
 }
 

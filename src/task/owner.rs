@@ -11,7 +11,7 @@
 use alloc::boxed::Box;
 use core::alloc::AllocError;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell, RefMut};
 use core::future::Future;
 use core::mem::{DropGuard, MaybeUninit};
 use core::panic::AssertUnwindSafe;
@@ -108,7 +108,7 @@ pub(super) trait Park {
     type Error;
 
     /// Does the other work of the home with no wait.
-    fn drive(&mut self, local: &Local) -> Result<(), Self::Error>;
+    fn drive(&mut self, local: &Local, engine: &mut Engine) -> Result<(), Self::Error>;
 
     /// Gives the failure of the home that a poll or a destructor stored, such as a driver that did
     /// not start at its first use. A home that cannot fail stores none.
@@ -120,7 +120,13 @@ pub(super) trait Park {
     /// as a close that a drop in a poll recorded. When that leaves none and [`Local::woken`] gives
     /// `false`, it waits until a signal of the home comes, or until `until` at the latest. Then it
     /// takes what came.
-    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Self::Error>;
+    fn park(
+        &mut self,
+        local: &Local,
+        engine: &mut Engine,
+        until: Option<Until>,
+        awaited: Awaited,
+    ) -> Result<(), Self::Error>;
 }
 
 /// A home with no ring: it has no other work, and it parks its thread.
@@ -129,11 +135,17 @@ pub(super) struct Thread;
 impl Park for Thread {
     type Error = !;
 
-    fn drive(&mut self, _local: &Local) -> Result<(), Self::Error> {
+    fn drive(&mut self, _local: &Local, _engine: &mut Engine) -> Result<(), Self::Error> {
         Ok(())
     }
 
-    fn park(&mut self, local: &Local, until: Option<Until>, awaited: Awaited) -> Result<(), Self::Error> {
+    fn park(
+        &mut self,
+        local: &Local,
+        _engine: &mut Engine,
+        until: Option<Until>,
+        awaited: Awaited,
+    ) -> Result<(), Self::Error> {
         if !local.woken(awaited) {
             park(until.map(Until::remaining));
         }
@@ -178,6 +190,55 @@ impl Source {
     }
 }
 
+/// What the turns of an owner drive. While a long poll holds a movable worker, another worker of its pool turns it
+/// ([`gate`](super::gate)).
+pub(super) struct Engine {
+    /// The home of the operations of the tasks (`ring`).
+    #[cfg(local_io)]
+    pub(super) driver: Option<crate::driver::Driver>,
+    /// The timer storage and the clock of its domain, from `use_timers`.
+    pub(super) timers: Option<(Timers, NativeClock)>,
+}
+
+/// One use of the engine of an owner on its thread. No other worker turns the engine until the drop.
+pub(super) struct Held<'a> {
+    pub(super) engine: RefMut<'a, Engine>,
+    /// The owner of `block_on` has no gate.
+    #[cfg(movable_io)]
+    _gate: Option<super::gate::Use<'a>>,
+}
+
+impl Engine {
+    /// Fires the due timers, at most `TIMERS_PER_TURN`. Gives whether more timers are due, and the
+    /// next turn of the timers that has work, or `None` with no waiting timer. It is at most the
+    /// deadline of the next timer and the coarsening of the storage after it.
+    fn fire_timers(&mut self) -> (bool, Option<Until>) {
+        let Some((timers, clock)) = &mut self.timers else {
+            return (false, None);
+        };
+        // A storage with no waiting timer needs no read of the clock.
+        let Some(next) = timers.next_turn() else {
+            return (false, None);
+        };
+        let now = clock.now();
+        if !timers.has_work(next, now) {
+            return (false, Some(Until::new(next, *clock)));
+        }
+        // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
+        let due = timers.turn(now, TIMERS_PER_TURN).unwrap_or(false);
+        (due, timers.next_turn().map(|next| Until::new(next, *clock)))
+    }
+
+    /// A turn on the thread of another worker. Gives whether more work is ready. A failure of the driver comes again
+    /// at the next turn of its owner.
+    #[cfg(movable_io)]
+    pub(super) fn turn(&mut self) -> bool {
+        let (due, _) = self.fire_timers();
+        let turned = self.driver.as_mut().map(crate::driver::Driver::turn);
+        due || matches!(turned, Some(Ok(turned)) if turned.more())
+    }
+}
+
 /// The state of each slot is in its `own`, which only this thread changes: the generation of its task above
 /// `GENERATION_SHIFT`, which the remote word of the slot holds too, and the bits `QUEUED`, `RUNNING`, `NOTIFIED`,
 /// `CANCELLED`, and `LIVE`.
@@ -186,11 +247,8 @@ pub(super) struct Local {
     pub(super) budget: Budget,
     /// The first and the last slot of the local ready queue. In an empty one, the first is `END`.
     ready: Cell<(u32, u32)>,
-    /// The driver of this owner, the home of the operations of its tasks (`ring`).
-    #[cfg(local_io)]
-    pub(super) driver: RefCell<Option<crate::driver::Driver>>,
-    /// The pool and the lane of a movable worker: a parked worker of the pool can harvest the
-    /// driver while this owner does not use it (`gate`).
+    pub(super) engine: RefCell<Engine>,
+    /// The pool and the lane of a movable worker.
     #[cfg(movable_io)]
     pub(super) worker: core::cell::OnceCell<(Arc<super::Pool>, u32)>,
     /// The limits of the driver that this owner makes at the first operation that needs a home,
@@ -220,8 +278,6 @@ pub(super) struct Local {
     root: Waker,
     /// The poll budget of each poll of a task or of the root (`crate::coop`).
     pub(super) poll_budget: Cell<u32>,
-    /// The timer storage of the owner and the clock of its domain, from `use_timers`.
-    pub(super) timers: RefCell<Option<(Timers, NativeClock)>>,
     pub(super) waiting: List,
     _charge: Permit,
 }
@@ -264,8 +320,11 @@ impl Local {
             shared,
             budget: budget.clone(),
             ready: Cell::new((END, END)),
-            #[cfg(local_io)]
-            driver: RefCell::new(None),
+            engine: RefCell::new(Engine {
+                #[cfg(local_io)]
+                driver: None,
+                timers: None,
+            }),
             #[cfg(movable_io)]
             worker: core::cell::OnceCell::new(),
             #[cfg(local_io)]
@@ -283,7 +342,6 @@ impl Local {
             lifecycle: core::cell::OnceCell::new(),
             root: Waker::from(root),
             poll_budget: Cell::new(super::DEFAULT_POLL_BUDGET.get()),
-            timers: RefCell::new(None),
             waiting: List::new(),
             _charge: charge,
         })
@@ -567,13 +625,25 @@ impl Local {
     /// With nothing ready, the home parks, and its wait submits the pushed work in its one entry.
     /// The next turn polls the tasks of the completions.
     fn settle<P: Park>(&self, home: &mut P, awaited: Awaited) -> Result<(), P::Error> {
-        let (due, until) = self.fire_timers();
+        let mut held = self.engine().expect("no use of the engine runs between two turns");
+        let (due, until) = held.engine.fire_timers();
         if due || self.woken(awaited) {
             #[cfg(replay_io)]
             crate::replay::step();
-            return home.drive(self);
+            return home.drive(self, &mut held.engine);
         }
-        home.park(self, until, awaited)
+        home.park(self, &mut held.engine, until, awaited)
+    }
+
+    /// The engine, for one use of this thread. Gives `None` in another use, such as a turn that calls a waker. It is
+    /// inline in each call of the driver: the access is a few loads, and a call costs a frame.
+    #[inline(always)]
+    pub(super) fn engine(&self) -> Option<Held<'_>> {
+        Some(Held {
+            engine: self.engine.try_borrow_mut().ok()?,
+            #[cfg(movable_io)]
+            _gate: (self.worker.get()).map(|(pool, lane)| pool.gate(*lane).enter()),
+        })
     }
 
     /// Gives the owner `timers`, driven on `clock`, in place of its storage before.
@@ -581,34 +651,10 @@ impl Local {
         if timers.domain() != clock.domain() {
             return Err(TimeError::DomainMismatch);
         }
-        let before = self.timers.replace(Some((timers, clock)));
+        let before = self.engine.borrow_mut().timers.replace((timers, clock));
         // The drop of the storage before closes it: each of its timers gives `Closed`.
         drop(before);
         Ok(())
-    }
-
-    /// Fires the due timers, at most `TIMERS_PER_TURN`. Gives whether more timers are due, and the
-    /// next turn of the timers that has work, or `None` with no waiting timer. It is at most the
-    /// deadline of the next timer and the coarsening of the storage after it.
-    fn fire_timers(&self) -> (bool, Option<Until>) {
-        // The turn wakes the tasks of the timers, and the storage stays borrowed in its place
-        // meanwhile: a waker that makes a timer gets a refusal (`timer()`). No other borrow is
-        // active here: each one ends in its call, and `use_timers` cannot run during `block_on`.
-        let mut timers = self.timers.borrow_mut();
-        let Some((timers, clock)) = timers.as_mut() else {
-            return (false, None);
-        };
-        // A storage with no waiting timer needs no read of the clock.
-        let Some(next) = timers.next_turn() else {
-            return (false, None);
-        };
-        let (now, clock) = (clock.now(), *clock);
-        if !timers.has_work(next, now) {
-            return (false, Some(Until::new(next, clock)));
-        }
-        // No mismatch: `use_timers` checked that the clock is on the domain of the storage.
-        let due = timers.turn(now, TIMERS_PER_TURN).unwrap_or(false);
-        (due, timers.next_turn().map(|next| Until::new(next, clock)))
     }
 
     /// The live tasks.

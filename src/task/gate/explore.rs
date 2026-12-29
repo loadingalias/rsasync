@@ -33,12 +33,11 @@ fn a_harvest_never_uses_the_value_while_its_owner_uses_it_or_after_its_withdrawa
                 drop(cell);
             })
         };
-        gate.enter();
+        let in_use = gate.enter();
         bump(&cell);
-        gate.leave();
+        drop(in_use);
         gate.publish(core::ptr::null_mut());
-        gate.enter();
-        gate.leave();
+        drop(gate.enter());
         bump(&cell);
         harvester.join().unwrap();
     });
