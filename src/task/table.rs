@@ -79,8 +79,9 @@ pub(super) struct Slot<O: Owner> {
     pub(super) word: AtomicU64,
     /// The wakers and the cancel handles of the tasks of this slot, and one for the owner.
     holders: AtomicU64,
-    /// The task. The thread that holds the slot is its one accessor: the spawn, from its take of
-    /// the free slot to its start, and then the thread that polls it. The slot word orders each change of holder.
+    /// The task. The thread that holds the slot is its one accessor: the spawn, from its take of the free
+    /// slot to its start, and then the thread that polls it, or that schedules it, up to the push of its
+    /// entry. The slot word orders each change of holder.
     task: UnsafeCell<Option<Entry>>,
     /// The owner, whose table holds this slot.
     owner: *const O,
@@ -102,8 +103,8 @@ pub(super) struct Slot<O: Owner> {
 unsafe impl<O: Owner> Send for Slot<O> {}
 
 #[expect(unsafe_code, reason = "the task has one accessor at a time, the holder of its slot")]
-// SAFETY: the task is accessed only through `run` and `put`, whose callers hold the slot. `own` is atomic, or only the
-// thread of a local owner uses it. The rest is atomic or never changes.
+// SAFETY: the task is accessed only through `run`, `put` and `task`, whose callers hold the slot. `own` is atomic, or
+// only the thread of a local owner uses it. The rest is atomic or never changes.
 unsafe impl<O: Owner> Sync for Slot<O> {}
 
 impl<O: Owner> Slot<O> {

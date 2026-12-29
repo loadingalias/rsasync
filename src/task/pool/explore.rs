@@ -5,7 +5,7 @@
 //! that races the return of a worker from its park leaves its mark with no worker on its way, so no
 //! later balance wakes a parked worker; each worker waits, and none of them reads the
 //! readiness queue; a wake of a scheduled task publishes nothing, and the poll that follows misses
-//! its event; two spawns get one free slot.
+//! its event; a worker reads the slot of a task that it woke after a thief freed it; two spawns get one free slot.
 
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -122,6 +122,43 @@ fn a_wake_of_a_scheduled_task_is_not_lost() {
         });
         pool.turn(0, || 0, &mut || 0);
         other.join().unwrap();
+        pool.turn(0, || 0, &mut || 0);
+        assert!(matches!(handle.join_blocking(), Ok(())));
+    });
+}
+
+/// A worker wakes an idle task into its own queue, as at an event of a socket. The other worker can steal and end the
+/// task at once, and the next spawn then writes its slot. So the wake reads the slot only before the push.
+#[test]
+fn the_wake_of_a_worker_does_not_read_a_slot_that_a_thief_frees() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(3);
+    // Three turns and two spawns.
+    model.max_branches = 2_000;
+    model.check(|| {
+        let pool = pool(1);
+        let (first_poll, started) = loom::sync::mpsc::channel();
+        let mut first_poll = Some(first_poll);
+        let task = poll_fn(move |cx| {
+            first_poll.take().map_or(Poll::Ready(()), |first_poll| {
+                first_poll.send(cx.waker().clone()).unwrap();
+                Poll::Pending
+            })
+        });
+        let handle = Pool::spawn(Some(&pool), task, Place::Here).unwrap();
+        // After its turn, this thread is still worker 0.
+        pool.turn(0, || 0, &mut || 0);
+        let waker = started.recv().unwrap();
+        let thief = {
+            let pool = Arc::clone(&pool);
+            loom::thread::spawn(move || {
+                pool.turn(1, || 0, &mut || 0);
+                // The pool has one slot, so this spawn needs the end of the first task.
+                drop(Pool::spawn(Some(&pool), async {}, Place::Here));
+            })
+        };
+        waker.wake();
+        thief.join().unwrap();
         pool.turn(0, || 0, &mut || 0);
         assert!(matches!(handle.join_blocking(), Ok(())));
     });

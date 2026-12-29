@@ -519,6 +519,14 @@ impl Shared {
     fn schedule(&self, slot: &Slot<Self>) {
         match self.lane_of_thread() {
             Some(lane) => {
+                // With many tasks, their memory is in no cache. The tasks that this worker wakes together then
+                // load together.
+                #[expect(unsafe_code, reason = "the wake made this thread the holder of the slot")]
+                // SAFETY: the change of the slot word took an idle task, so this thread is the one accessor
+                // until the push.
+                if let Some(task) = unsafe { slot.task() } {
+                    task.prefetch();
+                }
                 if TURNING.with(Cell::get) {
                     // Ordering: `Relaxed`: a hint.
                     self.lanes[lane as usize].woke(slot.own.lane.load(Ordering::Relaxed) != lane);
