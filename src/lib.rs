@@ -26,7 +26,6 @@
 //! | [`clock`], [`time`], [`timer`] | Read clocks, compute deadlines, and keep bounded timers |
 //! | `blocking` | Run blocking calls and compute jobs on a bounded number of threads |
 //! | `driver`, `udp` | Drive the I/O in a loop of your own, or do datagram I/O on any socket |
-//! | `ktls` | Let the Linux kernel seal and open the TLS records of a TCP stream |
 //! | `xdp`, `bpf` | Send and receive the packets of a Linux interface past its network stack, and steer them with a program |
 //! | `adapter` | Give a TCP stream or a file to a crate that needs the I/O traits of `futures-io` or Tokio |
 //! | `hook` | Take the events of the runtime, for example for traces and metrics |
@@ -46,7 +45,6 @@
 //! | `driver` | `driver` and `udp`, with no scheduler |
 //! | `local` | `runtime`, `task`, and `local`. It turns on `driver` |
 //! | `movable` | `movable`, the movable workers of `runtime`, and the movable tasks of `task`. It turns on `local` |
-//! | `ktls` | `ktls`, and the kernel TLS calls of the TCP streams, on Linux. It turns on `driver` |
 //! | `xdp` | `xdp` and `bpf`, on Linux. It turns on `driver` |
 //! | `hook` | `hook` |
 //! | `replay` | `replay`, on Linux and macOS, for tests |
@@ -187,11 +185,6 @@ pub use rstypes::{Refused, buffer, capacity, time};
 #[doc(inline)]
 pub use rssocket::udp;
 
-// Kernel TLS for the streams, so that their users add no dependency on `rssocket`.
-#[cfg(ktls_io)]
-#[doc(inline)]
-pub use rssocket::ktls;
-
 // The packets of an interface, as above.
 #[cfg(xdp_io)]
 #[doc(inline)]
@@ -216,7 +209,6 @@ mod guides {
         #[cfg(target_os = "linux")] "nvme"
         #[cfg(feature = "hook")] "hook"
         #[cfg(feature = "tokio-io")] "io-traits"
-        #[cfg(all(feature = "ktls", target_os = "linux"))] "kernel-tls"
         #[cfg(all(feature = "xdp", target_os = "linux"))] "af-xdp"
         #[cfg(all(feature = "xdp", target_os = "linux"))] "packet-steering"
         #[cfg(feature = "replay")] "testing"

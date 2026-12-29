@@ -52,13 +52,6 @@ macro_rules! values {
 values!(u8, i32, u32, u64, usize, sys::Linger);
 #[cfg(windows)]
 values!(sys::WsaProtocolInfoW);
-#[cfg(all(feature = "ktls", linux_kernel))]
-values!(
-    sys::TlsCryptoInfo,
-    sys::TlsCryptoInfoAesGcm128,
-    sys::TlsCryptoInfoAesGcm256,
-    sys::TlsCryptoInfoChaCha20Poly1305
-);
 // SAFETY: an array has no padding between its elements.
 unsafe impl<T: Value, const N: usize> Value for [T; N] {}
 

@@ -38,6 +38,6 @@ On Linux or macOS with one CPU, use the [driver example](docs/content/driver-onl
 2. [Write a TCP service](docs/content/service.md), or [port a Tokio application](docs/content/tokio-port.md).
 3. [Test your application](docs/content/testing.md) with simulated time and a simulated network. A failure comes back from its seed.
 
-Each minor version before 1.0 can change the API. Applications supply HTTP and handle TLS handshakes.
+Each minor version before 1.0 can change the API. Applications supply HTTP and TLS.
 
 [All guides](docs/content/index.md) · [Apache License 2.0](LICENSE)

@@ -105,8 +105,6 @@ use crate::driver::{Kind, Single, Want};
 use crate::local::submit_any;
 
 pub mod file;
-#[cfg(ktls_io)]
-mod ktls;
 pub mod udp;
 
 pub use file::{Directory, File, rename, unlink};

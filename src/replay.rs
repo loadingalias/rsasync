@@ -33,8 +33,8 @@
 //! run its body on the real system too.
 //!
 //! These things are not a part of a replay: a thread of `std::thread::spawn` and its wakes,
-//! `std::time` and `std::thread::sleep`, a socket that the runtime did not make, a child process, a
-//! signal, and kernel TLS. The files are real. A replay runs the readiness backend of the driver, so it
+//! `std::time` and `std::thread::sleep`, a socket that the runtime did not make, a child process, and a
+//! signal. The files are real. A replay runs the readiness backend of the driver, so it
 //! refuses a driver that must have io_uring.
 
 mod network;

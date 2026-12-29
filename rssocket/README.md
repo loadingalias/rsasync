@@ -7,9 +7,8 @@ sends and receives datagrams with segmentation offload, ECN, packet information,
 on a socket of any runtime. Its `option` module reads and sets a socket option by the type of its
 value. The crate also holds the socket declarations of rsasync.
 
-Three optional features add calls on Linux. `bpf` attaches a packet program to a reuse-port group or to an XDP interface. `xdp`
-sends and receives whole packets of an interface in frames that the process and the kernel share (`AF_XDP`). `ktls` moves the
-TLS records of a TCP socket into the kernel.
+Two optional features add calls on Linux. `bpf` attaches a packet program to a reuse-port group or to an XDP interface. `xdp`
+sends and receives whole packets of an interface in frames that the process and the kernel share (`AF_XDP`).
 
 Each minor version before 1.0 can change the API.
 

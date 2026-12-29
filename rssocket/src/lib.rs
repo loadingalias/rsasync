@@ -8,8 +8,6 @@
 //! - `xdp`, with the `xdp` feature on Linux, sends and receives the packets of one queue of an
 //!   interface in frames that the process shares with the kernel (`AF_XDP`). Its buffers and its
 //!   budget are those of `rstypes::buffer` and `rstypes::capacity`.
-//! - `ktls`, with the `ktls` feature on Linux, installs the TLS 1.3 record layer of a TCP socket in
-//!   the kernel, and sends and receives records of a content type.
 //! - `SockAddrStorage`, `SockAddrInet`, `SockAddrIn`, and `SockAddrIn6` are the socket addresses
 //!   of the kernel, with their conversions to and from `SocketAddr`.
 //! - `option` reads and sets an option of a socket by the type of its value.
@@ -19,9 +17,6 @@
 //!
 //! The declarations, the addresses, and `Control` need only `core`. The calls need the `std`
 //! feature, which is on by default.
-//!
-//! The `ktls` feature, which is off by default, adds `ktls` on Linux: kernel TLS on a TCP socket
-//! that the caller owns. The kernel then does the cryptography of the TLS records.
 //!
 //! The `macos-private-batch` feature, which is off by default, makes `udp::send_batch` and
 //! `udp::recv_batch` of macOS use one call for the batch: the private system calls `sendmsg_x` and
@@ -42,8 +37,6 @@ extern crate std;
 mod addr;
 #[cfg(all(feature = "bpf", linux_kernel, target_os = "linux"))]
 pub mod bpf;
-#[cfg(all(feature = "ktls", linux_kernel))]
-pub mod ktls;
 #[cfg(all(feature = "std", linux_kernel))]
 mod mapping;
 #[cfg(all(feature = "std", socket_io))]

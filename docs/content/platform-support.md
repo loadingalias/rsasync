@@ -23,7 +23,7 @@ The [file system table](files.md#file-systems) gives the results for space alloc
 For a socket you already own, use [datagram I/O](datagram-io.md).
 The [I/O trait adapters](io-traits.md) for TCP streams and files and the [event hook](hook.md) are optional features on Linux, macOS and Windows.
 A [replay](testing.md) of a test runs on Linux and macOS, over readiness and sockets in memory.
-Linux also supports [kernel TLS](kernel-tls.md), [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) through optional features, and [NVMe commands](nvme.md) on io_uring.
+Linux also supports [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) through optional features, and [NVMe commands](nvme.md) on io_uring.
 
 ## Evidence today
 
@@ -63,8 +63,6 @@ The optional [packet steering](packet-steering.md) and [AF_XDP](af-xdp.md) tests
 The [NVMe](nvme.md) tests need root and a namespace that they overwrite, which `RSASYNC_NVME=ng1n1` names. One of them needs Flexible Data Placement.
 The two [polled I/O](files.md#polled-io) tests need root and a block device with a poll queue, which `RSASYNC_POLLED=nullb0` names. They overwrite it.
 `sudo modprobe null_blk memory_backed=1 gb=1` makes such a device in memory.
-On Linux, load the module of [kernel TLS](kernel-tls.md) before the default run: `sudo modprobe tls`.
-The refusal test of kernel TLS needs an unprivileged process with the `tls` module absent at run time.
 A test outside the selected group counts as skipped.
 
 ## Linux C libraries

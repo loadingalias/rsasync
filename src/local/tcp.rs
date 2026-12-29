@@ -33,9 +33,6 @@ use crate::driver::{
 use crate::sync::Arc;
 use crate::task::with_driver_task;
 
-#[cfg(ktls_io)]
-mod ktls;
-
 /// A listening TCP socket whose home is the driver of the owner of this thread.
 ///
 /// An accept borrows the listener, so one accept runs at a time. A drop of the listener closes it,

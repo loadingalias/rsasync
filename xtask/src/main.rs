@@ -86,7 +86,7 @@ const LOOM_FLAGS: &str = "--cfg loom -C debug-assertions";
 const WORKSPACE: &[&str] = &[
     "--workspace",
     "--features",
-    "rsasync/futures-io,rsasync/tokio-io,rsasync/ktls,rsasync/xdp,rsasync/replay",
+    "rsasync/futures-io,rsasync/tokio-io,rsasync/xdp,rsasync/replay",
 ];
 
 /// The keywords of a TLC configuration file.
@@ -267,7 +267,8 @@ impl Repo {
 
     /// Lint each feature with its tests in isolation. Cargo combines the features of a workspace
     /// build, which can hide a dependency on the driver, the scheduler, or the movable pool. The
-    /// features `bpf`, `ktls`, and `xdp` have code only on Linux, so lint a Linux target too. Only the target of the caller applies here. Windows has no NTP publisher.
+    /// features `bpf` and `xdp` have code only on Linux, so lint a Linux target too. Only the target of
+    /// the caller applies here. Windows has no NTP publisher.
     fn clippy_alone(&self, scope: &[&str]) -> Result<(), Failure> {
         let windows = target(scope).iter().any(|arg| arg.contains("windows"));
         let tests = |feature| ["--package", "rsasync", "--no-default-features", "--features", feature];
@@ -277,7 +278,6 @@ impl Repo {
             ("clippy driver tests", &tests("driver")),
             ("clippy local tests", &tests("local")),
             ("clippy movable tests", &tests("movable")),
-            ("clippy ktls tests", &tests("ktls")),
             ("clippy xdp tests", &tests("xdp")),
             ("clippy replay tests", &tests("replay")),
             ("clippy futures-io tests", &tests("futures-io")),

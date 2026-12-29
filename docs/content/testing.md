@@ -144,7 +144,7 @@ turns. The order of the tasks of one worker stays [the order of their wakes](sch
 - A `HashMap` of `std` has random keys, so its order can change the run. Use a `BTreeMap`, or a hasher with a fixed seed.
 - The files are real. Pipes, IPC streams, children, signals, and the descriptor of a `driver::Readiness` are too, and
   the kernel selects when they are ready.
-- `TcpStream::into_fd` gives a descriptor with no connection. Use `detach` and `attach` between two workers. The replay has no kernel TLS and no packet steering, and a
+- `TcpStream::into_fd` gives a descriptor with no connection. Use `detach` and `attach` between two workers. The replay has no packet steering, and a
   zero-copy send copies.
 - A replay runs the [epoll](epoll.md) or the [kqueue](kqueue.md) backend, so `Config::backend(Backend::IoUring)` is
   refused. The native tests of your program still cover io_uring, and Windows.

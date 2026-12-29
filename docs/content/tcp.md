@@ -34,7 +34,6 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::admit(&mut writer, lease)` | Nothing | `u64`, at once: the offset after the last byte of the lease | `Refused<Lease>`, with the lease |
 | `Driver::admit_vectored(&mut writer, &mut leases)` | Nothing | `u64`, at once: the offset after the last byte of all of the leases | `Refused<usize>`, with the index of the first lease that the queue did not take. That lease and the later ones stay in `leases` |
 | `Driver::admit_file(&mut writer, range)` | Nothing | `u64`, at once: the offset after the last byte of a range of a file. On Linux and macOS. See [Send a file](#send-a-file) | `Refused<FileRange>`, with the range |
-| `Driver::install_send_keys`, `Driver::install_receive_keys`, `Driver::admit_record`, `Driver::received_record` | Nothing | At once. On Linux, with the feature `ktls`. See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) | `Refused<Lease>` of `admit_record`, with the lease |
 | `Driver::accepted(&writer)` | Nothing | `io::Result<Accepted>`, at once, with no system call | None |
 | `Driver::poll_room(&mut writer, len, cx)`, `Driver::poll_settled(&mut writer, end, cx)` | Nothing | `Poll<io::Result<()>>` | None |
 
@@ -591,7 +590,6 @@ same as on the driver.
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr` |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.admit_vectored(&mut leases)`, `stream.accepted()` | `Driver::set_send_limits`, charged to the budget of the runtime, `Driver::admit`, `Driver::admit_vectored`, `Driver::accepted` |
 | `stream.admit_file(range)` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
-| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.room(len)`, `stream.settled(end)` | `Driver::poll_room`, `Driver::poll_settled`. The future is a `rsasync::local::SendWait` |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 | `stream.into_fd()`, `TcpStream::adopt(fd)` | `Driver::release_stream`, `Driver::adopt_stream` |
@@ -853,7 +851,6 @@ only its operations have a home:
 | `stream.peer_addr()`, `stream.local_addr()` | `Driver::peer_addr`, `Driver::local_addr`, with no driver |
 | `stream.set_send_limits(limits)`, `stream.admit(lease)`, `stream.admit_vectored(&mut leases)`, `stream.accepted()`, `stream.room(len)`, `stream.settled(end)`, and the same on `movable::WriteHalf` | The [send queue](#send-in-order-through-a-queue) of `Driver::set_send_limits`, charged to the budget of the runtime. One drain at a time sends the regions, at the worker where an admission started it, so the regions go in order while the task moves. `accepted`, `room`, and `settled` need no driver. A close and a drop of the stream cancel the drain at its home, and the close ends after its end |
 | `stream.admit_file(range)`, and the same on `movable::WriteHalf` | `Driver::admit_file`, on Linux and macOS. See [Send a file](#send-a-file) |
-| `stream.install_send_keys`, `stream.install_receive_keys`, `stream.admit_record`, `stream.recv_record` | See [Kernel TLS](kernel-tls.md#use-kernel-tls-on-a-stream) |
 | `stream.close()`, `listener.close()` | `Driver::close`, `Driver::close_listener` |
 
 Each call gives a `rsasync::movable::Operation` future, with `cancel()` and the same outputs as

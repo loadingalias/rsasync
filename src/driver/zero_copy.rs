@@ -142,8 +142,8 @@ impl Form {
 }
 
 /// Whether the kernel refused a zero-copy send with `result` and took no byte: the pinned pages or
-/// the notices of the process are at a limit (`RLIMIT_MEMLOCK`, `optmem_max`), or the socket has
-/// kernel TLS. A send queue copies from then on.
+/// the notices of the process are at a limit (`RLIMIT_MEMLOCK`, `optmem_max`), or the socket has an
+/// upper-layer protocol such as kernel TLS. A send queue copies from then on.
 pub(super) const fn refused(result: i32) -> bool {
     matches!(result.saturating_neg(), ENOMEM | tcp::ENOBUFS | EOPNOTSUPP)
 }

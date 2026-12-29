@@ -33,10 +33,6 @@ local = ["driver", "dep:rscrypto", "rstypes/poll-budget"]
 # `rsasync::movable`. A movable worker is an owner of `local`, as `block_on` is. Without it, a
 # build has no pool and no movable code.
 movable = ["local"]
-# Kernel TLS on the TCP streams, on Linux: `rsasync::ktls` and the record calls of the streams. The
-# feature is off by default, because the kernel then does the cryptography of the records. It has no
-# effect on another target.
-ktls = ["driver", "rssocket?/ktls"]
 # Whole packets of a network interface on Linux: the AF_XDP sockets of `rsasync::xdp`, and the packet
 # programs of `rsasync::bpf`. It has no effect on another target.
 xdp = ["driver", "rssocket?/xdp"]
@@ -91,10 +87,6 @@ loom.workspace = true
 [target.'cfg(all(not(loom), any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))'.dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["io"] }
 tokio = { version = "1.51.6", default-features = false, features = ["io-util"] }
-
-# The kTLS tests open and seal each record with the AEAD of rscrypto, independently of the kernel.
-[target.'cfg(all(not(loom), any(target_os = "linux", target_os = "android")))'.dev-dependencies]
-rscrypto = { workspace = true, features = ["alloc", "aes-gcm", "chacha20poly1305"] }
 
 # The replay of a program that uses each part of a runtime, and its events.
 [[test]]

@@ -72,8 +72,6 @@ pub(crate) use home::LocalTask;
 mod idle;
 #[cfg(target_os = "windows")]
 mod iocp;
-#[cfg(ktls_io)]
-mod ktls;
 #[cfg(target_os = "windows")]
 mod registered;
 #[cfg(target_os = "windows")]
@@ -223,10 +221,6 @@ pub(crate) use file::{
 };
 #[cfg(all(movable_io, target_os = "windows"))]
 pub(crate) use ipc::Listening;
-#[cfg(all(any(local_io, movable_io), ktls_io))]
-pub(crate) use ktls::ReceivedRecord;
-#[cfg(all(movable_io, ktls_io))]
-pub(crate) use ktls::{install_plain, plain_record};
 #[cfg(movable_io)]
 pub(crate) use pipe::End as PipeEnd;
 #[cfg(movable_io)]
@@ -874,9 +868,9 @@ pub(crate) enum Payload {
     /// The regions of a zero-copy send of a movable send queue, until its release notice.
     #[cfg(all(movable_io, linux_kernel))]
     Lent(plain::Lent),
-    /// The step of a part of the send queue of a stream of the driver that goes alone.
+    /// The step of a file range of the send queue of a stream of the driver.
     #[cfg(unix)]
-    Part(range::PartSend),
+    Range(range::RangeSend),
     /// The descriptor of a wait for readiness or of an NVMe command, which stays open until its end,
     /// and the lease of a write command.
     #[cfg(unix)]
@@ -1003,13 +997,13 @@ impl Payload {
         }
     }
 
-    /// The step of a part of a send queue that goes alone.
+    /// The step of a file range of a send queue.
     #[cfg(unix)]
-    fn part(&mut self) -> Option<&mut range::PartSend> {
+    fn range(&mut self) -> Option<&mut range::RangeSend> {
         match self {
-            Self::Part(send) => Some(send),
+            Self::Range(send) => Some(send),
             #[cfg(movable_io)]
-            Self::Queued { front, .. } => front.part.as_mut(),
+            Self::Queued { front, .. } => front.range.as_mut(),
             _ => None,
         }
     }
@@ -1634,9 +1628,6 @@ struct Owned {
     /// The lock file of an IPC listener, whose lock lives while the socket lives.
     #[cfg(any(linux_kernel, target_vendor = "apple"))]
     lock: Option<OwnedFd>,
-    /// The kernel opens the TLS records that the stream receives, as a receive of a record found.
-    #[cfg(ktls_io)]
-    opens: bool,
     /// The ticket of a connection.
     ticket: Option<Ticket>,
 }
@@ -2156,10 +2147,6 @@ impl Resources {
         slot.directions.unshelve(&mut self.shelf);
         slot.directions = tcp::Directions::default();
         slot.running = 0;
-        #[cfg(ktls_io)]
-        {
-            slot.opens = false;
-        }
         slot.next_free = self.first_free;
         self.first_free = resource.index();
         self.free += 1;

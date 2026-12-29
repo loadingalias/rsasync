@@ -65,7 +65,7 @@ use super::iocp::sys;
 use super::plan::Left;
 use super::plan::Ticket;
 #[cfg(unix)]
-use super::range::{FileRange, Part, PartSend, Parts};
+use super::range::{FileRange, RangeSend, Ranges};
 use super::tcp::{self, Accepted, Directions, Regions, SendLimits, SendProgress, TcpOptions, Want};
 use super::udp::{Datagram, Datagrams};
 #[cfg(linux_kernel)]
@@ -156,9 +156,6 @@ pub(crate) struct Descriptor {
     /// The last receive did not fill its buffer, so the socket is likely empty: the next receive
     /// waits for data before its first try (`IORING_RECVSEND_POLL_FIRST`).
     empty: AtomicBool,
-    /// The kernel opens the TLS records that the stream receives, as a receive of a record found.
-    #[cfg(ktls_io)]
-    pub(super) opens: AtomicBool,
     /// The send low-water mark of a stream socket.
     #[cfg(target_vendor = "apple")]
     mark: super::poller::Mark,
@@ -427,8 +424,6 @@ impl Room {
             gate: gate::Gate::new(),
             _lock: lock,
             empty: AtomicBool::new(false),
-            #[cfg(ktls_io)]
-            opens: AtomicBool::new(false),
             #[cfg(target_vendor = "apple")]
             mark: super::poller::Mark::default(),
             #[cfg(linux_kernel)]
@@ -615,12 +610,6 @@ impl Plain {
         self.fd.medium == Medium::Stream
     }
 
-    /// The socket of the operation.
-    #[cfg(ktls_io)]
-    pub(super) fn socket(&self) -> super::Borrowed<'_> {
-        borrow(&self.fd.fd)
-    }
-
     /// What an operation of the movable file `fd` keeps: the file counts the operation until its
     /// terminal event ([`file_ended`]).
     pub(super) fn file(fd: &PlainFd) -> Self {
@@ -764,7 +753,7 @@ impl Chain {
 }
 
 /// The send queue of the write direction of a movable stream, which each worker reads.
-/// A worker admits a region or a part under its lock. One drain at a time sends them: one
+/// A worker admits a region or a file range under its lock. One drain at a time sends them: one
 /// operation with no future ([`Kind::Queued`]) at the home where an admission started it. After each
 /// send of the kernel, the end of the send takes what waits next, and the operation goes again, at
 /// the same home, while something waits ([`drained`]). So the bytes go in order, also when the
@@ -784,9 +773,9 @@ struct QueueState {
     /// Room for the regions of the next drain, with the capacity of the limit, while no drain
     /// runs.
     spare: Regions,
-    /// The parts that wait and go alone, whose offsets give their places between the regions.
+    /// The file ranges that wait, whose offsets give their places between the regions.
     #[cfg(unix)]
-    parts: Parts,
+    ranges: Ranges,
     progress: SendProgress,
     /// The error number of the send that failed the write direction.
     error: Option<i32>,
@@ -907,22 +896,22 @@ impl QueueState {
         }
     }
 
-    /// The offset after the last byte of `part`, when the queue admits it now, or the reason of its
+    /// The offset after the last byte of `range`, when the queue admits it now, or the reason of its
     /// refusal.
     #[cfg(unix)]
-    fn part_room(&self, part: &Part) -> Result<u64, Reason> {
+    fn range_room(&self, range: &FileRange) -> Result<u64, Reason> {
         self.admits()?;
-        self.progress.part_room(self.limits, part)
+        self.progress.range_room(self.limits, range)
     }
 }
 
-/// What the drain of a [`Queue`] sends now, from the front of that queue: regions, or one part.
+/// What the drain of a [`Queue`] sends now, from the front of that queue: regions, or one file range.
 #[derive(Debug)]
 pub(crate) struct Front {
     pub(super) regions: Regions,
-    /// The next step of a part. There is no region then.
+    /// The next step of a file range. There is no region then.
     #[cfg(unix)]
-    pub(super) part: Option<PartSend>,
+    pub(super) range: Option<RangeSend>,
     /// The fewest bytes of a zero-copy send ([`SendLimits::zero_copy_bytes_min`]).
     #[cfg(linux_kernel)]
     large: Option<NonZeroUsize>,
@@ -941,7 +930,7 @@ impl Front {
         Self {
             regions,
             #[cfg(unix)]
-            part: None,
+            range: None,
             #[cfg(linux_kernel)]
             large: limits.zero_copy_bytes_min,
             #[cfg(linux_kernel)]
@@ -950,14 +939,13 @@ impl Front {
     }
 
     /// Takes away the first `sent` bytes, which went, and gives each of their regions to `keep`.
-    /// Gives the number of the regions and the parts that went in full, and the number of the bytes
+    /// Gives the number of the regions and the ranges that went in full, and the number of the bytes
     /// that a file held.
     fn advance(&mut self, sent: usize, keep: impl FnMut(Lease)) -> (usize, u64) {
         #[cfg(unix)]
-        if let Some(send) = self.part.take() {
-            let (in_file, rest) = send.sent(sent);
-            self.part = rest.map(PartSend::new);
-            return (usize::from(self.part.is_none()), in_file);
+        if let Some(send) = self.range.take() {
+            self.range = send.sent(sent).map(RangeSend::new);
+            return (usize::from(self.range.is_none()), sent as u64);
         }
         let before = self.regions.leases().len();
         self.regions.take_prefix(sent, keep);
@@ -967,14 +955,14 @@ impl Front {
     /// Takes what goes next in `state`. Gives whether something goes.
     fn refill(&mut self, state: &mut QueueState) -> bool {
         #[cfg(unix)]
-        if self.part.is_some() {
+        if self.range.is_some() {
             return true;
         }
         let waiting = state.waiting.leases().len();
         #[cfg(unix)]
-        let waiting = match state.parts.ahead(state.progress.accepted) {
+        let waiting = match state.ranges.ahead(state.progress.accepted) {
             Some(0) => {
-                self.part = state.parts.take_first().map(PartSend::new);
+                self.range = state.ranges.take_first().map(RangeSend::new);
                 return true;
             }
             Some(bytes) => state.waiting.holding(bytes - self.regions.total() as u64),
@@ -1054,7 +1042,7 @@ impl QueueHandle {
             waiting: room()?,
             spare: room()?,
             #[cfg(unix)]
-            parts: Parts::default(),
+            ranges: Ranges::default(),
             progress: SendProgress::default(),
             error: None,
             drain: None,
@@ -1161,7 +1149,8 @@ impl QueueHandle {
     }
 
     /// Admits `range` to the send queue of the stream `socket`, as [`admit`](Self::admit) admits a
-    /// lease.
+    /// lease. Each driver of a runtime has the same blocking service, so the home of the drain has
+    /// the service of `driver`.
     #[cfg(unix)]
     pub(crate) fn admit_file(
         &self,
@@ -1170,59 +1159,44 @@ impl QueueHandle {
         write: &mut Direction,
         range: FileRange,
     ) -> Result<u64, Refused<FileRange>> {
-        self.admit_part(driver, socket, write, Part::File(range))
-            .map_err(|refused| refused.map(|part| part.into_range().expect("a refusal gives the part back")))
-    }
-
-    /// Admits `part` to the send queue of the stream `socket`, as [`admit`](Self::admit) admits a
-    /// lease. Each driver of a runtime has the same blocking service, so the home of the drain has
-    /// the service of `driver`.
-    #[cfg(unix)]
-    pub(super) fn admit_part(
-        &self,
-        driver: &mut Driver,
-        socket: &PlainFd,
-        write: &mut Direction,
-        part: Part,
-    ) -> Result<u64, Refused<Part>> {
-        let (queue, len, in_file) = (&self.0, part.len(), part.in_file());
+        let (queue, len) = (&self.0, range.len());
         let free = write.settle();
         let mut state = queue.lock();
-        if let Err(reason) = free.and_then(|()| state.part_room(&part)) {
-            return Refused::err(reason, part);
+        if let Err(reason) = free.and_then(|()| state.range_room(&range)) {
+            return Refused::err(reason, range);
         }
-        if in_file > 0 && driver.blocking.is_none() {
-            return Refused::err(Reason::Blocking, part);
+        if len > 0 && driver.blocking.is_none() {
+            return Refused::err(Reason::Blocking, range);
         }
-        if len > 0 && !state.parts.made() {
+        if len > 0 && !state.ranges.made() {
             // A release of the charge can wake a task, so the memory comes outside the lock.
             let limits = state.limits;
             drop(state);
-            let parts =
-                charge(Parts::size(limits)).and_then(|charge| Parts::new(limits, charge).ok_or(Reason::Allocation));
-            let parts = match parts {
-                Ok(parts) => parts,
-                Err(reason) => return Refused::err(reason, part),
+            let ranges =
+                charge(Ranges::size(limits)).and_then(|charge| Ranges::new(limits, charge).ok_or(Reason::Allocation));
+            let ranges = match ranges {
+                Ok(ranges) => ranges,
+                Err(reason) => return Refused::err(reason, range),
             };
             state = queue.lock();
-            state.parts = parts;
+            state.ranges = ranges;
         }
         // Only the write half admits, but the drain can fail outside the lock.
-        let end = match state.part_room(&part) {
+        let end = match state.range_room(&range) {
             Ok(end) => end,
-            Err(reason) => return Refused::err(reason, part),
+            Err(reason) => return Refused::err(reason, range),
         };
         if len == 0 {
             return Ok(end);
         }
         if state.drain.is_some() {
-            state.parts.push(end - len, part);
+            state.ranges.push(end - len, range);
         } else {
             let regions = mem::replace(&mut state.spare, Regions::with_capacity(0));
             let limits = state.limits;
             drop(state);
             let front = Front {
-                part: Some(PartSend::new(part)),
+                range: Some(RangeSend::new(range)),
                 ..Front::new(regions, limits)
             };
             let started = driver.start_drain(socket, (front, Arc::clone(queue)));
@@ -1231,14 +1205,14 @@ impl QueueHandle {
                 Ok(drain) => state.drain = Some(drain),
                 Err(refused) => {
                     let reason = refused.reason();
-                    let (Front { regions, part, .. }, _) = refused.into_inner();
+                    let (Front { regions, range, .. }, _) = refused.into_inner();
                     state.spare = regions;
-                    let part = part.map(PartSend::into_part);
-                    return Refused::err(reason, part.expect("a refused drain keeps the part it received"));
+                    let range = range.map(RangeSend::into_range);
+                    return Refused::err(reason, range.expect("a refused drain keeps the range it received"));
                 }
             }
         }
-        state.progress.admit_part(in_file, end);
+        state.progress.admit_range(len, end);
         Ok(end)
     }
 
@@ -1309,7 +1283,7 @@ pub(super) fn drained(held: &mut Held, result: i32, keep: impl FnMut(Lease)) -> 
                 regions,
                 mem::replace(&mut state.waiting, Regions::with_capacity(0)),
                 #[cfg(unix)]
-                (front.part.take(), mem::take(&mut state.parts)),
+                (front.range.take(), mem::take(&mut state.ranges)),
             ));
         } else {
             state.spare = regions;
@@ -1376,15 +1350,9 @@ pub(crate) struct Direction {
 }
 
 impl Direction {
-    /// Whether the direction holds no operation, and no state for a later one.
-    #[cfg(ktls_io)]
-    pub(crate) const fn is_free(&self) -> bool {
-        self.tail.is_none() && self.chain.is_none()
-    }
-
     /// Takes the end of each send whose future dropped, as the next send of the direction does, so that the
-    /// send queue or the keys of kernel TLS can have the direction. [`Reason::Busy`] while a send runs, and
-    /// [`Reason::Failed`] after one that failed the direction.
+    /// send queue can have the direction. [`Reason::Busy`] while a send runs, and [`Reason::Failed`] after
+    /// one that failed the direction.
     pub(crate) fn settle(&mut self) -> Result<(), Reason> {
         if self.tail.is_some() {
             if self.chain.is_none() {
@@ -1966,8 +1934,7 @@ fn received_now(fd: &PlainFd, receive: &Sqe, loan: &mut WriteLoan<Backing>) -> O
     fd.moved(Half::Read, *received.as_ref().unwrap_or(&0));
     if let Some(registration) = fd.registration.get() {
         // A short receive of a stream likely emptied it. A socket can hold the next datagram, and an
-        // error can leave data in the socket, for which no later event comes: `EIO`, for a record of
-        // kernel TLS that a plain receive does not take.
+        // error can leave data in the socket, for which no later event comes.
         let short = received.as_ref().is_ok_and(|&count| count < receive.len as usize);
         registration.received(fd.medium != Medium::Stream || !short);
     }
@@ -1992,7 +1959,7 @@ impl Driver {
         unix,
         expect(
             clippy::result_large_err,
-            reason = "a refusal gives the queue its regions and its part back"
+            reason = "a refusal gives the queue its regions and its range back"
         )
     )]
     fn start_drain(

@@ -1,6 +1,6 @@
 //! The one encoding of the control messages of a datagram: the segment size, the ECN codepoint,
 //! and the local address on send; the segment size, the ECN codepoint, and the local address on
-//! receive. With the `ktls` feature on Linux, also the content type of a kernel TLS record.
+//! receive.
 
 use core::ffi::c_int;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -9,8 +9,6 @@ use core::num::NonZeroU32;
 use crate::udp::{Ecn, Metadata, ScopedIp, Transmit};
 
 use super::sys::{CMSG_HEADER, IP_PKTINFO, IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_TCLASS};
-#[cfg(all(linux_kernel, feature = "ktls"))]
-use super::sys::{SOL_TLS, TLS_GET_RECORD_TYPE, TLS_SET_RECORD_TYPE};
 #[cfg(linux_kernel)]
 use super::sys::{SOL_UDP, UDP_GRO, UDP_SEGMENT};
 
@@ -156,23 +154,6 @@ impl Control {
                 data[6] & SO_EE_CODE_ZEROCOPY_COPIED != 0,
             ))
         })
-    }
-
-    /// Writes the control message of a kernel TLS send: the content type of its records. Gives its
-    /// length, for `msg_controllen`.
-    #[cfg(all(linux_kernel, feature = "ktls"))]
-    pub fn encode_record_type(&mut self, content_type: u8) -> usize {
-        self.push(0, SOL_TLS, TLS_SET_RECORD_TYPE, &[content_type])
-    }
-
-    /// Reads the content type of a received kernel TLS record from the first `len` bytes, or
-    /// `None` when they have no such message.
-    #[cfg(all(linux_kernel, feature = "ktls"))]
-    #[must_use]
-    pub fn decode_record_type(&self, len: usize) -> Option<u8> {
-        self.messages(len)
-            .find(|&(level, kind, data)| level == SOL_TLS && kind == TLS_GET_RECORD_TYPE && !data.is_empty())
-            .map(|(_, _, data)| data[0])
     }
 
     /// The level, the type, and the data of each complete message in the first `len` bytes, in
