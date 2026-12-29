@@ -284,7 +284,7 @@ impl<O: Owner> SlotRef<O> {
     }
 
     #[expect(unsafe_code, reason = "the count keeps the slot")]
-    const fn slot(&self) -> &Slot<O> {
+    pub(super) const fn slot(&self) -> &Slot<O> {
         // SAFETY: the slots live until each count ended.
         unsafe { self.0.as_ref() }
     }
@@ -293,12 +293,6 @@ impl<O: Owner> SlotRef<O> {
     pub(super) fn cancel(&self, generation: u64) {
         let slot = self.slot();
         slot.owner().cancel(slot, generation);
-    }
-
-    /// The index of the slot.
-    #[cfg(all(test, movable_io, not(loom)))]
-    pub(super) const fn index(&self) -> u32 {
-        self.slot().index
     }
 }
 

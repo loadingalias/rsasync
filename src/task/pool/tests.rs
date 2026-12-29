@@ -29,7 +29,7 @@ fn current() -> Arc<Pool> {
 /// The slot of the live task of `handle`.
 fn slot_of<T>(handle: &JoinHandle<T>) -> u32 {
     match handle.cancel_handle().0 {
-        Some(Target::Movable(slot, _)) => slot.index(),
+        Some(Target::Movable(slot, _)) => slot.slot().index,
         _ => panic!("the task is movable and did not end"),
     }
 }
