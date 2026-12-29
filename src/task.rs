@@ -51,7 +51,8 @@
 //! polls the other ready tasks before it polls that task again. Thus a task that loops on leaves
 //! that are always ready cannot keep the thread from the other tasks.
 //!
-//! The budget is [`DEFAULT_POLL_BUDGET`], and [`LocalOwner::set_poll_budget`] changes it. It is not
+//! The budget is [`DEFAULT_POLL_BUDGET`], and [`LocalOwner::set_poll_budget`] changes it. A movable
+//! task with long operations gets fewer leaves, as many as fit in about 10 µs. The budget is not
 //! a guarantee of fairness: the owner cannot stop a poll, so code that uses no leaf runs until it
 //! gives `Pending` or ends. A long computation calls [`yield_now`] between its steps.
 //!

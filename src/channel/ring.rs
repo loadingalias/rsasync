@@ -1,0 +1,272 @@
+//! The values of a bounded channel, between its senders and its receivers.
+//!
+//! # Words
+//!
+//! Each side has one word: `tail` for the sends, and `head` for the receives. A word has the position of the next
+//! operation of its side, above a mark. While the words have no mark, an operation takes its position with one
+//! exchange of its word, and it needs no lock. The holder of the lock of the channel marks both words
+//! ([`Ring::hold`]). From then on, only the holder of the lock changes them. An exchange also reads the mark, so the
+//! holder of the lock knows each operation that came before the mark, and each later one sees the mark.
+//!
+//! An operation with no lock can read an old value of the other word. So it can find no value or no room while there is
+//! one, and only the holder of the lock knows it for sure.
+//!
+//! A position is a lap above the index of a slot. So no operation divides, and a ring has any number of slots.
+//!
+//! # Slots
+//!
+//! A slot has a turn: twice the lap whose send can write it, and one more while it holds that value. The send of a
+//! position waits until the turn names its lap, and the receive waits until the turn tells that the value is there.
+//! So one thread at a time uses the value of a slot, and the turn orders the two.
+
+use alloc::boxed::Box;
+use core::alloc::{AllocError, Layout};
+use core::mem::MaybeUninit;
+
+use crate::memory::items;
+use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{UnsafeCell, pause};
+
+/// The mark of a word: only the holder of the lock changes it.
+const HELD: u64 = 1;
+/// The distance of two positions in a word.
+const ONE: u64 = HELD << 1;
+/// The units of the poll budget that a send into the last quarter of the ring spends more. So a task that sends faster
+/// than the receivers take yields its worker before the ring is full, which costs less than a wait and a wake.
+const NEARLY_FULL: u32 = 31;
+
+/// Words that many threads change, on cache lines of their own, also on targets with lines of 128 bytes.
+#[repr(align(128))]
+struct Line<T>(T);
+
+struct Slot<T> {
+    turn: AtomicU32,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+/// Why an operation with no lock did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Miss {
+    /// The words have their mark, so the operation has to take the lock.
+    Held,
+    /// The operation found no room for a send, or no value for a receive.
+    Wait,
+}
+
+pub(super) struct Ring<T> {
+    slots: Box<[Slot<T>]>,
+    /// The bits of a word below its lap.
+    lap: u32,
+    /// The most values that the ring takes with no lock.
+    capacity: u32,
+    /// The word of the sends, and a position before which the last quarter is free, from an earlier look at `head`.
+    tail: Line<(AtomicU64, AtomicU64)>,
+    head: Line<AtomicU64>,
+}
+
+#[expect(unsafe_code, reason = "the turn of a slot gives its value to one thread at a time")]
+// SAFETY: a value moves from the thread of its send to the thread of its receive, which `T: Send` permits. No two
+// threads use the value of a slot at the same time.
+unsafe impl<T: Send> Sync for Ring<T> {}
+
+impl<T> Ring<T> {
+    /// The bytes of `slots` slots.
+    pub(super) fn size(slots: u32) -> Option<usize> {
+        Layout::array::<Slot<T>>(usize::try_from(slots).ok()?)
+            .ok()
+            .map(|layout| layout.size())
+    }
+
+    /// A ring of `slots` slots, of which a send with no lock fills at most `capacity`.
+    pub(super) fn new(capacity: u32, slots: u32) -> Result<Self, AllocError> {
+        Ok(Self {
+            slots: items(slots, |_| Slot {
+                turn: AtomicU32::new(0),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            })?,
+            lap: ONE.trailing_zeros() + (slots - 1).bit_width(),
+            capacity,
+            tail: Line((AtomicU64::new(0), AtomicU64::new(0))),
+            head: Line(AtomicU64::new(0)),
+        })
+    }
+
+    pub(super) const fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// The index of the slot of the position of `word`.
+    const fn index(&self, word: u64) -> u64 {
+        (word & ((1 << self.lap) - 1)) / ONE
+    }
+
+    /// The slot of the position of `word`, and its turn for the send.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an index is less than the number of slots, and a turn is compared only with a near one"
+    )]
+    fn slot(&self, word: u64) -> (&Slot<T>, u32) {
+        (&self.slots[self.index(word) as usize], ((word >> self.lap) as u32) << 1)
+    }
+
+    /// `word`, `count` positions later: at most one lap. The mark stays.
+    const fn after(&self, word: u64, count: u32) -> u64 {
+        let (slots, count) = (self.slots.len() as u64, count as u64);
+        let later = word + count * ONE;
+        if self.index(word) + count < slots {
+            later
+        } else {
+            later + (1 << self.lap) - slots * ONE
+        }
+    }
+
+    /// Whether the ring has no value. A hint.
+    pub(super) fn is_empty(&self) -> bool {
+        (self.tail.0.0.load(Ordering::Relaxed) ^ self.head.0.load(Ordering::Relaxed)) & !HELD == 0
+    }
+
+    /// Sends the value, if the words have no mark and the ring has room.
+    #[inline]
+    pub(super) fn send(&self, value: &mut Option<T>) -> Result<(), Miss> {
+        let Line((tail, room)) = &self.tail;
+        let mut round = 0;
+        loop {
+            // Ordering: `Relaxed`, as each access of a word: the exchange checks it, and the turn orders the value.
+            let word = tail.load(Ordering::Relaxed);
+            if word & HELD != 0 {
+                return Err(Miss::Held);
+            }
+            let mut nearly_full = false;
+            if word >= room.load(Ordering::Relaxed) {
+                let head = self.head.0.load(Ordering::Relaxed) & !HELD;
+                if word >= self.after(head, self.capacity) {
+                    return Err(Miss::Wait);
+                }
+                let last_quarter = self.after(head, self.capacity - self.capacity / 4);
+                nearly_full = word >= last_quarter;
+                if !nearly_full {
+                    room.store(last_quarter, Ordering::Relaxed);
+                }
+            }
+            // A future that ran to its end holds no value, and it takes no position.
+            if value.is_none() || self.take_position(tail, word) {
+                if nearly_full {
+                    crate::coop::spend(NEARLY_FULL);
+                }
+                if let Some(value) = value.take() {
+                    self.write(word, value);
+                }
+                return Ok(());
+            }
+            pause(round.min(2));
+            round += 1;
+        }
+    }
+
+    /// Takes the next value, if the words have no mark.
+    #[inline]
+    pub(super) fn receive(&self) -> Result<T, Miss> {
+        let (mut round, mut last) = (0, 0);
+        loop {
+            let word = self.head.0.load(Ordering::Relaxed);
+            if word & HELD != 0 {
+                return Err(Miss::Held);
+            }
+            let (slot, turn) = self.slot(word);
+            // The exchange comes after the value: a receive that waits for the value of its position would hold back
+            // each later one.
+            if slot.turn.load(Ordering::Relaxed) == turn | 1 {
+                if self.take_position(&self.head.0, word) {
+                    return Ok(self.read(word));
+                }
+            } else if self.tail.0.0.load(Ordering::Relaxed) & !HELD == word {
+                return Err(Miss::Wait);
+            }
+            // Another receive took the value, or its send still writes it. While the head stays, the system can have
+            // stopped the thread of that send, so the pauses then grow to a sleep.
+            if word != last {
+                round = round.min(2);
+            }
+            pause(round);
+            (round, last) = (round + 1, word);
+        }
+    }
+
+    /// Takes the position of `word` from `side`.
+    fn take_position(&self, side: &AtomicU64, word: u64) -> bool {
+        side.compare_exchange_weak(word, self.after(word, 1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Marks the words: from now on, only the holder of the lock changes them. Gives the number of values, also those
+    /// that a send still writes. Only the holder of the lock calls it.
+    #[expect(clippy::cast_possible_truncation, reason = "the ring has at most `u32::MAX` slots")]
+    pub(super) fn hold(&self) -> u32 {
+        // An addition sets the mark, which no word has now. It is one instruction, also on x86-64.
+        let tail = self.tail.0.0.fetch_add(HELD, Ordering::Relaxed);
+        let head = self.head.0.fetch_add(HELD, Ordering::Relaxed);
+        let laps = (tail >> self.lap) - (head >> self.lap);
+        (laps * self.slots.len() as u64 + self.index(tail) - self.index(head)) as u32
+    }
+
+    /// Ends the marks. Only the holder of the lock calls it, after [`Ring::hold`].
+    pub(super) fn free(&self) {
+        for word in [&self.tail.0.0, &self.head.0] {
+            word.store(word.load(Ordering::Relaxed) & !HELD, Ordering::Relaxed);
+        }
+    }
+
+    /// Adds `value`. Only the holder of the lock calls it, after [`Ring::hold`], while a slot is free.
+    pub(super) fn push(&self, value: T) {
+        let tail = &self.tail.0.0;
+        let word = tail.load(Ordering::Relaxed);
+        tail.store(self.after(word, 1), Ordering::Relaxed);
+        self.write(word, value);
+    }
+
+    /// Takes the next value. Only the holder of the lock calls it, after [`Ring::hold`], while the ring has a value.
+    pub(super) fn take(&self) -> T {
+        let head = &self.head.0;
+        let word = head.load(Ordering::Relaxed);
+        head.store(self.after(word, 1), Ordering::Relaxed);
+        self.read(word)
+    }
+
+    /// Writes the value of the send that took the position of `word`.
+    #[inline]
+    #[expect(unsafe_code, reason = "the send holds the slot from its turn on")]
+    fn write(&self, word: u64, value: T) {
+        let (slot, turn) = self.slot(word);
+        Self::wait(slot, turn);
+        // SAFETY: the turn gives the slot to the send of this position, and no other send has it.
+        slot.value.with_mut(|place| unsafe { (*place).write(value) });
+        // Ordering: `Release` gives the value to the receive.
+        slot.turn.store(turn | 1, Ordering::Release);
+    }
+
+    /// Moves out the value of the receive that took the position of `word`.
+    #[inline]
+    #[expect(unsafe_code, reason = "the receive holds the slot from its turn on")]
+    fn read(&self, word: u64) -> T {
+        let (slot, turn) = self.slot(word);
+        Self::wait(slot, turn | 1);
+        // SAFETY: the slot holds the value of this position, and no other receive has it.
+        let value = slot.value.with_mut(|place| unsafe { (*place).assume_init_read() });
+        // Ordering: `Release` gives the slot to the send of the next lap.
+        slot.turn.store(turn.wrapping_add(2), Ordering::Release);
+        value
+    }
+
+    /// Waits for `turn` of `slot`: the other side ends its use of it.
+    fn wait(slot: &Slot<T>, turn: u32) {
+        let mut round = 0;
+        // Ordering: `Acquire` reads the release of the other side.
+        while slot.turn.load(Ordering::Acquire) != turn {
+            pause(round);
+            round += 1;
+        }
+    }
+}
+
+#[cfg(all(test, loom))]
+mod explore;

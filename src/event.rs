@@ -174,9 +174,12 @@ impl Wait<'_> {
     fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<()> {
         // SAFETY: nothing moves out of the future.
         let Self { event, node } = unsafe { self.get_unchecked_mut() };
+        if node.take_end() {
+            return Poll::Ready(());
+        }
         let mut inner = event.inner.lock();
-        // SAFETY: only this event has a list for the node.
-        let ended = unsafe { inner.waiters.take_end(node) }
+        // The wait can have ended since the look above.
+        let ended = node.take_end()
             || node
                 .carried(|notice| notice.generation != inner.generation || mem::take(&mut inner.permit))
                 .unwrap_or(false);
@@ -209,7 +212,7 @@ impl Drop for Wait<'_> {
             let mut inner = self.event.inner.lock();
             let (waiters, node) = (&mut inner.waiters, &mut self.node);
             // SAFETY: only this event has a list for the node.
-            let (ended, old) = unsafe { (waiters.take_end(node), waiters.leave(node)) };
+            let (ended, old) = (node.take_end(), unsafe { waiters.leave(node) });
             // A notification of one that this wait did not use goes to the next waiter.
             let unused = ended && node.carried(|notice| notice.one) == Some(true);
             (old, if unused { inner.notify_one() } else { None })

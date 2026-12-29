@@ -26,7 +26,7 @@ fn budget() -> Budget {
 
 /// A pool of two workers in one cache domain, with `slots` slots.
 fn pool(slots: u32) -> Arc<Pool> {
-    Arc::new(Pool::new(&budget(), slots, &[None, None], 128).unwrap())
+    Arc::new(Pool::new(&budget(), slots, &[None, None]).unwrap())
 }
 
 loom::thread_local! {
@@ -39,7 +39,7 @@ fn worker(pool: &Arc<Pool>, lane: u32) -> loom::thread::JoinHandle<Turn> {
     let pool = Arc::clone(pool);
     loom::thread::spawn(move || {
         WORKER.with(|worker| worker.set(lane));
-        pool.turn(lane, &mut || 0).0
+        pool.turn(lane, || 0, &mut || 0)
     })
 }
 
@@ -59,7 +59,7 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
             let (pool, event) = (Arc::clone(&pool), Arc::clone(&event));
             let mut first_poll = Some(first_poll);
             poll_fn(move |cx| {
-                let location = pool.shared.table[0].own.load(Ordering::Relaxed);
+                let location = pool.shared.table[0].own.lane.load(Ordering::Relaxed);
                 assert_eq!(location, WORKER.with(Cell::get));
                 match first_poll.take() {
                     Some(first_poll) => {
@@ -79,11 +79,11 @@ fn a_task_is_polled_by_one_worker_at_a_time_and_its_location_is_that_worker() {
         event.store(1, Ordering::Relaxed);
         waker.wake();
         WORKER.with(|worker| worker.set(1));
-        pool.turn(1, &mut || 0);
+        pool.turn(1, || 0, &mut || 0);
         other.join().unwrap();
         // A second poll that the two turns left runs here, as lane 0.
         WORKER.with(|worker| worker.set(0));
-        pool.turn(0, &mut || 0);
+        pool.turn(0, || 0, &mut || 0);
         assert!(matches!(handle.join_blocking(), Ok(())));
     });
 }
@@ -113,16 +113,16 @@ fn a_wake_of_a_scheduled_task_is_not_lost() {
             })
         };
         let handle = Pool::spawn(Some(&pool), task, Place::Here).unwrap();
-        pool.turn(0, &mut || 0);
+        pool.turn(0, || 0, &mut || 0);
         let waker = started.recv().unwrap();
         let other = loom::thread::spawn(move || {
             waker.wake_by_ref();
             event.store(1, Ordering::Relaxed);
             waker.wake();
         });
-        pool.turn(0, &mut || 0);
+        pool.turn(0, || 0, &mut || 0);
         other.join().unwrap();
-        pool.turn(0, &mut || 0);
+        pool.turn(0, || 0, &mut || 0);
         assert!(matches!(handle.join_blocking(), Ok(())));
     });
 }
@@ -169,7 +169,7 @@ fn a_close_that_races_a_spawn_cancels_its_task_and_the_pool_ends() {
         pool.close();
         let spawn = spawner.join().unwrap();
         worker.join().unwrap();
-        assert!((0..3).any(|_| pool.turn(1, &mut || 0).0 == Turn::Ended));
+        assert!((0..3).any(|_| pool.turn(1, || 0, &mut || 0) == Turn::Ended));
         check_shutdown(spawn);
     });
 }
@@ -181,6 +181,8 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
     let mut model = loom::model::Builder::new();
     // Each turn searches the queues of the other worker: 3 preemptions take minutes.
     model.preemption_bound = Some(2);
+    // Four turns with measured polls.
+    model.max_branches = 2_000;
     model.check(|| {
         let pool = pool(1);
         let (first_poll, started) = loom::sync::mpsc::channel();
@@ -196,11 +198,11 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
         let other = worker(&pool, 0);
         started.recv().unwrap();
         handle.cancel();
-        pool.turn(1, &mut || 0);
+        pool.turn(1, || 0, &mut || 0);
         other.join().unwrap();
         // A turn after the cancel drops the future. A lost cancel leaves the task waiting, and its
         // join pending.
-        pool.turn(0, &mut || 0);
+        pool.turn(0, || 0, &mut || 0);
         let mut join = core::pin::pin!(handle);
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(
@@ -208,7 +210,7 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
             "the cancel was lost"
         );
         pool.close();
-        assert_eq!(pool.turn(0, &mut || 0).0, Turn::Ended);
+        assert_eq!(pool.turn(0, || 0, &mut || 0), Turn::Ended);
     });
 }
 
@@ -311,11 +313,11 @@ fn a_free_slot_goes_to_one_spawn_at_a_time() {
             let table = &pool.shared.table;
             let take = |_| {
                 let slot = table.take(&pool.shared, Taker::Other(thread)).expect("a slot is free");
-                assert_eq!(slot.own.swap(1, Ordering::Relaxed), 0, "the slot has one holder");
+                assert_eq!(slot.own.lane.swap(1, Ordering::Relaxed), 0, "the slot has one holder");
                 slot
             };
             for slot in (0..count).map(take).collect::<Vec<_>>() {
-                slot.own.store(0, Ordering::Relaxed);
+                slot.own.lane.store(0, Ordering::Relaxed);
                 table.give(slot, Taker::Other(thread));
             }
         };

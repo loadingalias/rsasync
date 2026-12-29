@@ -488,7 +488,7 @@ impl Local {
         let cancelled = current & CANCELLED != 0 || slot.word.load(Ordering::Relaxed) & slot::CANCEL != 0;
         #[expect(unsafe_code, reason = "the home polls each task of its queue")]
         // SAFETY: a queued task is live, and only this thread polls it.
-        let polled = unsafe { slot.run(generation, cancelled, self.poll_budget.get()) };
+        let polled = unsafe { slot.run(generation, cancelled, &mut self.poll_budget.get()) };
         let Poll::Ready(task) = polled else {
             // A wake or a cancel on the home thread during the poll queues the task again. A
             // wake from another thread waits in the remote word for the harvest.

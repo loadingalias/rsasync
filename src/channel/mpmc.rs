@@ -86,23 +86,26 @@
 //!
 //! # Cost
 //!
-//! A send or a receive that does not wait takes one short lock and allocates nothing. The place of a
-//! wait is in its future, so any number of tasks can wait. No foreign code runs under the lock: no
-//! waker is cloned, woken, or dropped, and no value is dropped. When the system stops a thread that
-//! holds the lock, the other endpoints wait until that thread runs again. They spin for some
-//! microseconds, and then sleep for a short time between two looks.
+//! While no endpoint waits, a send or a receive takes its position with one atomic exchange, and it takes
+//! no lock. A wait, a reservation and a close take one short lock. Then each operation takes it too,
+//! until some operations in a row find no such state.
+//!
+//! No operation allocates. The place of a wait is in its future, so any number of tasks can wait. No
+//! foreign code runs under the lock: no waker is cloned, woken, or dropped, and no value is dropped. When
+//! the system stops a thread that holds the lock or moves a value, the other endpoints wait until that
+//! thread runs again. They spin for some microseconds, and then sleep for a short time between two looks.
+//!
+//! A send into the last quarter of the channel spends more of the poll budget of its task. So a task that
+//! sends faster than the receivers take yields its worker before the channel is full.
 
-use core::alloc::Layout;
 use core::fmt;
 use core::future::Future;
-use core::mem;
 use core::pin::Pin;
 #[cfg(feature = "std")]
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
-use alloc::collections::VecDeque;
-
+use super::ring::{Miss, Ring};
 use super::{Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::capacity::{Budget, Permit};
 use crate::sync::{Arc, Guard, Mutex, arc_size, try_arc};
@@ -112,22 +115,30 @@ use crate::wait::list::{Join, List, Node, attempt, serve};
 
 /// The most values above the capacity: each is for a receiver that waits (module docs). With
 /// 4 senders, 4 receivers, and one slot, 4 take 0.4 times the time of none, and 16 save no more.
-const EXTRA: usize = 4;
+const EXTRA: u32 = 4;
+/// The operations in a row that need no lock, after which the next ones take none. With 2, a channel of 4 slots
+/// changed its form for each burst, which took 1.3 times the time. With 16, a channel of 16 slots took 1.2 times
+/// the time.
+const QUIET: u32 = 8;
 
 struct Shared<T> {
+    ring: Ring<T>,
     state: Mutex<State<T>>,
     _charge: Permit,
 }
 
-/// While the lock is free, a send waits only without room, and a receive only while each value has a
-/// woken receiver ([`State::end_wait`]).
+/// What the endpoints share under the lock. While the lock is free, a send waits only without room, and a receive only
+/// while each value has a woken receiver ([`Shared::end_wait`]).
 struct State<T> {
-    values: VecDeque<T>,
-    capacity: usize,
+    /// The operations in a row that need no lock. At `QUIET`, the words of the ring have no mark, and `len` and `woken`
+    /// tell nothing.
+    quiet: u32,
+    /// The values in the ring.
+    len: u32,
     /// The slots of the reservations.
-    reserved: usize,
+    reserved: u32,
     /// The receives whose wait ended, and that did not run since.
-    woken: usize,
+    woken: u32,
     /// No new send or reservation can start.
     closed: bool,
     senders: usize,
@@ -139,65 +150,92 @@ struct State<T> {
 }
 
 impl<T> State<T> {
-    /// Whether the channel has room for one more value.
-    fn room(&self) -> bool {
-        let wanted = self.woken + usize::from(!self.receives.is_empty());
-        self.values.len() + self.reserved < self.capacity + wanted.min(EXTRA)
-    }
-
-    /// Whether a new send can put its value in the channel. It does not pass a waiting one.
-    fn free(&self) -> bool {
-        self.sends.is_empty() && self.room()
-    }
-
     /// Whether no value is left, and none can still come.
     fn ended(&self) -> bool {
-        self.closed && self.values.is_empty() && self.reserved == 0
-    }
-
-    /// Ends the first wait that the state permits to end, and gives its waker.
-    fn end_wait(&mut self) -> Option<Waker> {
-        if self.closed
-            && let Some(((), waker)) = self.sends.end(|_| Some(()))
-        {
-            return Some(waker);
-        }
-        if self.room()
-            && let Some((value, waker)) = self.sends.end(|value| Some(value.take()))
-        {
-            self.values.extend(value);
-            return Some(waker);
-        }
-        if (self.values.len() > self.woken || self.ended())
-            && let Some(((), waker)) = self.receives.end(|()| Some(()))
-        {
-            self.woken += 1;
-            return Some(waker);
-        }
-        None
+        self.closed && self.len == 0 && self.reserved == 0
     }
 }
 
 impl<T> Shared<T> {
+    /// Takes the lock. From now on, each operation takes it.
+    #[inline]
+    fn lock(&self) -> Guard<'_, State<T>> {
+        let mut state = self.state.lock();
+        if state.quiet == QUIET {
+            (state.quiet, state.len, state.woken) = (0, self.ring.hold(), 0);
+        }
+        state
+    }
+
+    /// Whether the channel has room for one more value.
+    fn room(&self, state: &State<T>) -> bool {
+        let wanted = state.woken + u32::from(!state.receives.is_empty());
+        state.len + state.reserved < self.ring.capacity() + wanted.min(EXTRA)
+    }
+
+    /// Takes `value` into the ring, if the channel has room for a new send, which passes no waiting one.
+    fn add(&self, state: &mut State<T>, value: &mut Option<T>) -> bool {
+        let free = state.sends.is_empty() && self.room(state);
+        if free && let Some(value) = value.take() {
+            self.push(state, value);
+        }
+        free
+    }
+
+    fn push(&self, state: &mut State<T>, value: T) {
+        state.len += 1;
+        self.ring.push(value);
+    }
+
+    fn take(&self, state: &mut State<T>) -> Option<T> {
+        state.len = state.len.checked_sub(1)?;
+        Some(self.ring.take())
+    }
+
+    /// Ends the first wait that the state permits to end, and gives its waker.
+    fn end_wait(&self, state: &mut State<T>) -> Option<Waker> {
+        if state.closed
+            && let Some(((), waker)) = state.sends.end(|_| Some(()))
+        {
+            return Some(waker);
+        }
+        if self.room(state)
+            && let Some((value, waker)) = state.sends.end(Option::take)
+        {
+            self.push(state, value);
+            return Some(waker);
+        }
+        if (state.len > state.woken || state.ended())
+            && let Some(((), waker)) = state.receives.end(|()| Some(()))
+        {
+            state.woken += 1;
+            return Some(waker);
+        }
+        None
+    }
+
     /// Changes the state, and then ends each wait that the new state permits to end.
     #[inline]
     fn change<R>(&self, change: impl FnOnce(&mut State<T>) -> R) -> R {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let result = change(&mut state);
         self.settle(state);
         result
     }
 
-    /// Ends each wait that `state` permits to end, and frees the lock.
+    /// Ends each wait that `state` permits to end, and frees the lock. After `QUIET` operations in a row that need no
+    /// lock, the next ones take none.
     #[inline]
-    fn settle(&self, state: Guard<'_, State<T>>) {
+    fn settle(&self, mut state: Guard<'_, State<T>>) {
         if !(state.sends.is_empty() && state.receives.is_empty()) {
-            serve(&self.state, state, State::end_wait);
+            state.quiet = 0;
+            serve(&self.state, state, |state| self.end_wait(state));
+        } else if !state.closed && state.reserved == 0 {
+            state.quiet += 1;
+            if state.quiet == QUIET {
+                self.ring.free();
+            }
         }
-    }
-
-    fn close(&self) {
-        self.change(|state| state.closed = true);
     }
 }
 
@@ -234,20 +272,18 @@ pub(crate) fn with_join<T>(budget: &Budget, capacity: u32, join: Join) -> Result
     if capacity == 0 {
         return Err(Error::Zero);
     }
-    let capacity = usize::try_from(capacity).map_err(|_| Error::TooLarge)?;
     let slots = capacity.checked_add(EXTRA).ok_or(Error::TooLarge)?;
-    let size = Layout::array::<T>(slots)
-        .ok()
-        .and_then(|slots| slots.size().checked_add(arc_size::<Shared<T>>()))
+    let size = Ring::<T>::size(slots)
+        .and_then(|size| size.checked_add(arc_size::<Shared<T>>()))
         .and_then(|size| u64::try_from(size).ok())
         .ok_or(Error::TooLarge)?;
     let charge = budget.reserve(size).map_err(Error::Budget)?;
-    let mut values = VecDeque::new();
-    values.try_reserve_exact(slots).map_err(|_| Error::Allocation)?;
+    let ring = Ring::new(capacity, slots).map_err(|_| Error::Allocation)?;
     let shared = try_arc(Shared {
+        ring,
         state: Mutex::new(State {
-            values,
-            capacity,
+            quiet: QUIET,
+            len: 0,
             reserved: 0,
             woken: 0,
             closed: false,
@@ -270,16 +306,22 @@ pub struct Sender<T>(Arc<Shared<T>>);
 impl<T> Sender<T> {
     /// Sends `value` if a slot is free and the channel is open. Otherwise the value comes back.
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
-        self.0.change(|state| {
-            if state.closed {
-                return Err(TrySendError::Closed(value));
+        let shared = &*self.0;
+        let mut value = Some(value);
+        if shared.ring.send(&mut value).is_ok() {
+            return Ok(());
+        }
+        let closed = shared.change(|state| {
+            if !state.closed {
+                shared.add(state, &mut value);
             }
-            if !state.free() {
-                return Err(TrySendError::Full(value));
-            }
-            state.values.push_back(value);
-            Ok(())
-        })
+            state.closed
+        });
+        match value {
+            None => Ok(()),
+            Some(value) if closed => Err(TrySendError::Closed(value)),
+            Some(value) => Err(TrySendError::Full(value)),
+        }
     }
 
     /// Gives a future that waits for a free slot and then sends `value`. The future holds the value
@@ -324,18 +366,18 @@ impl<T> Sender<T> {
     /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn try_reserve(&self, slots: u32) -> Result<Reservation<'_, T>, ReserveError> {
+        let capacity = self.0.ring.capacity();
         self.0.change(|state| {
-            let count = usize::try_from(slots).map_err(|_| ReserveError::TooLarge)?;
-            if count > state.capacity {
+            if slots > capacity {
                 return Err(ReserveError::TooLarge);
             }
             if state.closed {
                 return Err(ReserveError::Closed);
             }
-            if !state.sends.is_empty() || state.values.len() + state.reserved > state.capacity - count {
+            if !state.sends.is_empty() || state.len + state.reserved > capacity - slots {
                 return Err(ReserveError::Full);
             }
-            state.reserved += count;
+            state.reserved += slots;
             Ok(())
         })?;
         Ok(Reservation {
@@ -414,38 +456,37 @@ impl<T> SendFuture<'_, T> {
     fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<Result<(), SendError<T>>> {
         // SAFETY: as in `cancel`.
         let Self { shared, node } = unsafe { self.get_unchecked_mut() };
-        let mut guard = shared.state.lock();
-        let state = &mut *guard;
-        // SAFETY: only this channel has a list for the node.
-        let ended = unsafe { state.sends.take_end(node) };
-        let result = node.carried(|value| {
-            if ended && value.is_none() {
-                // The channel took the value during the wait.
-                Some(Ok(()))
-            } else if state.closed {
-                value.take().map(|value| Err(SendError(value)))
-            } else if state.free() {
-                value.take().map(|value| {
-                    state.values.push_back(value);
-                    Ok(())
-                })
-            } else {
-                None
+        if !node.take_end() {
+            if waker.is_none() {
+                match node.carried(|value| shared.ring.send(value)) {
+                    Some(Ok(())) => return Poll::Ready(Ok(())),
+                    Some(Err(Miss::Wait)) => return Poll::Pending,
+                    Some(Err(Miss::Held)) | None => {}
+                }
             }
-        });
-        let result = result.flatten();
-        // The drop of a waker comes after the end of the lock.
-        let _old = if result.is_some() {
-            None
-        } else if let Some(waker) = waker {
-            // SAFETY: the future is pinned, and its drop calls `leave`.
-            unsafe { state.sends.wait(node, Join::Last, waker) }
-        } else {
-            // A look that finds no room changes nothing that ends a wait.
-            return Poll::Pending;
-        };
-        shared.settle(guard);
-        result.map_or(Poll::Pending, Poll::Ready)
+            let mut guard = shared.lock();
+            let state = &mut *guard;
+            // The wait can have ended since the look above.
+            let ended = node.take_end() || state.closed;
+            let done = node.carried(|value| ended || shared.add(state, value)) == Some(true);
+            // The drop of a waker comes after the end of the lock.
+            let _old = if done {
+                None
+            } else if let Some(waker) = waker {
+                // SAFETY: only this channel has a list for the node. The future is pinned, and its drop calls `leave`.
+                unsafe { state.sends.wait(node, Join::Last, waker) }
+            } else {
+                // A look that finds no room changes nothing that ends a wait.
+                return Poll::Pending;
+            };
+            shared.settle(guard);
+            if !done {
+                return Poll::Pending;
+            }
+        }
+        // The channel took the value, or it closed.
+        let left = node.carried(Option::take).flatten();
+        Poll::Ready(left.map_or(Ok(()), |value| Err(SendError(value))))
     }
 }
 
@@ -491,7 +532,7 @@ impl<T> Reservation<'_, T> {
                 return Err(TrySendError::Closed(value));
             }
             state.reserved -= 1;
-            state.values.push_back(value);
+            self.shared.push(state, value);
             Ok(())
         })?;
         self.left -= 1;
@@ -502,7 +543,7 @@ impl<T> Reservation<'_, T> {
 impl<T> Drop for Reservation<'_, T> {
     fn drop(&mut self) {
         if self.left > 0 {
-            self.shared.change(|state| state.reserved -= self.left as usize);
+            self.shared.change(|state| state.reserved -= self.left);
         }
     }
 }
@@ -523,13 +564,12 @@ pub struct Receiver<T>(Arc<Shared<T>>);
 impl<T> Receiver<T> {
     /// Takes the next value, if one is ready.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        self.0.change(|state| {
-            state.values.pop_front().ok_or_else(|| {
-                if state.ended() {
-                    TryRecvError::Closed
-                } else {
-                    TryRecvError::Empty
-                }
+        let shared = &*self.0;
+        shared.ring.receive().or_else(|_| {
+            shared.change(|state| match shared.take(state) {
+                Some(value) => Ok(value),
+                None if state.ended() => Err(TryRecvError::Closed),
+                None => Err(TryRecvError::Empty),
             })
         })
     }
@@ -554,7 +594,7 @@ impl<T> Receiver<T> {
     /// The drain: later sends and reservations fail, and each waiting send ends with its value. The
     /// receivers still get each value that is in the channel or that a reservation sends.
     pub fn close(&self) {
-        self.0.close();
+        self.0.change(|state| state.closed = true);
     }
 }
 
@@ -567,14 +607,13 @@ impl<T> Clone for Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        // The values drop with the lock free.
-        drop(self.0.change(|state| {
+        let last = self.0.change(|state| {
             state.receivers -= 1;
-            (state.receivers == 0).then(|| {
-                state.closed = true;
-                mem::take(&mut state.values)
-            })
-        }));
+            state.closed |= state.receivers == 0;
+            state.receivers == 0
+        });
+        // The values drop with the lock free.
+        while last && self.0.change(|state| self.0.take(state)).is_some() {}
     }
 }
 
@@ -594,11 +633,23 @@ impl<T> RecvFuture<'_, T> {
     fn step(self: Pin<&mut Self>, waker: Option<Waker>) -> Poll<Result<T, Closed>> {
         // SAFETY: nothing moves out of the future.
         let Self { shared, node } = unsafe { self.get_unchecked_mut() };
-        let mut guard = shared.state.lock();
+        if waker.is_none() {
+            // While the node is in the list, the words have their mark.
+            match shared.ring.receive() {
+                Ok(value) => {
+                    node.take_end();
+                    return Poll::Ready(Ok(value));
+                }
+                Err(Miss::Held) if !shared.ring.is_empty() => {}
+                Err(_) => return Poll::Pending,
+            }
+        }
+        let mut guard = shared.lock();
         let state = &mut *guard;
-        // SAFETY: only this channel has a list for the node.
-        state.woken -= usize::from(unsafe { state.receives.take_end(node) });
-        let value = state.values.pop_front();
+        // `lock` can have started the count again after the end of this wait. With one less, a value only wakes one
+        // receive too many.
+        state.woken = state.woken.saturating_sub(node.take_end().into());
+        let value = shared.take(state);
         let ready = value.is_some() || state.ended();
         // The drop of a waker comes after the end of the lock.
         let _old = if ready {
@@ -635,10 +686,10 @@ impl<T> Drop for RecvFuture<'_, T> {
         if !self.node.idle() {
             let (shared, node) = (self.shared, &mut self.node);
             // A value that woke this receive then wakes the next one.
-            // SAFETY: only this channel has a list for the node.
-            drop(shared.change(|state| unsafe {
-                state.woken -= usize::from(state.receives.take_end(node));
-                state.receives.leave(node)
+            drop(shared.change(|state| {
+                state.woken = state.woken.saturating_sub(node.take_end().into());
+                // SAFETY: only this channel has a list for the node.
+                unsafe { state.receives.leave(node) }
             }));
         }
     }

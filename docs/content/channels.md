@@ -237,16 +237,20 @@ publishes each position with a plain store, but it has no close and no wait. A w
 store-load order on the publication path: the publisher stores the position and then loads the
 waiting bit. One read-modify-write takes the place of the store, a fence, and the load.
 
-An MPMC send or receive takes one short lock: one exchange takes it, and one store frees it. The
-place of a wait is in its future, so a wait allocates nothing, and any number of tasks can wait. No
-waker runs under the lock, and no value drops under it. When the system stops a thread that holds the
-lock, the other endpoints wait until that thread runs again.
+While no endpoint waits, an MPMC send or receive takes its position with one atomic exchange. A wait, a
+reservation, and a close take one short lock. Then each operation takes that lock too, until several in a
+row do not need it. The place of a wait is in its future, so a wait allocates nothing, and any number of
+tasks can wait. No waker runs under the lock, and no value drops under it. When the system stops a thread
+that holds the lock or moves a value, the other endpoints wait until that thread runs again.
 
-Endpoints on different cores take turns at this lock. With four senders and four receivers that work
-for 0.2 µs on each value, one channel with 64 slots or more moved about 4 million values in a second on
-Graviton 4, 5 to 7 million on Granite Rapids, and 8 to 12 million on Zen 5. With one slot it moved 2 to 5
-million. When the work for one value takes less than about 1 µs, send several of them as one value, for
-example in a `Vec`, or give each worker its own channel.
+Endpoints on different cores take turns at the same memory. With four senders and four receivers that work
+for 0.2 µs on each value, one channel with 64 slots moved about 5 million values in a second on Graviton 4
+and on Granite Rapids. With one slot it moved 3 to 4 million. When the work for one value takes less than
+about 1 µs, send several of them as one value, for example in a `Vec`, or give each worker its own channel.
+
+Give a queue of short jobs enough slots. A movable worker wakes another one only for
+[enough waiting work](scheduling.md#the-turn-of-a-movable-worker), so a few short jobs stay on one worker. With
+jobs of 1 µs from one sender to four receivers, each job took 1.0 µs with 8 slots, and 0.3 µs with 64.
 
 ## One-shot
 

@@ -128,6 +128,19 @@ impl Deque {
         pack(real, self.tail.load(Ordering::Relaxed))
     }
 
+    /// The index after the last entry. Only the owner calls it.
+    pub(super) fn tail(&self) -> u32 {
+        // Ordering: `Relaxed`: only this thread changes it.
+        self.tail.load(Ordering::Relaxed)
+    }
+
+    /// Whether the entry before `end`, an earlier [`Deque::tail`], is still in the queue. A hint.
+    pub(super) fn has_before(&self, end: u32) -> bool {
+        // Ordering: `Relaxed`, as in `len`.
+        let (_, real) = unpack(self.head.load(Ordering::Relaxed));
+        end.wrapping_sub(real).wrapping_sub(1) < CAPACITY
+    }
+
     /// The entries in the queue, at one time. A thief and an idle worker use it as a hint.
     pub(super) fn len(&self) -> u32 {
         // Ordering: `Relaxed`: the count is a hint, and each take reads `head` again.

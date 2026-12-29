@@ -43,7 +43,9 @@
 //! These rules wake a parked worker for work that another one holds:
 //!
 //! - At each push in a turn, after each drive, and after a steal, a worker looks at the work that waits behind its
-//!   next task, by the mean time of its polls (`Shared::share`).
+//!   next task, by its measures (`Shared::share`).
+//! - Two tasks or more waited behind each measured poll of a worker for `BUSY`, so the worker does not keep up with
+//!   its tasks, also when each of them is short (`Lane::is_busy`).
 //! - A look at the readiness queue took as many events as it can, so more can wait there (`Pool::rise`).
 //! - A worker stole a task while no worker reads that queue, so the next event waits for its poll (`Pool::search`).
 //! - It offers a task that no worker polled yet, one time in each `OFFER` (`Shared::offer`): the mean time tells
@@ -63,6 +65,18 @@
 //! search (`GIVEN`): the worker of the spawn is idle when its task ends its poll, and it would take
 //! the task back before the woken worker runs. So the first poll, and the first operations of the
 //! task, run at the driver of that worker.
+//!
+//! # Measures
+//!
+//! A worker measures one poll for each `SLICE` of its polls (`Lane::samples`). A measure gives two things:
+//!
+//! - The poll budget of the task is the number of operations that fit in a `SLICE` (`Own`). So a task that always has
+//!   work holds its worker for a short time, also when each operation comes with a microsecond of work.
+//! - The mean time of the polls shows the work that waits (`Lane::measure`). Tasks that wake each other from two
+//!   workers talk: each of their operations moves cache lines between two CPUs, and it takes longer than on one worker.
+//!   A worker counts the wakes of tasks that another worker polled last, and it takes the talk out of the mean time. When
+//!   less than half of the time is left, a steal would only add talk, so the tasks stay together (`Lane::shares`). The
+//!   measures tell nothing of a task that no worker polled yet, so a thief still takes it.
 //!
 //! # The readiness queue
 //!
@@ -123,7 +137,7 @@ use super::late::{Late, Read};
 use super::owner::{End, contain};
 use super::slot::{self, Shared as Home};
 use super::table::{self, END, Owner, Slot, SlotRef, Table, Taker};
-use super::{Error, JoinHandle, Reason, SpawnRefused, Target};
+use super::{DEFAULT_POLL_BUDGET, Error, JoinHandle, Reason, SpawnRefused, Target};
 use crate::capacity::{Budget, Permit};
 #[cfg(local_io)]
 use crate::clock::NativeClock;
@@ -135,11 +149,21 @@ use crate::sync::{Arc, arc_size, park, park_for, pause, thread, thread_waker, tr
 const TAKING: u64 = u64::MAX;
 /// The tasks that one turn of a worker polls at most, before its driver turns: one full run queue.
 const TURN_TASKS: u32 = deque::CAPACITY;
-/// The polls from one turn whose time a worker measures to the next one: two reads of the clock cost
-/// as much as a short poll. The number is a prime, so a task whose polls differ in a short cycle has
-/// each of them measured.
-#[cfg(local_io)]
-const SAMPLE_POLLS: u32 = 13;
+/// The nanoseconds of polls for each measured poll: two reads of the clock take 0.5% of them. A task gets as many units of
+/// poll budget as fit in this time.
+const SLICE: u32 = 10_000;
+/// The most polls for each measured poll. With more, a worker whose polls were short sees a change of its load late.
+const SAMPLE_POLLS: u64 = 61;
+/// The least poll budget of a task. With one unit, a task that receives, works and replies kept its reply until its next
+/// poll.
+const LEAST_BUDGET: u32 = 4;
+/// The nanoseconds that an operation takes more while another worker uses the same channel, and those that a wait takes
+/// more when its wake comes from another worker: about the mean of Graviton 4 and Granite Rapids.
+const TALK: u64 = 250;
+const TALK_WAKE: u64 = 1_000;
+/// The nanoseconds in which two tasks or more wait behind each measured poll of a worker, after which it wakes a parked
+/// one.
+const BUSY: u64 = 50_000;
 /// The nanoseconds of work behind the next task of a worker above which it wakes a parked one, while no other worker
 /// runs (`Shared::share`). A lower value costs more CPU for each request, and a higher one raises p99.
 const WAKE_WORK: u32 = 10_000;
@@ -233,14 +257,28 @@ struct Lane {
     oldest: AtomicU64,
     /// The drives of the worker, and its returns from its park. Only the worker writes it.
     runs: AtomicU32,
-    /// The mean nanoseconds of a poll of the worker. Only the worker writes it.
+    /// The mean nanoseconds of a poll of the worker, and of its part that is no talk ([`Lane::measure`]). Before the first
+    /// poll, both are `u32::MAX`, so the worker shares each task that waits. Only the worker writes them, and the next
+    /// five words.
     poll_time: AtomicU32,
+    work_time: AtomicU32,
+    /// The polls since the last measured one, and the wakes in them: of tasks that another worker polled last, and of
+    /// the others.
+    polls: AtomicU64,
+    each: AtomicU64,
+    foreign: AtomicU64,
+    near: AtomicU64,
+    /// The mean part of the foreign wakes, in 1/65536.
+    talks: AtomicU64,
+    /// The time of the last measured poll with less than two tasks behind it, or `u64::MAX` after the worker found no
+    /// task.
+    dry_at: AtomicU64,
     /// The next search of the worker steals with no look at the readiness queue: the last look found no event, or
     /// another thread woke the worker for a task. Only the worker writes it.
     steals: AtomicBool,
-    /// The queue got a task that no worker polled yet, and the worker can wake another one for it. Only the worker
-    /// writes them.
-    unpolled: AtomicBool,
+    /// The place in the queue after the newest task that no worker polled yet, or zero. Only the worker writes it.
+    newest: AtomicU32,
+    /// The worker can wake another one for such a task. Only the worker writes it.
     offers: AtomicBool,
     /// The monitor wants a harvest of the driver of the worker, which ran for `STALE` with no drive.
     wanted: AtomicBool,
@@ -299,15 +337,87 @@ impl Lane {
             .store(self.runs.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
     }
 
-    /// Adds a turn of `polls` polls in `nanos` nanoseconds to the mean time of a poll, with a weight of 1/8.
-    #[cfg(local_io)]
-    fn measure(&self, polls: u32, nanos: u64) {
-        if let Some(time) = nanos.checked_div(polls.into()) {
-            // Ordering: `Relaxed`: a hint, which only this worker writes.
-            let mean = self.poll_time.load(Ordering::Relaxed);
-            let time = u32::try_from(time).unwrap_or(u32::MAX);
-            self.poll_time.store(mean - mean / 8 + time / 8, Ordering::Relaxed);
+    /// Counts a wake in a turn of the worker. `foreign`: another worker polled the task last.
+    fn woke(&self, foreign: bool) {
+        // Ordering: `Relaxed`, as for each word of a measure: a hint, which only this worker writes.
+        let count = if foreign { &self.foreign } else { &self.near };
+        count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    /// Counts a poll of the worker, and tells whether to measure it.
+    fn samples(&self) -> bool {
+        let polls = self.polls.load(Ordering::Relaxed) + 1;
+        self.polls.store(polls, Ordering::Relaxed);
+        polls >= self.each.load(Ordering::Relaxed)
+    }
+
+    /// Adds a poll of `nanos` nanoseconds, which spent `units` units of its budget, to the means, with a weight of 1/8.
+    /// The part of the foreign wakes rises fast and falls slowly, because the talk shows only while the tasks are apart.
+    fn measure(&self, nanos: u32, units: u32) {
+        let [polls, foreign, near] = [&self.polls, &self.foreign, &self.near].map(|count| {
+            let counted = count.load(Ordering::Relaxed);
+            count.store(0, Ordering::Relaxed);
+            counted
+        });
+        let mut talks = self.talks.load(Ordering::Relaxed);
+        if let Some(part) = (foreign << 16).checked_div(foreign + near) {
+            talks = if part > talks {
+                talks + (part - talks) / 4
+            } else {
+                talks - (talks - part) / 128
+            };
+            self.talks.store(talks, Ordering::Relaxed);
         }
+        let talk = if talks >= 1 << 13 {
+            TALK * u64::from(units) + TALK_WAKE * foreign / polls
+        } else {
+            0
+        };
+        let work = nanos.saturating_sub(u32::try_from(talk).unwrap_or(u32::MAX));
+        for (mean, time) in [(&self.poll_time, nanos), (&self.work_time, work)] {
+            let old = mean.load(Ordering::Relaxed);
+            let new = if old == u32::MAX {
+                time
+            } else {
+                old - old / 8 + time / 8
+            };
+            mean.store(new, Ordering::Relaxed);
+        }
+        // The number is odd, so the two tasks of a pair take turns.
+        let each = u64::from(SLICE / self.poll_time.load(Ordering::Relaxed)).min(SAMPLE_POLLS) | 1;
+        self.each.store(each, Ordering::Relaxed);
+    }
+
+    /// Marks the tasks that the queue has now: no worker polled some of them yet. The worker calls it.
+    fn mark_new(&self) {
+        // Ordering: `Relaxed`: a hint.
+        self.newest.store(self.queue.tail(), Ordering::Relaxed);
+    }
+
+    /// Whether the queue has a task that no worker polled yet.
+    fn has_new(&self) -> bool {
+        // Ordering: `Relaxed`: a hint. Each poll looks at it, so a zero needs no look at the queue.
+        let newest = self.newest.load(Ordering::Relaxed);
+        newest != 0 && self.queue.has_before(newest)
+    }
+
+    /// Whether another worker can do half of the work of this one or more. Else its tasks mostly talk. The measures tell
+    /// nothing of a new task.
+    fn shares(&self) -> bool {
+        // Ordering: `Relaxed`: hints.
+        self.work_time.load(Ordering::Relaxed).saturating_mul(2) >= self.poll_time.load(Ordering::Relaxed)
+            || self.has_new()
+    }
+
+    /// Whether two tasks or more waited behind each measured poll for `BUSY`, up to this one, which ended at `now`, and
+    /// another worker can help.
+    fn is_busy(&self, now: u64) -> bool {
+        let dry_at = self.dry_at.load(Ordering::Relaxed);
+        let busy = self.queue.len() > 1 && dry_at.saturating_add(BUSY) <= now;
+        if busy || self.queue.len() < 2 || dry_at > now {
+            self.dry_at.store(now, Ordering::Relaxed);
+        }
+        busy && self.shares()
     }
 
     /// The ends of the list: its newest push, and the oldest slot of its reversed part.
@@ -358,9 +468,17 @@ pub(super) struct Shared {
 
 static WAKER: RawWakerVTable = table::wakers::<Shared>();
 
-impl Owner for Shared {
+/// What the pool keeps for the task of a slot. The start of its poll orders each word.
+#[derive(Default)]
+pub(super) struct Own {
     /// The worker that polls the task, or polled it last.
-    type Own = AtomicU32;
+    lane: AtomicU32,
+    /// The poll budget of the task: the units that fit in a `SLICE`, by its measured polls.
+    units: AtomicU32,
+}
+
+impl Owner for Shared {
+    type Own = Own;
 
     const WAKER: &'static RawWakerVTable = &WAKER;
 
@@ -400,10 +518,16 @@ impl Shared {
     /// else to the list of the location of the task.
     fn schedule(&self, slot: &Slot<Self>) {
         match self.lane_of_thread() {
-            Some(lane) => self.push_local(lane, slot.index),
+            Some(lane) => {
+                if TURNING.with(Cell::get) {
+                    // Ordering: `Relaxed`: a hint.
+                    self.lanes[lane as usize].woke(slot.own.lane.load(Ordering::Relaxed) != lane);
+                }
+                self.push_local(lane, slot.index);
+            }
             // Ordering: `Relaxed`: each worker is a valid place; the location only keeps the
             // task near its last worker.
-            None => self.push_outside(slot.own.load(Ordering::Relaxed), slot.index),
+            None => self.push_outside(slot.own.lane.load(Ordering::Relaxed), slot.index),
         }
     }
 
@@ -481,7 +605,7 @@ impl Shared {
     fn share(&self, lane: u32) {
         let mine = &self.lanes[lane as usize];
         // Ordering: `Relaxed`: this worker wrote the time, and the park words are hints.
-        let time = u64::from(mine.poll_time.load(Ordering::Relaxed));
+        let time = u64::from(mine.work_time.load(Ordering::Relaxed));
         let work = time * u64::from(mine.queue.len().saturating_sub(1));
         // The count reads a line of each worker, so a look with this worker alone comes first.
         if work <= u64::from(WAKE_WORK) {
@@ -502,9 +626,8 @@ impl Shared {
     /// millisecond. A worker does this one time in each `OFFER`, so short tasks stay on few workers.
     fn offer(&self, lane: u32) {
         let mine = &self.lanes[lane as usize];
-        // Ordering: `Relaxed`: only this worker writes both. A wake that is on its way already keeps the marks.
+        // Ordering: `Relaxed`: only this worker uses it. A wake that is on its way already keeps the mark.
         if mine.offers.load(Ordering::Relaxed) && self.balance() {
-            mine.unpolled.store(false, Ordering::Relaxed);
             mine.offers.store(false, Ordering::Relaxed);
         }
     }
@@ -601,8 +724,7 @@ impl Shared {
         }
         // Release publishes the suffix before this worker polls a task. Each link is reversed only once.
         lane.oldest.store(u64::from(oldest), Ordering::Release);
-        // Ordering: `Relaxed`: a hint.
-        mine.unpolled.store(true, Ordering::Relaxed);
+        mine.mark_new();
     }
 
     /// Wakes one parked worker when no worker searches, after a push: work spreads. A worker that
@@ -718,9 +840,10 @@ impl Shared {
         // Ordering: `Relaxed`: hints, and the steal reads each word again.
         let found = others().any(|(_, other)| {
             let waits = other.queue.len();
-            one |= waits == 1;
-            waits > 1
-                || (waits == 1 && other.stuck())
+            let shares = waits > 0 && other.shares();
+            one |= waits == 1 && shares;
+            (waits > 1 && shares)
+                || (waits > 0 && other.stuck())
                 || (other.parked.load(Ordering::Relaxed) != GIVEN
                     && (other.remote.load(Ordering::Relaxed) != END
                         || other.oldest.load(Ordering::Relaxed) != u64::from(END)))
@@ -766,7 +889,6 @@ pub(crate) struct Pool {
     /// The tasks that a worker dropped because the close cancelled them.
     cancelled: AtomicU32,
     budget: Budget,
-    poll_budget: u32,
     /// The readiness queue of the movable sockets, and the workers that no longer read it.
     #[cfg(all(movable_io, linux_kernel))]
     ready: Option<(Arc<crate::driver::ReadyQueue>, AtomicU32)>,
@@ -797,7 +919,7 @@ pub(crate) enum Turn {
 impl Pool {
     /// A pool with `slots` task slots and one lane for each entry of `domains`, the cache domain of
     /// each worker. It charges its tables to `budget`, and each task at its spawn.
-    pub(crate) fn new(budget: &Budget, slots: u32, domains: &[Option<u32>], poll_budget: u32) -> Result<Self, Error> {
+    pub(crate) fn new(budget: &Budget, slots: u32, domains: &[Option<u32>]) -> Result<Self, Error> {
         // Before the threads of the runtime start, and before any harvest: the first heavy barrier
         // of a harvest would wait for the registration of the process, which in a process of one
         // thread costs no grace period of the kernel.
@@ -842,10 +964,16 @@ impl Pool {
                 listed: AtomicU64::new(u64::MAX),
                 runs: AtomicU32::new(0),
                 runs_seen: AtomicU32::new(0),
-                // Before its first turn, a worker shares each task that waits.
-                poll_time: AtomicU32::new(2 * WAKE_WORK),
+                poll_time: AtomicU32::new(u32::MAX),
+                work_time: AtomicU32::new(u32::MAX),
+                polls: AtomicU64::new(0),
+                each: AtomicU64::new(1),
+                foreign: AtomicU64::new(0),
+                near: AtomicU64::new(0),
+                talks: AtomicU64::new(0),
+                dry_at: AtomicU64::new(u64::MAX),
                 steals: AtomicBool::new(false),
-                unpolled: AtomicBool::new(false),
+                newest: AtomicU32::new(0),
                 offers: AtomicBool::new(true),
                 gate: Gate::new(),
                 stale_since: AtomicU64::new(0),
@@ -876,7 +1004,6 @@ impl Pool {
             failed: AtomicU32::new(0),
             cancelled: AtomicU32::new(0),
             budget: budget.clone(),
-            poll_budget,
             #[cfg(all(movable_io, linux_kernel))]
             ready: None,
             _charge: charge,
@@ -1056,7 +1183,8 @@ impl Pool {
         });
         let target = claimed.or(lane).unwrap_or_else(|| pool.shared.select());
         // Ordering: `Relaxed`: the start below publishes it with the task.
-        slot.own.store(target, Ordering::Relaxed);
+        slot.own.lane.store(target, Ordering::Relaxed);
+        slot.own.units.store(DEFAULT_POLL_BUDGET.get(), Ordering::Relaxed);
         slot::start_live(&slot.word);
         if pool.shared.table.is_late() {
             return pool.take_back(thread, slot, join);
@@ -1076,8 +1204,8 @@ impl Pool {
                 }
             }
             (None, Some(lane)) => {
-                pool.shared.lanes[lane as usize].unpolled.store(true, Ordering::Relaxed);
                 pool.shared.push_local(lane, slot.index);
+                pool.shared.lanes[lane as usize].mark_new();
             }
             (None, None) => pool.shared.push_outside(target, slot.index),
         }
@@ -1156,7 +1284,7 @@ impl Pool {
                 shared.take_list(index, mine);
             }
             if let Some(slot) = mine.queue.pop() {
-                self.run(lane, slot);
+                self.run(lane, slot, || 0);
             } else if !self.ended() {
                 // A concurrent admission or wake still has to publish its entry or release its slot.
                 park_for(waker.as_ref());
@@ -1354,45 +1482,42 @@ impl Pool {
     }
 
     /// One turn of worker `lane` on this thread: it polls at most `TURN_TASKS` tasks of its queue,
-    /// of its list, or of a steal. `start` gives a random value for the order of a steal, which only
-    /// a steal draws. Gives what the turn found, and the number of tasks that it polled.
-    pub(crate) fn turn(&self, lane: u32, start: &mut impl FnMut() -> u32) -> (Turn, u32) {
+    /// of its list, or of a steal. `now` gives the time in nanoseconds, which only a measured poll reads. `start` gives
+    /// a random value for the order of a steal, which only a steal draws.
+    pub(crate) fn turn(&self, lane: u32, now: impl Fn() -> u64, start: &mut impl FnMut() -> u32) -> Turn {
         LANE.with(|cell| cell.set((Arc::as_ptr(&self.shared), lane)));
         TURNING.with(|cell| cell.set(true));
         let mine = &self.shared.lanes[lane as usize];
         // This turn takes the task of a spread spawn.
         mine.change(GIVEN, LOOKS);
-        let mut polled = 0;
-        let turn = loop {
-            if polled == TURN_TASKS {
-                break Turn::Busy;
-            }
+        let mut turn = Turn::Busy;
+        for polled in 0..TURN_TASKS {
             match self.next(lane, start) {
                 Ok(slot) => {
                     if polled == 0 {
                         mine.change(LOOKS, AWAKE);
                     }
-                    // Ordering: `Relaxed`: only this worker uses it.
-                    if mine.unpolled.load(Ordering::Relaxed) {
-                        if mine.queue.len() > 0 {
-                            self.shared.offer(lane);
-                        } else {
-                            mine.unpolled.store(false, Ordering::Relaxed);
-                        }
+                    if mine.has_new() {
+                        self.shared.offer(lane);
+                    } else {
+                        mine.newest.store(0, Ordering::Relaxed);
                     }
-                    self.run(lane, slot);
+                    self.run(lane, slot, &now);
                 }
-                Err(Turn::Idle) if self.ended() => {
-                    // A worker that looked before the last end was visible looks again.
-                    self.shared.wake_all();
-                    break Turn::Ended;
+                Err(end) => {
+                    turn = end;
+                    mine.dry_at.store(u64::MAX, Ordering::Relaxed);
+                    break;
                 }
-                Err(turn) => break turn,
             }
-            polled += 1;
-        };
+        }
         TURNING.with(|cell| cell.set(false));
-        (turn, polled)
+        if turn == Turn::Idle && self.ended() {
+            // A worker that looked before the last end was visible looks again.
+            self.shared.wake_all();
+            return Turn::Ended;
+        }
+        turn
     }
 
     /// The scheduling choice of worker `lane`: its oldest ready task, and then a steal. Gives the end of the
@@ -1424,23 +1549,24 @@ impl Pool {
         shared.searching.fetch_add(1, Ordering::Relaxed);
         let found = self.steal(lane, start());
         // The last worker that searches wakes the next one while such a task waits, so work spreads.
-        if shared.searching.fetch_sub(1, Ordering::Relaxed) == 1 && found.is_some() {
+        if shared.searching.fetch_sub(1, Ordering::Relaxed) == 1
+            && let Some((_, new_wait)) = found
+        {
             shared.share(lane);
             // A task waited here, so the next event can come during this poll, and no worker reads the queue then.
             if shared.unread() && shared.few_run(lane) {
                 shared.balance();
             }
-            let unpolled = &shared.lanes[lane as usize].unpolled;
-            if unpolled.load(Ordering::Relaxed) && shared.lanes.iter().any(|lane| lane.queue.len() > 0) {
+            if new_wait {
                 shared.offer(lane);
             }
         }
-        found.ok_or(Turn::Idle)
+        found.map(|(slot, _)| slot).ok_or(Turn::Idle)
     }
 
     /// Steals from the workers of the cache domain of `lane` first, and then from the others, each
-    /// time from `start`.
-    fn steal(&self, lane: u32, start: u32) -> Option<u32> {
+    /// time from `start`. Also tells whether a task that no worker polled yet still waits there.
+    fn steal(&self, lane: u32, start: u32) -> Option<(u32, bool)> {
         let shared = &*self.shared;
         let total = shared.count;
         let (first, length) = shared.lanes[lane as usize].group;
@@ -1455,7 +1581,7 @@ impl Pool {
 
     /// Takes the older half of the queue of `victim`, or a batch from its remote-ready list. The
     /// list of a worker that a spread spawn woke stays with that worker until its park ends.
-    fn steal_from(&self, lane: u32, victim: u32) -> Option<u32> {
+    fn steal_from(&self, lane: u32, victim: u32) -> Option<(u32, bool)> {
         let shared = &*self.shared;
         let mine = &shared.lanes[lane as usize];
         let target = &shared.lanes[victim as usize];
@@ -1464,24 +1590,24 @@ impl Pool {
         } else {
             deque::Steal::Surplus
         };
+        let had_new = target.has_new();
         if let Some(slot) = target.queue.steal_into(&mine.queue, take) {
-            // The victim has such tasks, or it offered them a short time ago. So this worker offers them on.
-            // Ordering: `Relaxed`: hints.
-            if target.unpolled.load(Ordering::Relaxed) || !target.offers.load(Ordering::Relaxed) {
-                mine.unpolled.store(true, Ordering::Relaxed);
+            if had_new {
+                mine.mark_new();
             }
-            return Some(slot);
+            return Some((slot, mine.has_new() || target.has_new()));
         }
         // Ordering: `Relaxed`: the mark is a hint. A thief that takes the task polls it once.
         if target.parked.load(Ordering::Relaxed) == GIVEN {
             return None;
         }
         shared.take_list(victim, mine);
-        mine.queue.pop()
+        mine.queue.pop().map(|slot| (slot, mine.has_new()))
     }
 
-    /// Polls the task in `slot`, or drops it at this poll boundary if a cancel was requested.
-    fn run(&self, lane: u32, slot: u32) {
+    /// Polls the task in `slot`, or drops it at this poll boundary if a cancel was requested. `now` gives the time for a
+    /// measured poll.
+    fn run(&self, lane: u32, slot: u32, now: impl Fn() -> u64) {
         #[cfg(replay_io)]
         crate::replay::step();
         let shared = &*self.shared;
@@ -1496,18 +1622,46 @@ impl Pool {
                 slot,
                 generation,
             },
-            held.own.load(Ordering::Relaxed) != lane
+            held.own.lane.load(Ordering::Relaxed) != lane
         ));
         // Ordering: `Relaxed`: a wake reads it as a hint, and this thread reads its own store.
-        held.own.store(lane, Ordering::Relaxed);
+        held.own.lane.store(lane, Ordering::Relaxed);
         if cancelled && slot::closing(&held.word) {
             // Ordering: `Relaxed`: a count, which the join of the worker publishes.
             self.cancelled.fetch_add(1, Ordering::Relaxed);
         }
+        let mine = &shared.lanes[lane as usize];
+        // Ordering: `Relaxed`, as for the location.
+        let budget = held.own.units.load(Ordering::Relaxed);
+        let mut left = budget;
+        let began = mine.samples().then(&now);
         #[expect(unsafe_code, reason = "the poll start made this worker the holder of the slot")]
         // SAFETY: this worker took the one queue entry of the slot, and its poll start made it the
         // poller, so it is the one accessor of the task until the poll ends.
-        let Poll::Ready(task) = (unsafe { held.run(generation, cancelled, self.poll_budget) }) else {
+        let polled = unsafe { held.run(generation, cancelled, &mut left) };
+        if let Some(began) = began {
+            let (ended, spent) = (now(), budget - left);
+            let nanos = u32::try_from(ended.saturating_sub(began))
+                .unwrap_or(u32::MAX - 1)
+                .max(1);
+            mine.measure(nanos, spent);
+            if spent > 0 {
+                let most = DEFAULT_POLL_BUDGET.get();
+                let fits = (SLICE * spent / nanos).clamp(LEAST_BUDGET, most);
+                // The first measure of a task decides. Each later one has a weight of a half.
+                let units = if budget == most {
+                    fits
+                } else {
+                    (budget + fits).div_ceil(2)
+                };
+                held.own.units.store(units, Ordering::Relaxed);
+            }
+            // The queue does not have this task again yet, so each task in it waited.
+            if mine.is_busy(ended) {
+                shared.balance();
+            }
+        }
+        let Poll::Ready(task) = polled else {
             if slot::poll_end(&held.word) {
                 shared.queue(lane, slot);
             }
@@ -1550,27 +1704,20 @@ pub(crate) fn serve<'a>(
     clock: NativeClock,
     mut start: impl FnMut() -> u32 + 'a,
 ) -> impl Future<Output = ()> + 'a {
-    // The polls since the start of the last measured turn, and the time after which the worker can offer tasks again.
-    let (mut polls, mut offers_at) = (0, 0);
+    let now = move || clock.now().as_nanos();
+    // The time after which the worker can offer tasks again.
+    let mut offers_at = 0;
     core::future::poll_fn(move |cx| {
         let mine = &pool.shared.lanes[lane as usize];
-        let measured = polls == 0;
         // Ordering: `Relaxed`: only this worker uses it.
-        let spent = !mine.offers.load(Ordering::Relaxed);
-        let began = if measured || spent { clock.now().as_nanos() } else { 0 };
-        if spent && began >= offers_at {
-            offers_at = began + OFFER;
-            mine.offers.store(true, Ordering::Relaxed);
+        if !mine.offers.load(Ordering::Relaxed) {
+            let now = now();
+            if now >= offers_at {
+                offers_at = now + OFFER;
+                mine.offers.store(true, Ordering::Relaxed);
+            }
         }
-        let (turn, polled) = pool.turn(lane, &mut start);
-        if measured {
-            mine.measure(polled, clock.now().as_nanos().saturating_sub(began));
-        }
-        polls += polled;
-        if polls >= SAMPLE_POLLS {
-            polls = 0;
-        }
-        match turn {
+        match pool.turn(lane, now, &mut start) {
             Turn::Busy => {
                 // The driver and the local tasks of the worker turn, and then this future runs again.
                 cx.waker().wake_by_ref();

@@ -206,7 +206,7 @@ unsafe impl Send for Waiter {}
 unsafe impl Sync for Waiter {}
 
 /// Waits on this thread until `step` is ready: it spins for some microseconds, and then parks. A step with
-/// no waker only looks, and a step with a waker registers it before it gives `Pending`.
+/// no waker only looks, and it can miss a change. A step with a waker registers it before it gives `Pending`.
 #[cfg(feature = "std")]
 pub(crate) fn block<R>(mut step: impl FnMut(Option<&Waker>) -> Poll<R>) -> R {
     if let Poll::Ready(result) = spin(|| step(None)) {
@@ -214,7 +214,7 @@ pub(crate) fn block<R>(mut step: impl FnMut(Option<&Waker>) -> Poll<R>) -> R {
     }
     let waker = thread_waker();
     loop {
-        if let Poll::Ready(result) = step(waker.as_ref()) {
+        if let Poll::Ready(result) = step(Some(waker.as_ref().unwrap_or(Waker::noop()))) {
             return result;
         }
         // A wake can come before the park: the park then returns at once.

@@ -13,8 +13,8 @@
 //!   memory of a pinned value valid until its drop. Thus a future that never drops, such as a
 //!   forgotten one, keeps a valid node in the list.
 //! - The drop of the future takes its node out of the list under the lock, before the memory goes.
-//! - From the start of a wait until its owner knows its end, only the holder of the lock uses the place
-//!   of the node. The owner learns the end under the lock too, so the lock orders each use.
+//! - From the start of a wait to its end, only the holder of the lock uses the place of the node. Its last
+//!   use is the store that tells the end. The owner reads it, with no lock, before it uses or drops the node.
 //!
 //! [`List::wait`] states the first two rules as its safety contract.
 
@@ -22,13 +22,16 @@ use core::marker::PhantomPinned;
 use core::ptr::NonNull;
 use core::task::{Context, Poll, Waker};
 
+use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Guard, Mutex, UnsafeCell};
 
 /// The node of a wait. `T` is what the wait carries for its primitive, for example the value of a send.
 pub(crate) struct Node<T> {
     /// A wait started, and the owner does not know yet that it ended. Only the owner uses it.
     waits: bool,
-    /// While `waits` is set, only the holder of the lock uses it. Else, only the owner does.
+    /// A holder of the lock ended the wait, and uses the node no more.
+    ended: AtomicBool,
+    /// While `waits` is set and `ended` is not, only the holder of the lock uses it. Else, only the owner does.
     place: UnsafeCell<Place<T>>,
     _pinned: PhantomPinned,
 }
@@ -57,6 +60,7 @@ impl<T> Node<T> {
     pub(crate) fn new(carried: T) -> Self {
         Self {
             waits: false,
+            ended: AtomicBool::new(false),
             place: UnsafeCell::new(Place {
                 prev: None,
                 next: None,
@@ -70,6 +74,17 @@ impl<T> Node<T> {
     /// Whether no wait started, or the owner knows that the last one ended.
     pub(crate) const fn idle(&self) -> bool {
         !self.waits
+    }
+
+    /// Tells the owner one time that a holder of the lock ended its wait. The owner needs no lock for it.
+    pub(crate) fn take_end(&mut self) -> bool {
+        // Ordering: `Acquire` reads the last use of the node by the holder of the lock.
+        let ended = self.waits && self.ended.load(Ordering::Acquire);
+        // Before the end, the holder of the lock can have a reference to the node, so there is no write.
+        if ended {
+            self.waits = false;
+        }
+        ended
     }
 
     /// Gives `f` what the wait carries, if the node is idle.
@@ -139,7 +154,11 @@ impl<T> List<T> {
     /// The future of `node` is pinned, and `node` is in this list or in none. The drop of that future
     /// calls [`List::leave`] under the lock of this list, unless the node is idle.
     pub(crate) unsafe fn wait(&mut self, node: &mut Node<T>, join: Join, waker: Waker) -> Option<Waker> {
-        node.waits = true;
+        if !node.waits {
+            node.waits = true;
+            // Ordering: `Relaxed`: the lock publishes the node.
+            node.ended.store(false, Ordering::Relaxed);
+        }
         let node = NonNull::from(node);
         // SAFETY: the node meets the contract of the caller, and each neighbour is in this list.
         unsafe {
@@ -155,18 +174,6 @@ impl<T> List<T> {
             }
             old
         }
-    }
-
-    /// Tells the owner of `node` one time that a holder of the lock ended its wait.
-    ///
-    /// # Safety
-    ///
-    /// `node` is in this list or in none.
-    pub(crate) unsafe fn take_end(&mut self, node: &mut Node<T>) -> bool {
-        // SAFETY: the contract of the caller.
-        let ended = node.waits && unsafe { self.place(NonNull::from(&*node), |place| place.waker.is_none()) };
-        node.waits &= !ended;
-        ended
     }
 
     /// Ends the wait of `node` for its owner. Gives the waker of a wait that no holder of the lock ended,
@@ -190,6 +197,9 @@ impl<T> List<T> {
         let node = self.first?;
         // SAFETY: the node is in this list.
         let (taken, waker) = unsafe { (self.place(node, |place| take(&mut place.carried))?, self.unlink(node)) };
+        // Ordering: `Release` gives the place to the owner, which can drop the node from now on.
+        // SAFETY: the owner waits for this store, so the node is valid.
+        unsafe { node.as_ref() }.ended.store(true, Ordering::Release);
         Some((taken, waker.expect("a node in a list has a waker")))
     }
 

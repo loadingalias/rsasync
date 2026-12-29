@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 use core::assert_matches;
 use core::future::{pending, poll_fn};
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use core::task::{Poll, Waker};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io::Write as _;
 use std::sync::{Mutex, mpsc};
@@ -111,7 +111,7 @@ fn idle_workers_steal_an_imbalanced_load_and_each_poll_runs_at_the_location_of_i
                         // A poll before the spawn stored the slot has no check.
                         let slot = own.load(Ordering::Relaxed);
                         if slot != u32::MAX {
-                            assert_eq!(pool.shared.table[slot].own.load(Ordering::Relaxed), lane);
+                            assert_eq!(pool.shared.table[slot].own.lane.load(Ordering::Relaxed), lane);
                             lanes.lock().unwrap().push(lane);
                         }
                         spin(100);
@@ -184,8 +184,7 @@ fn tasks_that_are_always_ready_hold_back_no_spawn_from_another_thread() {
     const SPAWNS: u32 = 100;
     for busy in [1, super::TURN_TASKS + 1] {
         let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-        let poll_budget = crate::task::DEFAULT_POLL_BUDGET.get();
-        let pool = Pool::new(&budget, busy + SPAWNS, &[None], poll_budget).unwrap();
+        let pool = Pool::new(&budget, busy + SPAWNS, &[None]).unwrap();
         for _ in 0..busy {
             let always_ready = poll_fn(|cx| {
                 cx.waker().wake_by_ref();
@@ -193,7 +192,7 @@ fn tasks_that_are_always_ready_hold_back_no_spawn_from_another_thread() {
             });
             drop(Pool::spawn(Some(&pool), always_ready, Place::Here).unwrap());
         }
-        assert_eq!(pool.turn(0, &mut || 0).0, Turn::Busy);
+        assert_eq!(pool.turn(0, || 0, &mut || 0), Turn::Busy);
         let ran = Arc::new(AtomicU32::new(0));
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -207,7 +206,7 @@ fn tasks_that_are_always_ready_hold_back_no_spawn_from_another_thread() {
             });
         });
         for _ in 0..(busy + SPAWNS).div_ceil(super::TURN_TASKS) {
-            assert_eq!(pool.turn(0, &mut || 0).0, Turn::Busy);
+            assert_eq!(pool.turn(0, || 0, &mut || 0), Turn::Busy);
         }
         assert_eq!(
             ran.load(Ordering::Relaxed),
@@ -219,7 +218,7 @@ fn tasks_that_are_always_ready_hold_back_no_spawn_from_another_thread() {
 
 /// Drives this worker until it has no work. Each task in these bursts needs one poll.
 fn drain(pool: &Pool, lane: u32) -> Option<Turn> {
-    core::iter::repeat_with(|| pool.turn(lane, &mut || 0).0).find(|turn| *turn != Turn::Busy)
+    core::iter::repeat_with(|| pool.turn(lane, || 0, &mut || 0)).find(|turn| *turn != Turn::Busy)
 }
 
 /// A close from another thread publishes every idle task while the one worker is between turns.
@@ -239,7 +238,7 @@ fn a_worker_drains_a_full_remote_list_in_publication_order_at_close() {
     let mut ordered = true;
     for slots in [1 << 14, 1 << 15, 1 << 16] {
         let budget = Budget::new(NonZeroU64::new(256 << 20).unwrap());
-        let pool = Pool::new(&budget, slots, &[None], crate::task::DEFAULT_POLL_BUDGET.get()).unwrap();
+        let pool = Pool::new(&budget, slots, &[None]).unwrap();
         let dropped = Arc::new(Mutex::new(Vec::with_capacity(slots as usize)));
         for slot in 0..slots {
             let waiting = Waiting {
@@ -274,14 +273,14 @@ fn a_worker_drains_a_full_remote_list_in_publication_order_at_close() {
 fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     let slots = 2 * super::TURN_TASKS + 1;
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let pool = Pool::new(&budget, slots, &[None, None], crate::task::DEFAULT_POLL_BUDGET.get()).unwrap();
-    assert_eq!(pool.turn(0, &mut || 0).0, Turn::Idle);
+    let pool = Pool::new(&budget, slots, &[None, None]).unwrap();
+    assert_eq!(pool.turn(0, || 0, &mut || 0), Turn::Idle);
     for _ in 0..slots {
         drop(Pool::spawn(Some(&pool), pending::<()>(), Place::Here).unwrap());
     }
     assert_eq!(drain(&pool, 0), Some(Turn::Idle));
     std::thread::scope(|scope| scope.spawn(|| pool.close()).join().unwrap());
-    assert_eq!(pool.turn(0, &mut || 0).0, Turn::Busy);
+    assert_eq!(pool.turn(0, || 0, &mut || 0), Turn::Busy);
     let stolen = std::thread::scope(|scope| scope.spawn(|| drain(&pool, 1)).join().unwrap());
     assert_eq!(stolen, Some(Turn::Ended));
     assert_eq!(pool.cancelled(), slots);
@@ -293,17 +292,109 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
 #[test]
 fn a_worker_takes_the_task_of_its_wake_before_new_events() {
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let pool = Pool::new(&budget, 1, &[None, None], crate::task::DEFAULT_POLL_BUDGET.get()).unwrap();
+    let pool = Pool::new(&budget, 1, &[None, None]).unwrap();
     // The workers use the readiness queue, and none of them reads it now.
     let limit = pool.sit(0, 8).unwrap();
     pool.rise(0, 1, limit);
     // Worker 0 looks for work, so it gets the spawn of this thread. Worker 1 is parked.
     assert!(pool.park(0) && pool.park(1));
     pool.unpark(0);
-    drop(Pool::spawn(Some(&pool), pending::<()>(), Place::Here).unwrap());
+    let ran = Arc::new(AtomicBool::new(false));
+    let task = Arc::clone(&ran);
+    drop(
+        Pool::spawn(
+            Some(&pool),
+            async move { task.store(true, Ordering::Relaxed) },
+            Place::Here,
+        )
+        .unwrap(),
+    );
     pool.shared.unpark_one();
     pool.unpark(1);
-    assert_eq!(pool.turn(1, &mut || 0), (Turn::Idle, 1));
+    assert_eq!(pool.turn(1, || 0, &mut || 0), Turn::Idle);
+    assert!(ran.load(Ordering::Relaxed));
+}
+
+/// A task that always has work. Each of its operations takes `nanos` nanoseconds of `clock`.
+async fn works(clock: Arc<AtomicU64>, nanos: u64) {
+    let step = |_: &mut Context<'_>| {
+        clock.fetch_add(nanos, Ordering::Relaxed);
+        Poll::Ready(())
+    };
+    loop {
+        poll_fn(|cx| crate::coop::poll(cx, step)).await;
+    }
+}
+
+/// A pool of `workers` workers, and `tasks` tasks of worker 0 that always have work.
+fn working(workers: usize, tasks: u32, nanos: u64) -> (Pool, Arc<AtomicU64>) {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pool = Pool::new(&budget, 4, &[None, None][..workers]).unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    // From its first turn on, this thread is worker 0, so its spawns go to the queue of that worker.
+    assert_eq!(pool.turn(0, || 0, &mut || 0), Turn::Idle);
+    for _ in 0..tasks {
+        drop(Pool::spawn(Some(&pool), works(Arc::clone(&clock), nanos), Place::Here).unwrap());
+    }
+    (pool, clock)
+}
+
+/// A task that always has work holds its worker for 128 operations or for about 10 µs, whichever comes first. The pool
+/// has no measure for its first poll.
+#[test]
+fn a_task_with_long_operations_yields_after_ten_microseconds() {
+    for (nanos, first, next) in [(10, 128, 128), (1_000, 128, 10), (20_000, 128, 4)] {
+        let (pool, clock) = working(1, 1, nanos);
+        assert_eq!(pool.turn(0, || clock.load(Ordering::Relaxed), &mut || 0), Turn::Busy);
+        let operations = clock.load(Ordering::Relaxed) / nanos;
+        assert_eq!(
+            operations,
+            first + u64::from(super::TURN_TASKS - 1) * next,
+            "{nanos} ns"
+        );
+    }
+}
+
+/// Three tasks yield after 10 µs each, so no head of the queue waits for long, and the work behind the next task is
+/// short. But two of them always wait, so a parked worker comes for them. With two tasks, one of them runs.
+#[test]
+fn a_worker_whose_tasks_always_wait_wakes_a_parked_one() {
+    for (tasks, wakes) in [(2, false), (3, true)] {
+        let (pool, clock) = working(2, tasks, 100);
+        let now = || clock.load(Ordering::Relaxed);
+        // The first turn wakes worker 1 for tasks that no worker polled yet, by another rule.
+        for _ in 0..2 {
+            pool.unpark(1);
+            assert!(pool.park(1));
+            assert_eq!(pool.turn(0, now, &mut || 0), Turn::Busy);
+        }
+        let parked = pool.shared.lanes[1].parked.load(Ordering::Relaxed);
+        assert_eq!(parked != PARKED, wakes, "{tasks} tasks");
+    }
+}
+
+/// Tasks that wake each other from two workers stay on one worker, unless each operation comes with enough work. When
+/// the wakes come from one worker again, the tasks can spread again. A task that no worker polled yet can always move.
+#[test]
+fn tasks_that_mostly_talk_stay_together() {
+    let (pool, clock) = working(2, 2, 1);
+    let lane = &pool.shared.lanes[0];
+    let spread = |foreign: bool, nanos: u32, times: u32| {
+        for _ in 0..times {
+            while !lane.samples() {}
+            lane.woke(foreign);
+            lane.measure(nanos, 1);
+        }
+        pool.shared.has_work(1)
+    };
+    assert_eq!(pool.turn(0, || clock.load(Ordering::Relaxed), &mut || 0), Turn::Busy);
+    assert!(spread(false, 300, 16), "each task runs on one worker");
+    assert!(!spread(true, 300, 16), "the talk is most of the time of an operation");
+    assert!(spread(true, 5_000, 16), "an operation comes with work");
+    assert!(spread(false, 300, 1_000), "the tasks do not talk any more");
+    assert!(!spread(true, 300, 32));
+    drop(Pool::spawn(Some(&pool), pending::<()>(), Place::Here).unwrap());
+    assert!(pool.shared.has_work(1), "the measures tell nothing of a new task");
 }
 
 /// The longest poll that a test of a busy worker lets run. A ready task that waits that long did

@@ -592,8 +592,7 @@ impl Builder {
                     cpu.and_then(|cpu| host.domain.get(cpu as usize).copied().flatten())
                 }));
                 let slots = self.task_slots.saturating_mul(movable);
-                let pool = Pool::new(&budget, slots, &domains, task::DEFAULT_POLL_BUDGET.get())
-                    .map_err(|error| fail(Cause::Pool(error)))?;
+                let pool = Pool::new(&budget, slots, &domains).map_err(|error| fail(Cause::Pool(error)))?;
                 // The queue watches sockets of the kernel, and a replay has none.
                 #[cfg(linux_kernel)]
                 let pool = if sync::replaying() {

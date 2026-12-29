@@ -159,7 +159,7 @@ fn a_value_for_a_waiting_receiver_needs_no_free_slot_up_to_the_bound() {
         sender.try_send(value).unwrap();
     }
     assert_eq!(sender.try_send(9), Err(TrySendError::Full(9)));
-    for (value, receive) in receives.iter_mut().enumerate().take(EXTRA + 1) {
+    for (value, receive) in (0..=EXTRA).zip(receives.iter_mut()) {
         assert_eq!(poll(receive, Waker::noop()), Poll::Ready(Ok(value)));
     }
     // One receiver still waits, so one value more than the capacity fits.

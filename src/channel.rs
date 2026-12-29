@@ -17,6 +17,7 @@ use crate::capacity::Exhausted;
 
 pub mod mpmc;
 pub mod oneshot;
+mod ring;
 pub mod spsc;
 #[cfg(test)]
 mod tests;

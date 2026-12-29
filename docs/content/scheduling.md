@@ -77,7 +77,7 @@ A movable worker of a [runtime](runtime.md#spawn-movable-work) is a local owner 
 runs the movable pool. In each poll of that root, the worker polls at most 256 movable tasks, one
 full queue. It polls its tasks in the order in which they became ready, also those that another
 thread spawned or woke on it. So tasks that are always ready hold back no other task. When the
-worker has no ready task, it steals. Each task poll has the same poll budget as a local task. When
+worker has no ready task, it steals. Each task poll has a [poll budget](#poll-budget). When
 the worker polled 256 tasks, its owner runs steps 2 to 5 above, and the pool runs again. When the
 worker found no task, it waits as step 6 says, until a wake, a spawn, or another worker ends the
 wait. Only a worker that waits is idle. A worker that runs a local task is not idle, so a wake of
@@ -95,12 +95,18 @@ enough:
 
 - The tasks behind its next one hold more than 10 µs of work, by the same mean time. While two workers run,
   the limit is 30 µs, and with more it is 60 µs, because each of them can come for the tasks with no wake.
+- Two tasks or more waited behind each of its polls for 50 µs, also when each poll is short.
 - Its look took as many events as it can, so more can wait. While another worker is idle, that is two or more:
   one event alone wakes no other worker. The next event then waits for the end of that poll, at most about 2 ms.
 - It stole a task, and no worker reads the queue. This wake needs a mean poll of 10 µs or more for each worker
   that runs. With shorter polls or more workers, one of them soon looks there with no wake.
 - A task that no worker polled yet is behind its next one. The mean time tells nothing of such a task, so
   a worker makes this wake at most one time in 50 µs.
+
+Tasks that mostly wake each other stay on one worker, and an idle worker leaves them there. On two workers,
+each send, receive, and wake moves cache lines between two CPUs and takes longer. A worker sees such talk in
+its wakes, and it does not count that time as work that another worker can do. A task that no worker polled yet
+can always move.
 
 A worker that parks at the same time can miss the wake. The first worker then runs the tasks, or the
 monitor moves them within its bound. So a load of few short tasks runs on fewer workers than the pool has.
@@ -243,14 +249,16 @@ future of rsasync that waits for the runtime:
 - a wait for a permit of `rsasync::capacity`;
 - a timer of `rsasync::timer`.
 
-Each leaf that becomes ready in the poll spends one unit. A leaf that gives `Pending` spends
+Each leaf that becomes ready in the poll spends one unit. A send into the last quarter of an MPMC channel
+spends 32, so its task yields before the channel is full. A leaf that gives `Pending` spends
 nothing. When no unit is left, the next leaf wakes its task and gives `Pending` one time, with no
 change of its state. The owner then polls the other ready tasks before that task, and the next
 poll has a full budget again. Thus a task that loops on operations that are always ready, for
 example a receive from a channel that always has values, yields its thread.
 
 The budget is `rsasync::task::DEFAULT_POLL_BUDGET`, 128 leaves. `LocalOwner::set_poll_budget`
-sets another value for the later polls of the owner.
+sets another value for the later polls of the owner. A movable task with long operations gets fewer
+leaves: as many as fit in about 10 µs, by its measured polls, and at least 4.
 
 ## What the owner cannot stop
 

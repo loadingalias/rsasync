@@ -4,9 +4,9 @@
 //! I/O completion, a channel send or receive, a permit acquisition, or a timer. Each leaf of this
 //! crate and of rsasync polls through [`poll`]. An owner of rsasync gives each poll of a task, and of
 //! its root future, a budget with `with_budget`, of the feature `poll-budget`. Each leaf that becomes
-//! ready spends one unit. When no unit is left, the next leaf wakes its task and gives `Pending` once,
-//! with no poll of its state, so the owner polls its other ready tasks first. Thus a task that loops on
-//! leaves that are always ready yields its thread.
+//! ready spends one unit, or more with [`spend`]. When no unit is left, the next leaf wakes its task and
+//! gives `Pending` once, with no poll of its state, so the owner polls its other ready tasks first. Thus a
+//! task that loops on leaves that are always ready yields its thread.
 //!
 //! A leaf that gives `Pending` spends nothing. Outside a poll of an owner, and in a build with no
 //! feature `poll-budget`, a leaf has no budget. Code that uses no leaf is never stopped: the owner
@@ -36,9 +36,32 @@ pub fn poll<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll
     let polled = poll(cx);
     #[cfg(all(feature = "poll-budget", not(loom)))]
     if polled.is_ready() {
-        LEFT.with(|left| left.update(|left| left.map(|units| units.saturating_sub(1))));
+        spend(1);
     }
     polled
+}
+
+/// Spends `units` units of the budget of this poll, for a leaf that costs more than one. Outside a poll with a budget, it
+/// changes nothing.
+#[inline]
+pub fn spend(units: u32) {
+    cfg_select! {
+        all(feature = "poll-budget", not(loom)) => {
+            LEFT.with(|left| left.update(|left| left.map(|left| left.saturating_sub(units))));
+        }
+        _ => {
+            let _ = units;
+        }
+    }
+}
+
+/// The units that this poll has left, or `None` when it has no budget.
+#[inline]
+pub fn left() -> Option<u32> {
+    cfg_select! {
+        all(feature = "poll-budget", not(loom)) => LEFT.get(),
+        _ => None,
+    }
 }
 
 /// Calls `f`, which polls a task, with a budget of `units` for the leaves that it polls. Then it

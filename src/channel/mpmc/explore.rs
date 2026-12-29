@@ -1,13 +1,14 @@
-//! The named risk: a wait takes two steps, a look and a registration, and a wake takes two steps, the
+//! The named risks: a wait takes two steps, a look and a registration, and a wake takes two steps, the
 //! end of the wait and the call of the waker. A change of another thread between these steps loses a
-//! wake, or it uses the node of a future that dropped. Each other operation is one step under the lock.
+//! wake, or it uses the node of a future that dropped. Also, an operation with no lock can race one that
+//! takes the lock, and then the count of the values is wrong. `ring/explore.rs` has the risks of a slot.
 
 use alloc::boxed::Box;
 use core::pin::pin;
 use core::task::Poll;
 
-use super::channel;
-use crate::channel::tests::{budget, poll};
+use super::{QUIET, channel};
+use crate::channel::tests::{budget, counted, poll};
 use crate::channel::{Closed, SendError, TryRecvError};
 use crate::wait::tests::counter;
 
@@ -75,6 +76,92 @@ fn a_drop_of_a_waiting_send_that_races_a_receive_leaves_its_value_with_one_owner
         drop(send);
         let receiver = consumer.join().unwrap();
         assert_eq!(receiver.try_recv().ok(), if kept.is_none() { Some(2) } else { None });
+    });
+}
+
+/// The owner of a wait learns its end with no lock, and then it uses and drops the node at once.
+#[test]
+fn a_waiting_send_whose_end_races_its_poll_gives_its_node_back() {
+    model(|| {
+        let (sender, receiver) = channel(&budget(), 1).unwrap();
+        sender.try_send(1).unwrap();
+        let (_, waker) = counter();
+        let mut send = Box::pin(sender.send(2));
+        assert!(poll(&mut send, &waker).is_pending());
+        let consumer = loom::thread::spawn(move || {
+            assert_eq!(receiver.try_recv(), Ok(1));
+            receiver
+        });
+        let polled = poll(&mut send, &waker);
+        drop(send);
+        let receiver = consumer.join().unwrap();
+        if polled.is_ready() {
+            assert_eq!(receiver.try_recv(), Ok(2));
+        }
+    });
+}
+
+/// Each thread sends a value before its receive, so each receive finds one.
+#[test]
+fn sends_and_receives_with_no_lock_that_race_move_each_value_once() {
+    model(|| {
+        let (sender, receiver) = channel(&budget(), 2).unwrap();
+        let (other_sender, other_receiver) = (sender.clone(), receiver.clone());
+        // A clone takes the lock, and after these operations the next ones take none.
+        for _ in 0..QUIET / 2 {
+            sender.try_send(0).unwrap();
+            receiver.try_recv().unwrap();
+        }
+        let thread = loom::thread::spawn(move || {
+            other_sender.try_send(1).unwrap();
+            other_receiver.try_recv().unwrap()
+        });
+        sender.try_send(2).unwrap();
+        let mut taken = [receiver.try_recv().unwrap(), thread.join().unwrap()];
+        taken.sort_unstable();
+        assert_eq!(taken, [1, 2]);
+    });
+}
+
+/// The last of the operations that lead to the form with no lock races a wait, which takes the lock again.
+#[test]
+fn a_change_to_the_form_with_no_lock_that_races_a_wait_loses_no_wake() {
+    model(|| {
+        let (sender, receiver) = channel(&budget(), 1).unwrap();
+        let (count, waker) = counter();
+        let mut first = pin!(receiver.recv());
+        assert!(poll(&mut first, &waker).is_pending());
+        sender.try_send(0).unwrap();
+        assert_eq!(poll(&mut first, &waker), Poll::Ready(Ok(0)));
+        for _ in 1..QUIET / 2 {
+            sender.try_send(0).unwrap();
+            receiver.try_recv().unwrap();
+        }
+        let producer = loom::thread::spawn(move || {
+            sender.try_send(1).unwrap();
+            sender
+        });
+        let mut second = pin!(receiver.recv());
+        let mut polled = poll(&mut second, &waker);
+        let _sender = producer.join().unwrap();
+        if polled.is_pending() {
+            assert_eq!(count.get(), 2);
+            polled = poll(&mut second, &waker);
+        }
+        assert_eq!(polled, Poll::Ready(Ok(1)));
+    });
+}
+
+#[test]
+fn a_send_that_races_the_drop_of_the_last_receiver_drops_its_value_once() {
+    model(|| {
+        let (drops, make) = counted();
+        let (sender, receiver) = channel(&budget(), 1).unwrap();
+        let value = make(1);
+        let producer = loom::thread::spawn(move || drop(sender.try_send(value)));
+        drop(receiver);
+        producer.join().unwrap();
+        assert_eq!(drops.load(core::sync::atomic::Ordering::Relaxed), 1);
     });
 }
 
