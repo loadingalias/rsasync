@@ -1,5 +1,5 @@
 [toolchain]
-channel = "nightly-2026-11-02"
+channel = "nightly-2026-12-19"
 profile = "minimal"
 # Miri runs the tests of the unsafe buffer code (`rstypes`) and finds undefined
 # behavior in them, for example a read of uninitialized bytes.
