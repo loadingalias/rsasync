@@ -249,7 +249,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rsasync"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "futures-io",
  "futures-util",
@@ -268,7 +268,7 @@ checksum = "448cf28a919a9d518d7cf80bf47600d55a99031429f8c34930059a9ac26d8338"
 
 [[package]]
 name = "rssocket"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rstypes",
  "tokio",
