@@ -482,6 +482,7 @@ mod law {
         // An abandoned accept.
         tests => a_dropped_accept_leaves_its_connection_to_the_next_accept,
         tests => a_full_driver_keeps_the_connection_for_the_accept_after_a_close,
+        tests => a_full_driver_refuses_a_new_resource_and_names_the_setting,
         // A late completion: it comes after the end of the interest in it.
         #[cfg(unix)]
         tests => a_dropped_connect_that_completes_closes_its_connection,

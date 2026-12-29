@@ -22,6 +22,7 @@ use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 #[cfg(unix)]
@@ -43,8 +44,9 @@ pub(crate) use super::process::windows_tests::{CREATE_NEW_PROCESS_GROUP, ROLE, c
 pub(crate) use super::process::windows_tests::{ends, role, run_role};
 use super::suite::{self, Backend};
 use super::{
-    Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Error, Operation, OperationId, Reason,
-    Refused, SendCount, SendLimits, Shot, TcpListener, TcpOptions, TcpStream, UdpOptions, UdpSocket, WriteFailed,
+    Arrivals, Close, Config, Datagram, Datagrams, Delivery, Driver, ECANCELED, Error, OpenOptions, Operation,
+    OperationId, Reason, Refused, SendCount, SendLimits, Shot, TcpListener, TcpOptions, TcpStream, UdpOptions,
+    UdpSocket, WriteFailed,
 };
 #[cfg(linux_kernel)]
 use super::{Call, Feature, Features, Files, KEPT_BUFFERS, Route, eventfd, probe, sys};
@@ -2058,6 +2060,32 @@ pub(in crate::driver) fn a_full_driver_keeps_the_connection_for_the_accept_after
     drive(&mut driver, close).unwrap();
     let (_stream, peer) = drive(&mut driver, accept).unwrap().unwrap();
     assert_eq!(peer, client.local_addr().unwrap());
+}
+
+/// A user of a driver with each resource slot in use learns the cause: a connect, a bind or an open refuses at the
+/// call, and an open that loses the last slot while it runs fails. Each text names the setting to raise. An "out of
+/// memory" alone hid the cause.
+pub(in crate::driver) fn a_full_driver_refuses_a_new_resource_and_names_the_setting(backend: Backend) {
+    let mut driver = suite::driver(Config::new().resources(2), backend);
+    let address = listen(&mut driver, "127.0.0.1:0").local_addr();
+    let program = std::env::current_exe().unwrap();
+    let open = driver.open_file(&program, OpenOptions::new().read(true)).unwrap();
+    let _last = driver.bind_udp(address, UdpOptions::default()).unwrap();
+    let error = drive(&mut driver, open).unwrap().unwrap_err();
+    assert!(format!("{error}").contains("Config::resources"));
+
+    let refusals = [
+        driver.connect(address, TcpOptions::default()).map(drop),
+        driver.bind_udp(address, UdpOptions::default()).map(drop),
+        driver.connect_ipc(Path::new("none")).map(drop),
+        driver
+            .open_file(Path::new("none"), OpenOptions::new().read(true))
+            .map(drop),
+    ];
+    for refused in refusals.map(Result::unwrap_err) {
+        assert_eq!(refused.reason(), Reason::Resources);
+        assert!(format!("{refused}").contains("Config::resources"));
+    }
 }
 
 /// An accept whose future drops after the kernel accepted a connection leaves it with the

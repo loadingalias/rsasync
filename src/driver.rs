@@ -1340,13 +1340,13 @@ pub enum Reason {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Operations => "each operation slot of the driver is in use",
+            Self::Operations => "each operation slot of the driver is in use: raise Config::operations",
             Self::Queue => "the submission queue of the driver is full",
             Self::Resource => "this driver does not own the descriptor or the child",
             #[cfg(local_io)]
             Self::NoDriver => "this thread has no driver that the call can use",
             Self::Buffers => "the driver has no buffer for the operation",
-            Self::Resources => "each resource slot of the driver is in use",
+            Self::Resources => "each resource slot of the driver is in use: raise Config::resources",
             Self::NotPipe => "the descriptor is not a pipe",
             Self::NotTcp => "the descriptor is not a connected TCP socket",
             Self::Busy => "an earlier operation of the stream did not end",
@@ -1358,7 +1358,7 @@ impl fmt::Display for Reason {
             Self::Blocking => "the blocking service refused the operation, or the driver has none",
             Self::Allocation => "the allocator did not give the memory of the operation",
             Self::Budget => "the budget cannot charge the operation",
-            Self::Children => "each child slot of the driver is in use",
+            Self::Children => "each child slot of the driver is in use: raise Config::children",
             Self::Exited => "the child ended",
             #[cfg(linux_kernel)]
             Self::NotChild => "the descriptor names no unreaped child of this process",
@@ -1936,11 +1936,14 @@ impl Resources {
         }
     }
 
+    /// Refuses an operation that makes a resource when only the slots that spawns keep are free.
+    fn vacancy(&self) -> Result<(), Refused<()>> {
+        (self.free > self.reserved).ok_or(Refused::new(Reason::Resources, ()))
+    }
+
     /// The free slot of the next resource, or `None` when only the slots that spawns keep are free.
     fn vacant(&mut self) -> Option<u32> {
-        if self.free <= self.reserved {
-            return None;
-        }
+        self.vacancy().ok()?;
         if self.first_free == NO_SLOT {
             self.first_free = u32::try_from(self.slots.len()).ok()?;
             self.slots.push(Owned {

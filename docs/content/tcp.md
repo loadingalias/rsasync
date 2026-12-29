@@ -39,11 +39,12 @@ Each operation gives an `Operation` future. Turn the driver until the future is 
 | `Driver::poll_room(&mut writer, len, cx)`, `Driver::poll_settled(&mut writer, end, cx)` | Nothing | `Poll<io::Result<()>>` | None |
 
 The future of `bind` and `connect` gives an error of the system, for example `ConnectionRefused`
-when no listener has the port, or `OutOfMemory` when each resource slot of the driver is in use.
+when no listener has the port.
 
 A refusal gives a `Reason`: `Operations` (each operation slot is in use), `Queue` (the submission
 queue stays full), `Resource` (the driver does not own the socket), or `Buffers`. A release gives
-`Busy`, and an adopt gives `NotTcp`, `Resources`, or `Register`. A connect and an adopt also give `Budget`, when the
+`Busy`, and an adopt gives `NotTcp` or `Register`. A bind, a connect and an adopt give `Resources` when each
+resource slot is in use (`Config::resources`). A connect and an adopt also give `Budget`, when the
 runtime has no [socket memory](runtime.md#stay-below-the-memory-limit) for them.
 
 `TcpStream::split` gives the read half and the write half, so that a receive and a send can run at

@@ -65,8 +65,8 @@ pub(super) const EAGAIN: i32 = 11;
 pub(super) const EAGAIN: i32 = 35;
 #[cfg(target_os = "windows")]
 pub(super) const EAGAIN: i32 = 10035;
-/// `ENOMEM`, on Windows `ERROR_NOT_ENOUGH_MEMORY`: each resource slot of the driver is in use. It
-/// reads as `OutOfMemory`.
+/// `ENOMEM`, on Windows `ERROR_NOT_ENOUGH_MEMORY`: the system did not register the socket. It reads as
+/// `OutOfMemory`.
 #[cfg(unix)]
 const ENOMEM: i32 = 12;
 #[cfg(target_os = "windows")]
@@ -2579,8 +2579,8 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives an error of the
-    /// system, or `OutOfMemory` when each resource slot of the driver is in use.
+    /// A refusal when the driver has no room for the operation or the socket. The future gives an error of
+    /// the system.
     pub fn bind(
         &mut self,
         address: SocketAddr,
@@ -2604,6 +2604,7 @@ impl Driver {
         make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
+        self.resources.vacancy()?;
         let call = if listen { Call::Bind } else { Call::BindUdp };
         let ring = self.report.route(call) == Route::Ring;
         // On the ring, the bind and the listen are two linked entries, so the queue needs room for
@@ -2676,10 +2677,9 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation, or [`Reason::Budget`] when the runtime has
-    /// no socket memory (`Builder::socket_memory`) for it. The future gives the error of the system, for
-    /// example `ConnectionRefused` for a port with no listener, or `OutOfMemory` when each resource slot of
-    /// the driver is in use.
+    /// A refusal when the driver has no room for the operation or the socket, or [`Reason::Budget`] when the
+    /// runtime has no socket memory (`Builder::socket_memory`) for it. The future gives the error of the
+    /// system, for example `ConnectionRefused` for a port with no listener.
     pub fn connect(
         &mut self,
         address: SocketAddr,
@@ -2700,6 +2700,7 @@ impl Driver {
         make: fn(SaFamily, c_int) -> io::Result<Handle>,
         setup: impl FnOnce(Borrowed<'_>) -> io::Result<()>,
     ) -> Result<Completion, Refused<()>> {
+        self.resources.vacancy()?;
         let ticket = self.resources.own_ticket().map_err(|reason| Refused::new(reason, ()))?;
         let tag = self.tag(None, Kind::Connect);
         let id = self.open(tag, 1, (), |(), held| held.payload = Payload::socket(storage, len))?;

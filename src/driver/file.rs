@@ -881,18 +881,15 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
                 };
                 resources.adopt_handles(file, Medium::File)
             };
-            match accepted {
-                Ok(resource) => {
-                    #[cfg(linux_kernel)]
-                    {
-                        resources.slots[resource.index() as usize].polling = polling;
-                    }
-                    held.accepted = Some(resource);
-                    if let Payload::Open(opening) = &mut held.payload {
-                        opening.alignment = alignment;
-                    }
+            if let Ok(resource) = accepted {
+                #[cfg(linux_kernel)]
+                {
+                    resources.slots[resource.index() as usize].polling = polling;
                 }
-                Err((_, _closed)) => held.error = Some(io::ErrorKind::OutOfMemory),
+                held.accepted = Some(resource);
+                if let Payload::Open(opening) = &mut held.payload {
+                    opening.alignment = alignment;
+                }
             }
         }
         // The job of the open read the alignment, and made the write-through handle.
@@ -921,7 +918,8 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
             let Owner::Driver = owner;
             match resources.adopt_handles(handles, Medium::File, true) {
                 Ok(resource) => held.accepted = Some(resource),
-                Err((_, _closed)) => held.error = Some(io::ErrorKind::OutOfMemory),
+                Err((Reason::Register, _)) => held.error = Some(io::ErrorKind::OutOfMemory),
+                Err(_) => {}
             }
         }
         Op::Read => {
@@ -1167,7 +1165,8 @@ pub(crate) fn finished(result: i32, held: &mut Held) -> Option<io::Result<()>> {
     Some(done(result, held))
 }
 
-/// The resource and the alignment of a file that an open gave.
+/// The resource and the alignment of a file that an open gave. With no resource, another one took the last
+/// slot during the open.
 fn opened(result: i32, held: &Held) -> io::Result<(Resource, Option<Alignment>)> {
     count(result)?;
     if let Some(kind) = held.error {
@@ -1179,7 +1178,7 @@ fn opened(result: i32, held: &Held) -> io::Result<(Resource, Option<Alignment>)>
     };
     held.accepted
         .map(|resource| (resource, alignment))
-        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, Reason::Resources))
 }
 
 /// The length of the submission of a transfer of `len` bytes. Linux moves at most about 2 GiB in
@@ -1368,10 +1367,10 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives an error of the
-    /// system, `InvalidInput` for options that no open can take or a path with a NUL byte,
-    /// `Unsupported` for direct I/O on a file system without it, or `OutOfMemory` when each
-    /// resource slot of the driver is in use.
+    /// A refusal when the driver has no room for the operation or the file. The future gives an error of
+    /// the system, `InvalidInput` for options that no open can take or a path with a NUL byte,
+    /// `Unsupported` for direct I/O on a file system without it, or `OutOfMemory` when another resource
+    /// took the last slot during the open.
     pub fn open_file(
         &mut self,
         path: &Path,
@@ -2021,6 +2020,15 @@ impl Driver {
         op: Op,
         cancel_on_drop: bool,
     ) -> Result<Completion, Refused<()>> {
+        if matches!(
+            op,
+            Op::Open {
+                owner: Owner::Driver,
+                ..
+            }
+        ) {
+            self.resources.vacancy()?;
+        }
         let Some(opening) = opening else {
             return self.fail_now(EINVAL);
         };

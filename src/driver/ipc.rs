@@ -261,14 +261,13 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives `InvalidFilename`
+    /// A refusal when the driver has no room for the operation or the listener. The future gives `InvalidFilename`
     /// for a path of more than 107 bytes on Linux or 103 on macOS, or on Windows for a pipe name of
     /// more than 256 units, `InvalidInput` for a path that is empty or holds a NUL byte, or on
     /// Windows for a path that is not a pipe name, `AddrInUse`
     /// for a path that exists or whose lock a listener holds, as [`Stale`] tells, and on Windows
-    /// for a pipe name with an instance, `PermissionDenied` for a lock file of another user,
-    /// another error of the system, or `OutOfMemory` when each resource slot of the driver is in
-    /// use.
+    /// for a pipe name with an instance, `PermissionDenied` for a lock file of another user, or
+    /// another error of the system.
     pub fn bind_ipc(
         &mut self,
         path: &Path,
@@ -297,13 +296,12 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives `InvalidFilename`
+    /// A refusal when the driver has no room for the operation or the stream. The future gives `InvalidFilename`
     /// and `InvalidInput` for a path as for [`Driver::bind_ipc`], `NotFound` for a path with no file,
     /// `ConnectionRefused` for a socket file with no listener, `ResourceBusy` for a live listener
     /// whose queue of connections that wait for an accept is full, so that a later connect can
     /// succeed, `PermissionDenied` for a socket file that the user of the process cannot write,
-    /// for example one of another user, another error of the system, or `OutOfMemory` when each
-    /// resource slot of the driver is in use.
+    /// for example one of another user, or another error of the system.
     ///
     /// On Windows, the connect opens the pipe at the identification level: the server can read the
     /// identity of this process and cannot act as it. The future gives `NotFound` for a pipe name
@@ -427,14 +425,15 @@ impl Driver {
         Ok(Operation::new(completion, |_, held| held.closed))
     }
 
-    /// Records an operation of `kind` that ends at once, with no submission.
+    /// Records an operation of `kind` that makes a resource and ends at once, with no submission.
     fn begin_now(&mut self, kind: Kind) -> Result<OpId, Refused<()>> {
+        self.resources.vacancy()?;
         self.open(self.tag(None, kind), 0, (), |(), _| ())
     }
 
     /// Ends the operation `id` with the socket of `made` and the lock of a listener, which the
-    /// driver then owns, or with the error number of `made`, or with `ENOMEM` when each resource
-    /// slot is in use. The socket closes when the operation has no consumer.
+    /// driver then owns, or with the error number of `made`, or with `ENOMEM` when the system does not
+    /// register the socket. The socket closes when the operation has no consumer.
     #[cfg(unix)]
     fn end_now(&mut self, id: OpId, made: Result<(OwnedFd, Option<OwnedFd>), i32>) {
         let result = made.and_then(|(socket, lock)| {
@@ -450,8 +449,8 @@ impl Driver {
 
     /// Ends the operation `id` with the pipe instance or client of `made`, and the next instances
     /// of a listener, which the driver then owns, or with the negative error of `made`, or with
-    /// `ERROR_NOT_ENOUGH_MEMORY` when each resource slot is in use, the port does not take the
-    /// handle, or the allocator refuses the state of the listener. The handle closes when the operation has no consumer.
+    /// `ERROR_NOT_ENOUGH_MEMORY` when the port does not take the handle, or the allocator refuses the
+    /// state of the listener. The handle closes when the operation has no consumer.
     #[cfg(target_os = "windows")]
     fn end_pipe(&mut self, id: OpId, made: Result<(std::os::windows::io::OwnedHandle, Option<Listening>), i32>) {
         let result = made.and_then(|(file, listening)| {

@@ -700,8 +700,8 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// A refusal when the driver has no room for the operation. The future gives an error of the
-    /// system, or `OutOfMemory` when each resource slot of the driver is in use.
+    /// A refusal when the driver has no room for the operation or the socket. The future gives an error of
+    /// the system.
     pub fn bind_udp(
         &mut self,
         address: SocketAddr,
