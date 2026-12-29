@@ -39,8 +39,10 @@
 # line is that of the client with the counts of `window.py`. The CPU of the host is the window less the
 # idle and iowait time of its CPUs. The tick samples the busy kinds of `/proc/stat`, so their sum is
 # wrong. A login changes the tail of a window, so a window with more than 8 new processes on a host runs
-# again. The host manager logs in every 30 s. The end of the run gives the medians of each server, and
-# Tokio / rsasync for each load, with the interval of `probe/qualification.md` for 12 rounds.
+# again. The host manager logs in every 30 s. A window whose client sent 1% of its requests more than 1 ms late
+# also runs again: the host of the client stalled. With `PROBE_BURST`, a connection waits for the last one of its
+# slot, so a slow server makes it late too, and no limit applies. The end of the run gives the medians of each
+# server, and Tokio / rsasync for each load, with the interval of `probe/qualification.md` for 12 rounds.
 #
 # With `PROBE_PROFILE=1`, the server builds with frame pointers and line tables, and one window of
 # 60 s for each case has four profiles of the server, one after the other: hardware counters, system
@@ -279,8 +281,8 @@ client_command() {
 }
 
 # One window of the server `$1`, process `$5`, with `$2` connections at rate `$3` and the fourth field `$4`,
-# for the load `$6` of the report. A window that a login disturbed or a long burst runs again, at most two times.
-# It fails when none of the three is valid, and the case then has no result in this round.
+# for the load `$6` of the report. A window that a login, a stall of the client or a long burst disturbed runs
+# again, at most two times. It fails when none of the three is valid, and the case then has no result in this round.
 measure() {
     local instant
     for _ in 1 2 3; do
@@ -293,7 +295,8 @@ measure() {
         jq -cs --arg server "$1" --arg load "$6" --arg work "${4:-0}" --argjson round "$round" \
             '{server: $server, load: $load, work: $work, round: $round} + .[0] + .[1]' \
             "$files/server" "$files/client" | tee "$files/window"
-        jq -e '.processes <= 8 and .client_processes <= 8 and all(.burst_ms[]; . < 200)' "$files/window" > /dev/null || continue
+        jq -e --argjson burst "${PROBE_BURST:-0}" '.processes <= 8 and .client_processes <= 8
+            and ($burst > 0 or .lag_ns.p99 < 1000000) and all(.burst_ms[]; . < 200)' "$files/window" > /dev/null || continue
         cat "$files/window" >> "$files/windows"
         return
     done
