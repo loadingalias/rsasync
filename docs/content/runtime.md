@@ -464,6 +464,9 @@ that wait to the latency of each of its tasks, so a sharing of CPUs is always yo
   not count the [pool monitor](#the-pool-monitor) or the threads of the blocking service.
 - `oversubscription(Oversubscription::Allow)` starts such a plan. The kernel then divides the time
   of the CPUs among the workers.
+- On Linux 6.12 or later, each worker asks for time slices of 100 µs, so it waits less for a shared CPU. With a local
+  and a movable worker on each of 4 CPUs, the p99.9 of a local echo fell from 3.3 to 1.3 ms on x64, and from 3.0 to
+  1.2 ms on ARM64, for the same CPU time. A thread or a child process that a worker starts gets the slice of the host.
 - The kernel thread of `FileWait::PolledOn` ([polled I/O](files.md#polled-io)) counts as one more thread. No placement
   binds a worker to its CPU, which `runtime.report().polled_cpu()` gives.
 - A host that gives no CPU set, such as macOS or Windows, gives no count, so no plan refuses there.

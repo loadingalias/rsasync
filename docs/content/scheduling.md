@@ -126,9 +126,13 @@ Hosts of one type differ. On three c8i.4xlarge hosts, Tokio used 1.09 to 1.17 ti
 
 The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 or 200 µs, both use the
 same CPU. With 4 workers over loopback and a handler of 50 µs at 20,000 requests/s, the median is 75 µs and the p99
-128 µs, against 74 and 133 µs with Tokio 1.55.0. Tokio is faster at two other loads on 4 workers. With 15 µs at
-100,000 requests/s, the median is 39 µs, against 35 µs. With 50 µs at 50,000 requests/s over a network, the p99.9 on
-x64 is 0.9 ms, against 0.6 ms.
+128 µs, against 74 and 133 µs with Tokio 1.55.0. With 50 µs at 50,000 requests/s over a network, the median, the p99
+and the p99.9 are within 3% of Tokio. Tokio is faster at one load on 4 workers: with 15 µs at 100,000 requests/s, the
+median is 39 µs, against 35 µs.
+
+On Linux 6.12 or later, each worker asks for [time slices of 100 µs](runtime.md#share-cpus). The kernel can wake a
+worker on the CPU of another one. With the default slice of 2.8 ms, the p99.9 of the network load with 50 µs was up to
+2.2 ms.
 
 ## CPU time of a local request
 

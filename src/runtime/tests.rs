@@ -470,6 +470,28 @@ fn dedicated_placement_pins_each_worker_to_one_cpu_of_its_own_physical_core() {
     assert_eq!(pinned, cores, "each worker has its own physical core");
 }
 
+/// A worker waits for a shared CPU for a short slice, and a child process that it starts competes with it as each other
+/// process of the host does. Linux shows the slice of a thread since 6.12.
+#[test]
+#[cfg(linux_kernel)]
+fn a_worker_has_a_short_slice_and_its_child_process_has_the_one_of_the_host() {
+    let slice = |sched: &str| {
+        let line = sched.lines().find(|line| line.starts_with("se.slice"))?;
+        line.rsplit(' ').next()?.parse::<u64>().ok()
+    };
+    let own = || std::fs::read_to_string("/proc/thread-self/sched").unwrap_or_default();
+    let Some(host) = slice(&own()) else { return };
+    let runtime = Runtime::builder().local_workers(1).build().unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let slices = handle
+        .spawn_on(WorkerId::new(0), move || async move {
+            let child = std::process::Command::new("cat").arg("/proc/self/sched").output();
+            (slice(&own()), slice(&String::from_utf8_lossy(&child.unwrap().stdout)))
+        })
+        .unwrap();
+    assert_eq!(slices.join_blocking().unwrap(), (Some(100_000), Some(host)));
+}
+
 /// A group of pinned workers gives each connection to the worker on whose CPU it arrives, while
 /// each of these CPUs gets its share. When each connection arrives on one CPU, the kernel spreads
 /// them again, so the other worker does not starve. A connection of a client on this host arrives

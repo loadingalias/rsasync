@@ -4,7 +4,8 @@
 //! On Linux, each item agrees with `sched.h`, `sys/random.h`, `dirent.h`, and `errno.h` of glibc
 //! (2.25 or later) and musl (1.1.20 or later) on x86_64 and aarch64. Both wrappers of the affinity
 //! calls return 0, and the one of `sched_getaffinity` clears the part of the mask that the kernel
-//! did not write. A `pid` of 0 names the calling thread.
+//! did not write. A `pid` of 0 names the calling thread. `struct sched_attr` agrees with
+//! `linux/sched/types.h`, and `SCHED_FLAG_RESET_ON_FORK` with `linux/sched.h`.
 //!
 //! On macOS, `getentropy` and `ENOTSUP` agree with `sys/random.h` and `sys/errno.h` of the macOS
 //! 27.2 SDK. macOS has no CPU set of a thread and no CPU binding.
@@ -31,7 +32,8 @@ unsafe extern "C" {
     fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut u64) -> c_int;
     /// `int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t *mask)`.
     fn sched_setaffinity(pid: c_int, cpusetsize: usize, mask: *const u64) -> c_int;
-    /// `long syscall(long number, ...)`: `getrandom`, which Bionic gives only from API 28.
+    /// `long syscall(long number, ...)`: `getrandom`, which Bionic gives only from API 28, and the two
+    /// calls of [`slice`], which musl does not give.
     fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
     /// `DIR *opendir(const char *name)`.
     fn opendir(name: *const c_char) -> *mut c_void;
@@ -105,6 +107,50 @@ pub(super) fn bind(set: &CpuSet) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The first version of `struct sched_attr`.
+#[cfg(linux_kernel)]
+#[repr(C)]
+#[derive(Default)]
+struct Attributes {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    /// The time slice of a thread of `SCHED_OTHER` in ns, since Linux 6.12.
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+}
+
+/// `SCHED_FLAG_RESET_ON_FORK`.
+#[cfg(linux_kernel)]
+const RESET_ON_FORK: u64 = 1;
+
+/// The number of the system call `sched_setattr` (Linux 3.14). The next number is `sched_getattr`.
+#[cfg(linux_kernel)]
+const SCHED_SETATTR: core::ffi::c_long = if cfg!(target_arch = "aarch64") { 274 } else { 314 };
+
+/// Asks for time slices of `time` for the calling thread, which Linux gives since 6.12. The threads and
+/// the processes that it starts get the default slice. Their reset also ends a negative nice value, so a
+/// thread that has one keeps its settings, as one with another policy than `SCHED_OTHER` does. A host
+/// that refuses the call changes only the wait on a shared CPU.
+#[cfg(linux_kernel)]
+#[expect(unsafe_code, reason = "the kernel writes and reads one `sched_attr`")]
+pub(super) fn slice(time: core::time::Duration) {
+    const SIZE: usize = size_of::<Attributes>();
+    const { assert!(SIZE == 48) };
+    let mut attributes = Attributes::default();
+    // SAFETY: `attributes` is `SIZE` writable bytes.
+    let read = unsafe { syscall(SCHED_SETATTR + 1, 0, &raw mut attributes, SIZE, 0) };
+    if read == 0 && attributes.policy == 0 && attributes.nice >= 0 {
+        attributes.flags = RESET_ON_FORK;
+        attributes.runtime = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: the kernel reads the `SIZE` bytes that the first field gives.
+        unsafe { syscall(SCHED_SETATTR, 0, &raw const attributes, 0) };
+    }
 }
 
 /// Refuses with `ENOTSUP`: macOS has no CPU set of a thread.

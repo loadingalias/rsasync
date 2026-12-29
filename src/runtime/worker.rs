@@ -35,6 +35,11 @@ pub(super) enum Role {
 /// The label of the generator of each worker.
 const LABEL: &[u8; 8] = b"worker\0\0";
 
+/// The time slice of a worker. Linux can wake a thread on a busy CPU, where the one with the shorter slice runs
+/// first. With the default slice, a worker waited there for up to 2.8 ms.
+#[cfg(linux_kernel)]
+const SLICE: Duration = Duration::from_micros(100);
+
 /// What a worker needs to start.
 pub(super) struct Start {
     pub(super) index: u32,
@@ -161,6 +166,8 @@ fn prepare(start: Start, role: &Role) -> Result<(RingOwner, WorkerReport, WakeHa
             Err(error) => plan.fallback = Some(Fallback::Refused(error.raw_os_error().unwrap_or(0))),
         }
     }
+    #[cfg(linux_kernel)]
+    sys::slice(SLICE);
     // The driver runs io_uring or epoll on Linux, and kqueue on macOS. The home of an owner runs on
     // each.
     // The ring of a movable worker can be turned by a parked worker of the pool.
