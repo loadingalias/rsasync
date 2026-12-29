@@ -230,6 +230,8 @@ request. With no stall, the CPU of each request was 2% to 3% above a pool with n
   with no other thread when the runtime builds its pool pays no such wait. With the registration
   done, a completion at a held worker reached its task within 2.3 ms in each of 600 runs (p50
   1.6 ms) on an AWS EC2 c8i.2xlarge (8 vCPUs, Intel Xeon 6) with Linux 7.0.
+- The harvest takes no timers. Only the worker where a task made a timer fires it. So a long poll of
+  that worker delays the timer, also when the task runs on another worker.
 - The ring of a movable worker has no single issuer and no deferred task work, so the kernel posts
   a completion while its worker runs. The ring of a local worker keeps both.
 - A local worker keeps the thread-per-core rule: only it takes the completions of its driver, and
