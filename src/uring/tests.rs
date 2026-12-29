@@ -47,7 +47,7 @@ fn the_probe_reads_the_opcode_table_and_leaves_the_ring_empty() {
     let opcodes = ring.opcodes().unwrap();
     // Linux 6.1 has both opcodes, and no kernel has an opcode at 255.
     assert!(opcodes.supports(sys::IORING_OP_NOP));
-    assert!(opcodes.supports(sys::IORING_OP_MSG_RING));
+    assert!(opcodes.supports(sys::IORING_OP_READ));
     assert!(!opcodes.supports(u8::MAX));
 
     let wake = std::fs::File::open("/dev/null").unwrap();

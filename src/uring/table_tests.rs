@@ -7,7 +7,7 @@ use std::vec::Vec;
 
 use super::{Entries, Ring, Sqe};
 use crate::table::tests::{ECANCELED, ENOENT, Log, Recorded, apply, budget};
-use crate::table::{CONTROL, Cause, OpId, Request, Shape, Table, Taken};
+use crate::table::{Cause, OpId, Request, Shape, Table, Taken};
 
 /// The opcodes and flags of the test operations (`include/uapi/linux/io_uring.h` of Linux 6.1),
 /// and `POLLIN` (`include/uapi/asm-generic/poll.h`).
@@ -117,7 +117,7 @@ fn interest_that_ends_first_releases_at_the_completion_of_the_kernel() {
 /// The kernel posts a completion with the identity of an ended operation, whose slot now holds a
 /// read: the completion changes nothing, and the read still completes to its consumer.
 #[test]
-#[expect(unsafe_code, reason = "the message names no memory")]
+#[expect(unsafe_code, reason = "a no-op names no memory")]
 fn a_stale_identity_from_the_kernel_changes_nothing() {
     let (mut driver, budget) = (Driver::new(1), budget());
     let old = driver.start(
@@ -132,13 +132,14 @@ fn a_stale_identity_from_the_kernel_changes_nothing() {
     let entry = read(reader.as_raw_fd(), &mut resources.buffer);
     let new = driver.start(resources, Shape::Single, entry);
 
-    let message = Sqe::message(driver.ring.fd(), old.user_data(), 7, CONTROL);
-    // SAFETY: the message names no memory.
-    unsafe { driver.ring.push(message) }.unwrap();
-    assert_eq!(driver.turn(2), [0, 7]);
-    let mut log = driver.log.take();
-    log.sort_unstable();
-    assert_eq!(log, ["control", "ready", "released", "stale"]);
+    let stale = Sqe {
+        user_data: old.user_data(),
+        ..Sqe::nop()
+    };
+    // SAFETY: a no-op names no memory.
+    unsafe { driver.ring.push(stale) }.unwrap();
+    assert_eq!(driver.turn(1), [0]);
+    assert_eq!(driver.log.take(), ["ready", "released", "stale"]);
 
     writer.write_all(b"bytes").unwrap();
     assert_eq!(driver.turn(1), [5]);

@@ -75,13 +75,9 @@ const FLAGS: u32 = sys::IORING_SETUP_SINGLE_ISSUER
 #[cfg(linux_kernel)]
 const PROBE_GROUP: u16 = u16::MAX;
 
-/// The user data of the message that the probe of ringless messages sends to its own ring.
-#[cfg(linux_kernel)]
-const PROBE_MESSAGE: u64 = u64::MAX;
-
 /// The user data of the poll that the probe of the file table runs on a place of the table.
 #[cfg(linux_kernel)]
-const PROBE_FILES: u64 = u64::MAX - 1;
+const PROBE_FILES: u64 = u64::MAX;
 
 /// Why a ring was not created.
 #[derive(Debug)]
@@ -166,19 +162,12 @@ pub(crate) struct Features {
     pub(crate) child_wait: bool,
     /// `IORING_OP_FTRUNCATE`: change the length of a file (Linux 6.9).
     pub(crate) truncate: bool,
-    /// `IORING_FEAT_RECVSEND_BUNDLE`: send and receive bundles (Linux 6.10).
-    pub(crate) bundles: bool,
     /// `IORING_OP_BIND` (Linux 6.11).
     pub(crate) bind: bool,
     /// `IORING_OP_LISTEN` (Linux 6.11).
     pub(crate) listen: bool,
     /// `IOU_PBUF_RING_INC`: incremental buffer rings (Linux 6.12).
     pub(crate) incremental_buffer_rings: bool,
-    /// `IORING_REGISTER_SEND_MSG_RING`: a cross-ring message from a thread with no ring (Linux
-    /// 6.13).
-    pub(crate) ringless_messages: bool,
-    /// `IORING_OP_RECV_ZC`: zero-copy receive (Linux 6.15).
-    pub(crate) zero_copy_receive: bool,
     /// Both send opcodes and the flag that asks for a copy report.
     pub(crate) zero_copy_send: bool,
     /// A pipe that ends a read at once with no data (`FMODE_NOWAIT`), so the ring waits on a pipe
@@ -684,21 +673,6 @@ impl Sqe {
             opcode: sys::IORING_OP_ASYNC_CANCEL,
             fd: -1,
             addr: target,
-            user_data,
-            ..Self::default()
-        }
-    }
-
-    /// A cross-ring message (`IORING_OP_MSG_RING` with `IORING_MSG_DATA`). The ring of `target`
-    /// gets a completion with the user data `data` and the result `result`. The entry names no
-    /// memory.
-    pub(crate) fn message(target: RawFd, data: u64, result: i32, user_data: u64) -> Self {
-        Self {
-            opcode: sys::IORING_OP_MSG_RING,
-            fd: target,
-            off: data,
-            addr: sys::IORING_MSG_DATA,
-            len: result.cast_unsigned(),
             user_data,
             ..Self::default()
         }
@@ -1269,12 +1243,9 @@ impl Ring {
         Ok(Features {
             child_wait: opcodes.supports(sys::IORING_OP_WAITID),
             truncate: opcodes.supports(sys::IORING_OP_FTRUNCATE),
-            bundles: self.features & sys::IORING_FEAT_RECVSEND_BUNDLE != 0,
             bind: opcodes.supports(sys::IORING_OP_BIND),
             listen: opcodes.supports(sys::IORING_OP_LISTEN),
             incremental_buffer_rings: self.probe_incremental_buffer_ring(),
-            ringless_messages: self.probe_ringless_message()?,
-            zero_copy_receive: opcodes.supports(sys::IORING_OP_RECV_ZC),
             zero_copy_send: opcodes.supports(sys::IORING_OP_SEND_ZC)
                 && opcodes.supports(sys::IORING_OP_SENDMSG_ZC)
                 && self.probe_send_zc(wake)?,
@@ -1345,21 +1316,6 @@ impl Ring {
         };
         // SAFETY: as above. The kernel frees the ring memory that it allocated.
         unsafe { register(self.fd(), sys::IORING_UNREGISTER_PBUF_RING, (&raw mut group).cast(), 1) }.is_ok()
-    }
-
-    /// Sends a message to this ring with no source ring, then takes its completion. An earlier
-    /// kernel refuses the descriptor `-1` with `EBADF`.
-    #[expect(unsafe_code, reason = "the kernel reads the message entry")]
-    fn probe_ringless_message(&mut self) -> io::Result<bool> {
-        let mut message = Sqe::message(self.fd(), PROBE_MESSAGE, 0, 0);
-        // SAFETY: `message` is a whole `io_uring_sqe` that names no memory, and the kernel copies it
-        // during the call.
-        if unsafe { register(-1, sys::IORING_REGISTER_SEND_MSG_RING, (&raw mut message).cast(), 1) }.is_err() {
-            return Ok(false);
-        }
-        // The kernel owes this ring one completion. Take it, so that the probe leaves no entry.
-        self.submit_all(1)?;
-        Ok(self.completions().filter(|cqe| cqe.user_data == PROBE_MESSAGE).count() == 1)
     }
 
     /// [`submit`](Self::submit), again after each interrupt of the wait by a signal.

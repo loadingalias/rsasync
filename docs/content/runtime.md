@@ -164,7 +164,7 @@ fn main() {
 | `Placement(io::Error)` | The system refused a strict placement | Use a CPU of the CPU set of the process, or `Selection::Permissive` |
 | `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -H -n`, or give smaller driver limits |
 | `Owner(task::Error)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
-| `Inbox(channel::Error)` | The channel of the worker's ready report does not fit in the budget | Increase the budget |
+| `Channel(channel::Error)` | The channel of the worker's ready report does not fit in the budget | Increase the budget |
 | `Timers(timer::Error)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
 | `Buffers(buffer::PoolError)` | The pool of the provided buffers of the worker does not fit in the budget, or the allocator refused it | Give a larger budget, or fewer or smaller buffers with `receive_buffers` |
 | `Ended` | The thread of the worker ended with no report: it panicked | Report a defect |

@@ -56,8 +56,6 @@ pub(super) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 
 pub(super) const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 pub(super) const IORING_FEAT_NODROP: u32 = 1 << 1;
-/// Send and receive bundles, Linux 6.10.
-pub(super) const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
 /// The minimum time of a wait, Linux 6.12.
 pub(super) const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
 
@@ -101,8 +99,6 @@ pub(super) const IORING_REGISTER_CLOCK: u32 = 29;
 pub(super) const CLOCK_MONOTONIC: u32 = 1;
 pub(super) const CLOCK_BOOTTIME: u32 = 7;
 pub(super) const IORING_UNREGISTER_PBUF_RING: u32 = 23;
-/// A cross-ring message from a thread with no ring, Linux 6.13.
-pub(super) const IORING_REGISTER_SEND_MSG_RING: u32 = 31;
 
 /// The kernel allocates the buffer ring, Linux 6.4.
 pub(super) const IOU_PBUF_RING_MMAP: u16 = 1;
@@ -135,7 +131,6 @@ pub(crate) const IORING_OP_CONNECT: u8 = 16;
 pub(crate) const IORING_OP_SHUTDOWN: u8 = 34;
 pub(crate) const IORING_OP_SEND: u8 = 26;
 pub(crate) const IORING_OP_RECV: u8 = 27;
-pub(crate) const IORING_OP_MSG_RING: u8 = 40;
 #[cfg(linux_kernel)]
 pub(super) const IORING_OP_URING_CMD: u8 = 46;
 /// `NVME_URING_CMD_IO`: `_IOWR('N', 0x80, struct nvme_uring_cmd)`.
@@ -156,8 +151,6 @@ pub(crate) const IORING_OP_FTRUNCATE: u8 = 55;
 pub(crate) const IORING_OP_BIND: u8 = 56;
 /// Linux 6.11.
 pub(crate) const IORING_OP_LISTEN: u8 = 57;
-/// Linux 6.15.
-pub(super) const IORING_OP_RECV_ZC: u8 = 58;
 
 /// `IOSQE_IO_LINK`: the next entry starts after this one succeeds, and fails with `ECANCELED`
 /// when this one fails.
@@ -225,9 +218,6 @@ pub(crate) const RWF_DSYNC: u32 = 0x2;
 pub(crate) const ORDERED: u32 = 1 << 31;
 pub(crate) const FALLOC_FL_KEEP_SIZE: u32 = 0x1;
 pub(crate) const FALLOC_FL_PUNCH_HOLE: u32 = 0x2;
-
-/// The command of `IORING_OP_MSG_RING` that posts `len` and `off` as a completion of the target.
-pub(super) const IORING_MSG_DATA: u64 = 0;
 
 /// `struct io_sqring_offsets`. Linux 6.5 renamed `resv2` to `user_addr`.
 #[repr(C)]

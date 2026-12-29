@@ -46,19 +46,12 @@ pub enum Feature {
     ChildWait,
     /// `IORING_OP_FTRUNCATE`: a change of the length of a file (Linux 6.9).
     Truncate,
-    /// `IORING_FEAT_RECVSEND_BUNDLE`: send and receive bundles (Linux 6.10).
-    Bundles,
     /// `IORING_OP_BIND`: a bind on the ring (Linux 6.11).
     Bind,
     /// `IORING_OP_LISTEN`: a listen on the ring (Linux 6.11).
     Listen,
     /// `IOU_PBUF_RING_INC`: incremental buffer rings (Linux 6.12).
     IncrementalBufferRings,
-    /// `IORING_REGISTER_SEND_MSG_RING`: a cross-ring message from a thread with no ring (Linux
-    /// 6.13).
-    RinglessMessages,
-    /// `IORING_OP_RECV_ZC`: zero-copy receive (Linux 6.15).
-    ZeroCopyReceive,
     /// A pipe that ends a read at once with no data (`FMODE_NOWAIT`, which a read with
     /// `RWF_NOWAIT` shows): the ring waits on a pipe with a poll of its own, and no kernel worker
     /// thread reads it. Linux 6.1 has none.
@@ -77,15 +70,12 @@ pub enum Feature {
 }
 
 /// Each feature, in the order of the bits of [`Features`].
-const ALL: [Feature; 12] = [
+const ALL: [Feature; 9] = [
     Feature::ChildWait,
     Feature::Truncate,
-    Feature::Bundles,
     Feature::Bind,
     Feature::Listen,
     Feature::IncrementalBufferRings,
-    Feature::RinglessMessages,
-    Feature::ZeroCopyReceive,
     Feature::PipeNowait,
     Feature::AbsoluteTimer,
     Feature::ZeroCopySend,
@@ -149,12 +139,9 @@ impl Features {
         let found = [
             probed.child_wait,
             probed.truncate,
-            probed.bundles,
             probed.bind,
             probed.listen,
             probed.incremental_buffer_rings,
-            probed.ringless_messages,
-            probed.zero_copy_receive,
             probed.pipe_nowait,
             probed.absolute_timer,
             probed.zero_copy_send,

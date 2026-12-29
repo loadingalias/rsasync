@@ -38,10 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Check [UDP segmentation](datagram-io.md#validate-segmentation-offload) separately with `udp::Probe` on each path.
 On kqueue, the probe returns `udp::SendError::NoSegmentation`.
 
-The kernel features include `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bundles` (6.10), `Bind` and `Listen`
-(6.11), `IncrementalBufferRings` and `AbsoluteTimer` (6.12), `RinglessMessages` (6.13), and
-`ZeroCopyReceive` (6.15). With `AbsoluteTimer`, a timed wait ends at its deadline on the clock of
-the deadline (see [Wait until a deadline](driver-only.md#wait-until-a-deadline)).
+The kernel features include `ChildWait` (Linux 6.7), `Truncate` (6.9), `Bind` and `Listen` (6.11), and
+`IncrementalBufferRings` and `AbsoluteTimer` (6.12). With `AbsoluteTimer`, a timed wait ends at its deadline on
+the clock of the deadline (see [Wait until a deadline](driver-only.md#wait-until-a-deadline)).
 `PipeNowait` is no operation of the ring: a read of an empty pipe with `RWF_NOWAIT` ends with
 `EAGAIN`, so the ring waits on a pipe with a poll of its own. Linux 6.1 refuses the flag.
 Only a driver that requires `NvmeCommands` has it, for [NVMe commands](nvme.md).

@@ -844,7 +844,7 @@ impl Started {
             _ => (Role::Local, alloc::format!("rsasync-local-{index}")),
         };
         let (ready, mut ready_wait) =
-            channel::oneshot::channel(budget).map_err(|refused| failed(WorkerError::Inbox(refused)))?;
+            channel::oneshot::channel(budget).map_err(|refused| failed(WorkerError::Channel(refused)))?;
         let builder = thread::Builder::new().name(name);
         let thread = sync::spawn(builder, move || worker::run(start, lifecycle, role, ready))
             .map_err(|error| failed(WorkerError::Thread(error)))?;
@@ -1699,7 +1699,7 @@ pub enum WorkerError {
     /// Its task tables did not fit.
     Owner(task::Error),
     /// The channel of its ready report did not fit.
-    Inbox(channel::Error),
+    Channel(channel::Error),
     /// Its timers did not start.
     Timers(timer::Error),
     /// The pool of its provided buffers did not fit ([`Builder::receive_buffers`]).
@@ -1715,7 +1715,7 @@ impl fmt::Display for WorkerError {
             Self::Placement(error) => write!(f, "the system refused its placement: {error}"),
             Self::Driver(error) => write!(f, "its driver did not start: {error}"),
             Self::Owner(refused) => write!(f, "its task tables did not fit: {refused}"),
-            Self::Inbox(refused) => write!(f, "the channel of its ready report did not fit: {refused}"),
+            Self::Channel(refused) => write!(f, "the channel of its ready report did not fit: {refused}"),
             Self::Timers(error) => write!(f, "its timers did not start: {error}"),
             Self::Buffers(refused) => write!(f, "the pool of its provided buffers did not fit: {refused}"),
             Self::Ended => f.write_str("its thread ended with no report"),
@@ -1729,7 +1729,7 @@ impl core::error::Error for WorkerError {
             Self::Thread(error) | Self::Placement(error) => Some(error),
             Self::Driver(error) => Some(error),
             Self::Owner(refused) => Some(refused),
-            Self::Inbox(refused) => Some(refused),
+            Self::Channel(refused) => Some(refused),
             Self::Timers(error) => Some(error),
             Self::Buffers(refused) => Some(refused),
             Self::Ended => None,
