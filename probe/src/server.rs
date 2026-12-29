@@ -23,7 +23,8 @@
 //! 200 ms, two servers do equal work.
 //!
 //! `--echo movable` serves the echo from the movable workers instead: one movable listener, and one
-//! movable task for each connection, with a buffer pool of its own. `--echo plain` serves it from
+//! movable task for each connection, with a buffer pool of its own. With no local worker, they have the default
+//! placement, because a rival pins no thread. `--echo plain` serves it from
 //! local tasks on the local workers with the stream type of a movable task, which joins no driver:
 //! the path of a movable operation with no pool (R538). `--stall MICROS:EVERY` holds
 //! the worker of an echo task for `MICROS` microseconds before every `EVERY`-th response of the
@@ -251,10 +252,10 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     if let Some(backend) = plan.backend {
         driver = driver.backend(backend);
     }
-    let placement = if plan.workers > 0 && plan.movable > 0 {
-        Placement::Exact((0..plan.workers + plan.movable).collect())
-    } else {
-        Placement::Dedicated
+    let placement = match (plan.workers, plan.movable) {
+        (0, _) => Placement::Domain,
+        (_, 0) => Placement::Dedicated,
+        (local, movable) => Placement::Exact((0..local + movable).collect()),
     };
     let mut builder = Runtime::builder()
         .local_workers(plan.workers)

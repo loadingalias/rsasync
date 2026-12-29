@@ -45,6 +45,7 @@
 //! - At each push in a turn, after each drive, and after a steal, a worker looks at the work that waits behind its
 //!   next task, by the mean time of its polls (`Shared::share`).
 //! - A look at the readiness queue took as many events as it can, so more can wait there (`Pool::rise`).
+//! - A worker stole a task while no worker reads that queue, so the next event waits for its poll (`Pool::search`).
 //! - It offers a task that no worker polled yet, one time in each `OFFER` (`Shared::offer`): the mean time tells
 //!   nothing of it.
 //! - A push from another thread finds its worker in a long run (`Shared::push_outside`).
@@ -71,9 +72,9 @@
 //! queue when it gets the seat, and else in its own driver. The holder leaves the seat before it wakes
 //! the tasks of its events, so another worker can read the queue while those tasks run. Each worker
 //! asks for the seat again before it waits, so a pool whose workers all wait has a reader. A worker with
-//! no task reads the queue before it steals (`Shared::reads_first`).
+//! no task reads the queue before it steals, but not after a wake for a task (`Shared::reads_first`).
 //!
-//! One look takes the events of at most `LOOK_WORK`. The others stay in the queue, in order, for the next worker that
+//! One look takes the events of about `LOOK_WORK`. The others stay in the queue, in order, for the next worker that
 //! looks, and the reader wakes a parked one for them (`Pool::rise`). While each worker that runs holds its thread in a
 //! long poll or turn, the monitor wakes one, which reads the queue.
 //!
@@ -142,9 +143,8 @@ const SAMPLE_POLLS: u32 = 13;
 /// The nanoseconds of work behind the next task of a worker above which it wakes a parked one, while no other worker
 /// runs (`Shared::share`). A lower value costs more CPU for each request, and a higher one raises p99.
 const WAKE_WORK: u32 = 10_000;
-/// The same while three or more workers run, and the nanoseconds of work that one look at the readiness queue takes at
-/// most, by the mean time of a poll. With no such limit, one worker took 64 polls of 50 µs, and the last one waited
-/// for 3 ms.
+/// The same while three or more workers run, and the nanoseconds of work that one look at the readiness queue takes, by
+/// the mean time of a poll. With no such limit, one worker took 64 polls of 50 µs, and the last one waited for 3 ms.
 const LOOK_WORK: u32 = 6 * WAKE_WORK;
 /// The nanoseconds after which a worker can wake another one again for tasks that no worker polled yet
 /// (`Shared::offer`). A wake costs a tenth of it, or less.
@@ -235,8 +235,9 @@ struct Lane {
     runs: AtomicU32,
     /// The mean nanoseconds of a poll of the worker. Only the worker writes it.
     poll_time: AtomicU32,
-    /// The last look of the worker at the readiness queue found no event. Only the worker writes it.
-    dry: AtomicBool,
+    /// The next search of the worker steals with no look at the readiness queue: the last look found no event, or
+    /// another thread woke the worker for a task. Only the worker writes it.
+    steals: AtomicBool,
     /// The queue got a task that no worker polled yet, and the worker can wake another one for it. Only the worker
     /// writes them.
     unpolled: AtomicBool,
@@ -486,8 +487,7 @@ impl Shared {
         if work <= u64::from(WAKE_WORK) {
             return;
         }
-        let runs = |lane: &&Lane| lane.parked.load(Ordering::Relaxed) != PARKED;
-        let limit = match self.lanes.iter().filter(runs).take(3).count() {
+        let limit = match self.running().take(3).count() {
             0 | 1 => WAKE_WORK,
             2 => 3 * WAKE_WORK,
             _ => LOOK_WORK,
@@ -675,14 +675,28 @@ impl Shared {
         self.seat.load(Ordering::Relaxed) == FREE
     }
 
+    /// The workers that are not parked. The words are hints.
+    fn running(&self) -> impl Iterator<Item = &Lane> {
+        // Ordering: `Relaxed`: hints.
+        (self.lanes.iter()).filter(|lane| lane.parked.load(Ordering::Relaxed) != PARKED)
+    }
+
+    /// Whether at most one worker runs for each `WAKE_WORK` of the mean poll of `lane`, the worker of this thread. With
+    /// more of them, one ends its poll and comes for the work that waits before a parked one is awake.
+    fn few_run(&self, lane: u32) -> bool {
+        // Ordering: `Relaxed`: this worker wrote the time.
+        let most = self.lanes[lane as usize].poll_time.load(Ordering::Relaxed) / WAKE_WORK;
+        self.running().nth(most as usize).is_none()
+    }
+
     /// Whether worker `lane`, which has no task, reads the readiness queue before it steals. A
     /// thief shares one batch of events with its victim while the next events wait, so the pool
-    /// took fewer events than came. After a look with no event, and for a task that the
-    /// monitor found, the worker steals.
+    /// took fewer events than came. After a look with no event, after a wake for a task, and for a task that the
+    /// monitor found, the worker steals: with a newer event first, that task would wait for one more poll.
     fn reads_first(&self, lane: u32) -> bool {
         // Ordering: `Relaxed`: hints.
         self.unread()
-            && !self.lanes[lane as usize].dry.swap(false, Ordering::Relaxed)
+            && !self.lanes[lane as usize].steals.swap(false, Ordering::Relaxed)
             && !(self.overdue.load(Ordering::Relaxed) && self.overdue.swap(false, Ordering::Relaxed))
     }
 
@@ -830,7 +844,7 @@ impl Pool {
                 runs_seen: AtomicU32::new(0),
                 // Before its first turn, a worker shares each task that waits.
                 poll_time: AtomicU32::new(2 * WAKE_WORK),
-                dry: AtomicBool::new(false),
+                steals: AtomicBool::new(false),
                 unpolled: AtomicBool::new(false),
                 offers: AtomicBool::new(true),
                 gate: Gate::new(),
@@ -883,9 +897,11 @@ impl Pool {
     }
 
     /// Worker `lane` takes the seat at the readiness queue. Gives the limit of its look: the events of `LOOK_WORK`, at
-    /// most `most`, and at least two, so that a full look had an event that waited. Gives `None` when another worker
-    /// holds the seat. A worker that leaves the seat runs, and it asks for the seat again before it waits in its own
-    /// ring. So when each worker waits, one of them holds the seat.
+    /// most `most`. While another worker is parked, it is two or more, so one event alone wakes nobody. While each
+    /// other one runs, the pool is busy: one event can be a full look, and [`Pool::rise`] then wakes a worker that
+    /// parked in the meantime. Gives `None` when another worker holds the seat. A worker that leaves the seat runs, and
+    /// it asks for the seat again before it waits in its own ring. So when each worker waits, one of them holds the
+    /// seat.
     #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
     pub(crate) fn sit(&self, lane: u32, most: u32) -> Option<u32> {
         let seat = &self.shared.seat;
@@ -897,9 +913,12 @@ impl Pool {
         }
         seat.compare_exchange(free, lane + 1, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
-        // Ordering: `Relaxed`: this worker wrote the time.
+        // Ordering: `Relaxed`: this worker wrote the time, and the park words are hints.
         let time = self.shared.lanes[lane as usize].poll_time.load(Ordering::Relaxed);
-        Some(LOOK_WORK.div_ceil(time.max(1)).max(2).min(most))
+        let mut others = (0..).zip(self.shared.lanes.iter()).filter(|(index, _)| *index != lane);
+        let least = 1 + u32::from(others.any(|(_, other)| other.parked.load(Ordering::Relaxed) == PARKED));
+        // The nearest count: one poll of 50 µs is a whole look, and with two, the second event waits for the first one.
+        Some(((LOOK_WORK + time / 2) / time.max(1)).max(least).min(most))
     }
 
     /// Worker `lane`, the holder of the seat, leaves it after a look that took `count` events, with the limit of
@@ -908,7 +927,7 @@ impl Pool {
     pub(crate) fn rise(&self, lane: u32, count: u32, limit: u32) {
         let shared = &*self.shared;
         // Ordering: `Relaxed`: only this worker reads it.
-        shared.lanes[lane as usize].dry.store(count == 0, Ordering::Relaxed);
+        shared.lanes[lane as usize].steals.store(count == 0, Ordering::Relaxed);
         if count == limit {
             shared.balance();
         }
@@ -1317,6 +1336,10 @@ impl Pool {
             .compare_exchange(PARKED, LOOKS, Ordering::Acquire, Ordering::Acquire)
             .is_err()
         {
+            // Another thread woke this worker for a task. Ordering: `Relaxed`: only this worker reads it.
+            if shared.few_run(lane) {
+                mine.steals.store(true, Ordering::Relaxed);
+            }
             if shared.waking.load(Ordering::Relaxed) {
                 // A claim woke this worker after the mark of its balance, so this clear comes after
                 // that mark, and the next balance can wake another worker. A clear before the claim
@@ -1403,6 +1426,10 @@ impl Pool {
         // The last worker that searches wakes the next one while such a task waits, so work spreads.
         if shared.searching.fetch_sub(1, Ordering::Relaxed) == 1 && found.is_some() {
             shared.share(lane);
+            // A task waited here, so the next event can come during this poll, and no worker reads the queue then.
+            if shared.unread() && shared.few_run(lane) {
+                shared.balance();
+            }
             let unpolled = &shared.lanes[lane as usize].unpolled;
             if unpolled.load(Ordering::Relaxed) && shared.lanes.iter().any(|lane| lane.queue.len() > 0) {
                 shared.offer(lane);

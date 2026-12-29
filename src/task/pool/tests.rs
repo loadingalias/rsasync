@@ -287,6 +287,25 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
     assert_eq!(pool.cancelled(), slots);
 }
 
+/// While few workers run, a worker that another thread woke for a task takes it before it reads the readiness queue.
+/// The events there came later, so with them first, the task would wait for one more poll.
+#[cfg(all(movable_io, linux_kernel))]
+#[test]
+fn a_worker_takes_the_task_of_its_wake_before_new_events() {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pool = Pool::new(&budget, 1, &[None, None], crate::task::DEFAULT_POLL_BUDGET.get()).unwrap();
+    // The workers use the readiness queue, and none of them reads it now.
+    let limit = pool.sit(0, 8).unwrap();
+    pool.rise(0, 1, limit);
+    // Worker 0 looks for work, so it gets the spawn of this thread. Worker 1 is parked.
+    assert!(pool.park(0) && pool.park(1));
+    pool.unpark(0);
+    drop(Pool::spawn(Some(&pool), pending::<()>(), Place::Here).unwrap());
+    pool.shared.unpark_one();
+    pool.unpark(1);
+    assert_eq!(pool.turn(1, &mut || 0), (Turn::Idle, 1));
+}
+
 /// The longest poll that a test of a busy worker lets run. A ready task that waits that long did
 /// not move: on a working pool it runs within microseconds.
 const STALL: Duration = Duration::from_secs(5);

@@ -85,17 +85,20 @@ the pool goes to a worker that waits, and that worker can steal the movable task
 
 On Linux, the movable workers share one queue of the readiness events of their sockets. One worker
 reads it at a time. A worker that runs tasks looks there when it turns its driver. A worker with no
-task reads it before it steals. A worker that goes idle waits there when no other one does. So an event
-wakes one worker, and each worker can take it. One look takes the events of at most 60 µs of work, by the
-mean time of the polls of its worker, and from 2 to 64 events. The others stay for the next worker that looks.
+task reads it before it steals. While few workers run, one that wakes for a task takes that task first. A
+worker that goes idle waits at the queue when no other one does. So an event wakes one worker, and each
+worker can take it. One look takes the events of about 60 µs of work, by the mean time of the polls of its
+worker, and at most 64. The others stay for the next worker that looks.
 
 A wake of another worker costs CPU time. So a worker wakes an idle one only for work that waits long
 enough:
 
 - The tasks behind its next one hold more than 10 µs of work, by the same mean time. While two workers run,
   the limit is 30 µs, and with more it is 60 µs, because each of them can come for the tasks with no wake.
-- Its look took as many events as it can, so more can wait. One event alone wakes no other worker. The next
-  event then waits for the end of that poll, at most about 2 ms.
+- Its look took as many events as it can, so more can wait. While another worker is idle, that is two or more:
+  one event alone wakes no other worker. The next event then waits for the end of that poll, at most about 2 ms.
+- It stole a task, and no worker reads the queue. This wake needs a mean poll of 10 µs or more for each worker
+  that runs. With shorter polls or more workers, one of them soon looks there with no wake.
 - A task that no worker polled yet is behind its next one. The mean time tells nothing of such a task, so
   a worker makes this wake at most one time in 50 µs.
 
@@ -121,10 +124,11 @@ The CPU time is that of the whole host with its interrupts. Each host ran io_uri
 Hosts of one type differ. On three c8i.4xlarge hosts, Tokio used 1.09 to 1.17 times the CPU of the movable echo at
 450,000 requests/s.
 
-The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 or 200 µs, both use the same
-CPU. One event alone wakes no other worker, so a request can then wait longer. With 4 workers and a handler of 50 µs at
-20,000 requests/s, the median was 82 µs, against 74 µs with Tokio. With a handler of 200 µs at 2,000 requests/s, the
-p99.9 was 604 µs, against 450 µs.
+The gain comes from fewer wakes, so a longer handler makes it smaller. With a handler of 50 or 200 µs, both use the
+same CPU. With 4 workers over loopback and a handler of 50 µs at 20,000 requests/s, the median is 75 µs and the p99
+128 µs, against 74 and 133 µs with Tokio 1.55.0. Tokio is faster at two other loads on 4 workers. With 15 µs at
+100,000 requests/s, the median is 39 µs, against 35 µs. With 50 µs at 50,000 requests/s over a network, the p99.9 on
+x64 is 0.9 ms, against 0.6 ms.
 
 ## CPU time of a local request
 
