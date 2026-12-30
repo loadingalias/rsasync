@@ -2,12 +2,9 @@
 //! the ring.
 //!
 //! Each item agrees with `include/uapi/linux/io_uring.h` of Linux 6.1 and of Linux 7.0, the kernel
-//! of Ubuntu 26.04. The system call numbers come from `include/uapi/asm-generic/unistd.h`
-//! (aarch64) and `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) of Linux 6.1, and they are the
-//! same on both. The error constants come from `include/uapi/asm-generic/errno-base.h` and
-//! `errno.h`, which x86_64 and aarch64 both use. The flag of a write and the modes of `fallocate` in
-//! an entry come from `include/uapi/linux/fs.h` and `falloc.h`. The C library, glibc or musl, gives
-//! the calls.
+//! of Ubuntu 26.04. The error constants come from `include/uapi/asm-generic/errno-base.h` and
+//! `errno.h`. The flag of a write and the modes of `fallocate` in an entry come from
+//! `include/uapi/linux/fs.h` and `falloc.h`. The C library, glibc or musl, gives the calls.
 
 use core::ffi::{c_int, c_long};
 use core::mem::{offset_of, size_of};
@@ -17,7 +14,7 @@ unsafe extern "C" {
     /// `long syscall(long number, ...)`. It returns -1 and sets `errno` on failure.
     pub(super) fn syscall(number: c_long, ...) -> c_long;
     /// `int getpagesize(void)` from the Linux C library (`unistd.h`).
-    pub(super) fn getpagesize() -> c_int;
+    pub(crate) safe fn getpagesize() -> c_int;
 }
 
 pub(super) const SYS_IO_URING_SETUP: c_long = 425;
@@ -133,9 +130,9 @@ pub(crate) const IORING_OP_SEND: u8 = 26;
 pub(crate) const IORING_OP_RECV: u8 = 27;
 #[cfg(linux_kernel)]
 pub(super) const IORING_OP_URING_CMD: u8 = 46;
-/// `NVME_URING_CMD_IO`: `_IOWR('N', 0x80, struct nvme_uring_cmd)`.
+/// `NVME_URING_CMD_IO`: `_IOWR('N', 0x80, struct nvme_uring_cmd)`, in the first half of `off`.
 #[cfg(linux_kernel)]
-pub(super) const NVME_URING_CMD_IO: u64 = 0xC048_4E80;
+pub(super) const NVME_URING_CMD_IO: u64 = 0xC048_4E80 << if cfg!(target_endian = "big") { 32 } else { 0 };
 /// The command names a registered buffer, in `rw_flags`.
 #[cfg(linux_kernel)]
 pub(super) const IORING_URING_CMD_FIXED: u32 = 1 << 0;
@@ -188,9 +185,6 @@ pub(super) const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 pub(super) const POLLIN: u32 = 0x1;
 /// `POLLOUT` (`include/uapi/asm-generic/poll.h`): the descriptor is writable.
 pub(super) const POLLOUT: u32 = 0x4;
-/// The system call number of `preadv2` (Linux 4.6), which Bionic gives only from API 33.
-pub(super) const SYS_PREADV2: c_long = if cfg!(target_arch = "aarch64") { 286 } else { 327 };
-
 /// `RWF_NOWAIT` (`include/uapi/linux/fs.h`): a read that would wait ends with `EAGAIN`.
 pub(super) const RWF_NOWAIT: c_int = 0x8;
 /// `MSG_NOSIGNAL` (`include/linux/socket.h`, and `sys/socket.h` of the macOS 27.2 SDK): a send to a
@@ -286,8 +280,7 @@ pub(crate) struct Sqe {
 }
 
 /// `struct nvme_uring_cmd` (`include/uapi/linux/nvme_ioctl.h`), 72 bytes, from byte
-/// [`NVME_COMMAND_AT`] of an entry of 128 bytes. Two command words are one field here. Each target is
-/// little-endian, so the first word is the low half.
+/// [`NVME_COMMAND_AT`] of an entry of 128 bytes. Two command words are one field here.
 #[cfg(linux_kernel)]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -296,14 +289,14 @@ pub(crate) struct NvmeCommand {
     pub(crate) flags: u8,
     pub(crate) rsvd1: u16,
     pub(crate) nsid: u32,
-    pub(crate) cdw2: u64,
+    pub(crate) cdw2: [u32; 2],
     pub(crate) metadata: u64,
     pub(crate) addr: u64,
     pub(crate) metadata_len: u32,
     pub(crate) data_len: u32,
-    pub(crate) cdw10: u64,
-    pub(crate) cdw12: u64,
-    pub(crate) cdw14: u64,
+    pub(crate) cdw10: [u32; 2],
+    pub(crate) cdw12: [u32; 2],
+    pub(crate) cdw14: [u32; 2],
     pub(crate) timeout_ms: u32,
     pub(crate) rsvd2: u32,
 }

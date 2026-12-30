@@ -6,25 +6,16 @@
 //! Run it on Linux, macOS, or Windows with `cargo run -p hook`. It prints one line for each outcome.
 
 /// Runs the example, and prints its outcomes on standard output.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), journey::Error> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The hook needs Linux, macOS, or Windows on x86_64 or aarch64.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+/// The hook needs Linux, macOS, or Windows.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn main() {}
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod journey {
     use core::cell::Cell;
     use std::collections::BTreeMap;
@@ -97,10 +88,7 @@ mod journey {
 }
 
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 // The same text as the expected output in `docs/content/hook.md`. Edit both.
 const EXPECTED: &str = "\
 trace of the task: Some(1)
@@ -110,10 +98,7 @@ trace of the task after its wait: Some(1)
 
 /// The example prints the documented outcomes.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
 fn the_example_prints_its_documented_outcomes() {
     let mut output = Vec::new();

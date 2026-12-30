@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Target | Estimate | Bound of the system |
 | --- | --- | --- |
-| Linux, x86_64 and aarch64, glibc and musl | `adjtimex` | The maximum error of the kernel while the clock is synchronized. Else unknown |
+| Linux on [each supported processor](platform-support.md#native-operations) | `adjtimex` | The maximum error of the kernel while the clock is synchronized. Else unknown |
 | macOS | `std::time::SystemTime` | Unknown |
 | Windows, x86_64 and aarch64 | `std::time::SystemTime` | Unknown |
 | Each other target | None: `PhysicalClock::new` gives `Unsupported` | |
@@ -99,8 +99,8 @@ no system call.
 
 | Target | Measured physical time |
 | --- | --- |
-| Linux, x86_64 and aarch64, kernel 6.12 or later, with a PTP clock whose driver reads it between two reads of the raw clock | Yes. The ENA PTP clock of EC2 is the qualified device |
-| Linux, x86_64 and aarch64, with an NTP server that you trust | Yes, with `Publisher::ntp` (see [Publish the model of an NTP server](#publish-the-model-of-an-ntp-server)). Run on EC2 with the Amazon Time Sync Service (see [NTP server](#ntp-server)) |
+| Linux 6.12 or later, with a PTP clock whose driver reads it between two reads of the raw clock | Yes. The ENA PTP clock of EC2 is the qualified device |
+| Linux, with an NTP server that you trust | Yes, with `Publisher::ntp` (see [Publish the model of an NTP server](#publish-the-model-of-an-ntp-server)). Run on EC2 with the Amazon Time Sync Service (see [NTP server](#ntp-server)) |
 | Each other target or kernel | `OpenError::Unsupported`. Use `PhysicalClock` |
 
 ### How the bound is measured

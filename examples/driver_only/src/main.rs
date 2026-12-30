@@ -6,35 +6,23 @@
 //!
 //! Run it on Linux or macOS with `cargo run -p driver_only`. It prints one line for each outcome.
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "ios"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "ios"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     journey::run(journey::driver()?, &mut std::io::stdout().lock())
 }
 
-/// The example builds on Linux, macOS and iOS on x86_64 or aarch64.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", target_os = "ios"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+/// The example builds on Linux, macOS and iOS.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    Err("the driver-only example needs Linux, macOS or iOS on x86_64 or aarch64".into())
+    Err("the driver-only example needs Linux, macOS or iOS".into())
 }
 
 /// The example prints the outcomes in `docs/content/driver-only.md` for this driver's capabilities.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "ios"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 #[test]
 fn the_example_prints_its_documented_outcomes() {
     use rsasync::driver::Feature;

@@ -73,7 +73,7 @@ impl From<io::Error> for Error {
 pub struct Instruction {
     /// Operation code.
     pub code: u8,
-    /// Source in the high four bits, destination in the low four bits.
+    /// The two registers, in the order of the kernel. [`new`](Self::new) gives it.
     pub registers: u8,
     /// Signed offset.
     pub offset: i16,
@@ -82,12 +82,18 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    /// The instruction with these fields, in their order.
+    /// The instruction with these fields. `registers` has the source in the high four bits and the
+    /// destination in the low four bits.
     #[must_use]
     pub const fn new(code: u8, registers: u8, offset: i16, immediate: i32) -> Self {
         Self {
             code,
-            registers,
+            // The kernel declares two bit fields, whose order follows the byte order.
+            registers: if cfg!(target_endian = "big") {
+                registers.rotate_left(4)
+            } else {
+                registers
+            },
             offset,
             immediate,
         }

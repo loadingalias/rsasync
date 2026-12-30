@@ -7,36 +7,24 @@
 //! Run it on Linux or macOS with `cargo run -p process_supervision`. It prints one line for each outcome. It
 //! sends the interrupt to itself with `kill -s INT`, as Ctrl-C at a terminal does.
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The local workers need Linux or macOS on x86_64 or aarch64.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+/// The local workers need Linux or macOS.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    Err("the process-supervision example needs Linux or macOS on x86_64 or aarch64".into())
+    Err("the process-supervision example needs Linux or macOS".into())
 }
 
 /// The outcomes that the example prints.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 // The same text as the expected output in `docs/content/runtime.md`. Edit both.
 const EXPECTED: &str = r"interrupt: the stream of SIGINT is ready, and a second SIGINT ends the process
 io: the child that obeys SIGTERM took 262144 bytes while its stdout and stderr drained
@@ -51,10 +39,7 @@ shutdown: 0 tasks cancelled, 0 operations of debt, 0 children run on, grace peri
 
 /// The example prints the documented outcomes.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_example_prints_its_documented_outcomes() {
     let mut output = Vec::new();

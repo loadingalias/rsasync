@@ -3,9 +3,7 @@
 //!
 //! On Linux, the calls agree with `unistd.h`, `sys/uio.h`, `sys/socket.h`, `fcntl.h`, and `stdio.h`
 //! of glibc and musl. The constants agree with `include/uapi/asm-generic/errno-base.h`, `errno.h`,
-//! and `socket.h` of Linux 6.1, which x86_64 and aarch64 both use. The numbers of `preadv2`,
-//! `pwritev2`, and `renameat2` come from `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) and
-//! `include/uapi/asm-generic/unistd.h` (aarch64).
+//! and `socket.h` of Linux 6.1.
 //!
 //! On macOS, the calls, the constants, and the structures agree with `unistd.h`, `sys/uio.h`,
 //! `sys/socket.h`, `sys/fcntl.h`, `sys/stdio.h`, `sys/stat.h`, `sys/mount.h`, and `sys/errno.h` of
@@ -20,6 +18,9 @@ use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::{offset_of, size_of};
 
 use rssocket::sys::IoVec;
+
+#[cfg(linux_kernel)]
+use crate::kernel::number;
 
 #[expect(unsafe_code, reason = "the C library of each target gives these functions")]
 unsafe extern "C" {
@@ -263,18 +264,12 @@ const _: () = {
 
 /// The system call numbers of `preadv2`, `pwritev2`, and `renameat2`. The C library of each
 /// target does not always give these functions, so the poller enters the kernel directly.
-#[cfg(all(linux_kernel, target_arch = "x86_64"))]
-pub(super) const SYS_PREADV2: c_long = 327;
-#[cfg(all(linux_kernel, target_arch = "x86_64"))]
-pub(super) const SYS_PWRITEV2: c_long = 328;
-#[cfg(all(linux_kernel, target_arch = "x86_64"))]
-pub(super) const SYS_RENAMEAT2: c_long = 316;
-#[cfg(all(linux_kernel, target_arch = "aarch64"))]
-pub(super) const SYS_PREADV2: c_long = 286;
-#[cfg(all(linux_kernel, target_arch = "aarch64"))]
-pub(super) const SYS_PWRITEV2: c_long = 287;
-#[cfg(all(linux_kernel, target_arch = "aarch64"))]
-pub(super) const SYS_RENAMEAT2: c_long = 276;
+#[cfg(linux_kernel)]
+pub(crate) const SYS_PREADV2: c_long = number(327, 286, 380, 376);
+#[cfg(linux_kernel)]
+pub(super) const SYS_PWRITEV2: c_long = number(328, 287, 381, 377);
+#[cfg(linux_kernel)]
+pub(super) const SYS_RENAMEAT2: c_long = number(316, 276, 357, 347);
 
 /// The option of the pending error of a socket (`include/uapi/asm-generic/socket.h`, and
 /// `sys/socket.h` of macOS).

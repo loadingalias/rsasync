@@ -3,7 +3,8 @@
 Use the [native operations](#native-operations) table to choose a backend.
 At startup, check the [capability report](capability-report.md) for the actual backend, features and fallback reason.
 
-- [Linux](#the-io_uring-driver-on-linux), [macOS on ARM64](#macos) and [Windows](#windows) have native runtime tests.
+- [Linux](#the-io_uring-driver-on-linux) on x86_64 and ARM64, [macOS on ARM64](#macos) and [Windows](#windows) have native runtime tests.
+- Linux on [riscv64, powerpc64le and s390x](#linux-on-riscv64-powerpc64le-and-s390x) passed the tests in an emulator only.
 - Intel macOS, [iOS](#ios) and [Android](#android) have build evidence only.
 - [WebAssembly](#webassembly) supports a subset without a scheduler or I/O driver.
 
@@ -14,7 +15,7 @@ The [file system table](files.md#file-systems) gives the results for space alloc
 
 | Target | Backend | Operations |
 | --- | --- | --- |
-| Linux x86_64 and ARM64, glibc and musl | io_uring or [epoll](epoll.md) | TCP, UDP, IPC streams, files, directories, pipes, children and signals |
+| Linux x86_64, ARM64, riscv64, powerpc64le and s390x | io_uring or [epoll](epoll.md) | TCP, UDP, IPC streams, files, directories, pipes, children and signals |
 | macOS ARM64 | [kqueue](kqueue.md) | TCP, UDP, IPC streams, files, directories, pipes, children and signals |
 | Windows x86_64 and ARM64 | [IOCP](iocp.md) | TCP, UDP, IPC streams, files, directories, pipes, children and console events |
 | Windows x86_64 and ARM64 | [IoRing](iocp.md#ioring-files) | File reads, writes and syncs. The driver uses IOCP or the blocking service for other operations. |
@@ -65,14 +66,28 @@ The two [polled I/O](files.md#polled-io) tests need root and a block device with
 `sudo modprobe null_blk memory_backed=1 gb=1` makes such a device in memory.
 A test outside the selected group counts as skipped.
 
+## Linux on riscv64, powerpc64le and s390x
+
+The release after 0.2.0 adds these processors. Each feature for Linux works on them.
+With stable Rust, also enable the feature `portable-only` of `rscrypto`: its fast code needs a nightly there. The driver alone does not need it.
+
+The tests ran in QEMU 10.2.1 with the kernel of Ubuntu 26.04. No hardware ran them, and no measurement shows the speed.
+The emulator of s390x is slow, so some tests there needed a longer time limit, a quiet host, or a network delay of 5 ms.
+
+| Processor | Kernel | Memory page | Tests on glibc | Tests on musl | Tests with a [host setup](#tests-that-need-a-host-setup) |
+| --- | --- | --- | --- | --- | --- |
+| riscv64 | `7.0.0-43-generic` | 4 KiB | 1,334 | 1,334 | 46, and 4 for NVMe |
+| powerpc64le | `7.0.0-48-generic` | 64 KiB | 1,334 | 1,334 | 46, and 4 for NVMe |
+| s390x, big-endian | `7.0.0-48-generic` | 4 KiB | 1,334 | None | 46, and 4 for NVMe |
+
 ## Linux C libraries
 
 | C library | Rust targets |
 | --- | --- |
-| glibc | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
-| musl | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` |
+| glibc | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `riscv64gc-unknown-linux-gnu`, `powerpc64le-unknown-linux-gnu`, `s390x-unknown-linux-gnu` |
+| musl | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `riscv64gc-unknown-linux-musl`, `powerpc64le-unknown-linux-musl` |
 
-The [pinned toolchain](../../rust-toolchain.toml) includes both musl targets.
+The [pinned toolchain](../../rust-toolchain.toml) includes the musl targets of x86_64 and ARM64.
 
 ## The io_uring driver on Linux
 

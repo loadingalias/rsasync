@@ -870,10 +870,7 @@ impl<R> Waiter<R> {
     /// [`WaitError::Failed`] when the job gives no result, [`WaitError::Expired`] when the deadline
     /// came first, and with no wait, [`WaitError::Foreign`] for a deadline of another domain than
     /// `clock`, or [`WaitError::Timer`] when the system gives no timer.
-    #[cfg(all(
-        any(linux_kernel, target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(any(linux_kernel, target_os = "macos"))]
     pub fn wait_blocking_until(
         &mut self,
         deadline: crate::time::Deadline,
@@ -938,15 +935,9 @@ fn result<R>(received: Result<Result<R, Failed>, Closed>) -> Result<R, Failed> {
     received.unwrap_or(Err(Failed::Ended))
 }
 
-#[cfg(all(
-    any(linux_kernel, target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(linux_kernel, target_os = "macos"))]
 pub(crate) mod alarm;
-#[cfg(all(
-    any(linux_kernel, target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(linux_kernel, target_os = "macos"))]
 pub use alarm::WaitError;
 #[cfg(test)]
 mod tests;

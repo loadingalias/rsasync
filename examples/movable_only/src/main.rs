@@ -8,36 +8,24 @@
 //!
 //! Run it on Linux, macOS, or Windows with `cargo run -p movable_only`. It prints one line for each outcome.
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The movable workers need Linux, macOS, or Windows on x86_64 or aarch64.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+/// The movable workers need Linux, macOS, or Windows.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
-    Err("the movable-only example needs Linux, macOS, or Windows on x86_64 or aarch64".into())
+    Err("the movable-only example needs Linux, macOS, or Windows".into())
 }
 
 /// The outcomes that the example prints.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 // The same text as the expected output in `docs/content/mixed-mode.md`, Run the examples. Edit both.
 const EXPECTED: &str = r#"pressure: 64 echo tasks each got their 4 KiB back in order
 pressure: 8 tasks that use the CPU each summed 1000000 numbers
@@ -51,10 +39,7 @@ shutdown: 1 movable task cancelled, 0 operations of debt, grace period expired: 
 
 /// The example prints the documented outcomes.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
 fn the_example_prints_its_documented_outcomes() {
     let mut output = Vec::new();

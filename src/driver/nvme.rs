@@ -22,8 +22,9 @@ use crate::ioctl::{Request, ioctl};
 use crate::memory::{Arc, put};
 use crate::uring::NvmeCommand;
 
-/// `NVME_IOCTL_ID`, `NVME_IOCTL_ADMIN64_CMD`, and `NVME_IOCTL_IO64_CMD`.
-const ID: Request = 0x4E40;
+/// `NVME_IOCTL_ID`, `NVME_IOCTL_ADMIN64_CMD`, and `NVME_IOCTL_IO64_CMD`. A request with no argument has a bit of
+/// its own on powerpc64 (`arch/powerpc/include/uapi/asm/ioctl.h`).
+const ID: Request = 0x4E40 | if cfg!(target_arch = "powerpc64") { 1 << 29 } else { 0 };
 const ADMIN: Request = (3 << 30) | (80 << 16) | 0x4E47;
 const IO: Request = ADMIN + 1;
 
@@ -38,6 +39,11 @@ struct Call {
 }
 
 const _: () = assert!(size_of::<Call>() == 80);
+
+/// The two command words of `value`, the low one first.
+const fn words(value: u64) -> [u32; 2] {
+    [(value & 0xFFFF_FFFF) as u32, (value >> 32) as u32]
+}
 
 /// The namespace of an NVMe device.
 ///
@@ -380,9 +386,9 @@ impl Namespace {
         };
         let last = words.len().checked_sub(1).and_then(|last| u32::try_from(last).ok());
         let last = last.ok_or(io::ErrorKind::InvalidInput)?;
-        let words = u64::from(page) | u64::from(last) << 16 | u64::from(specific) << 48;
+        let scope = u64::from(page) | u64::from(last) << 16 | u64::from(specific) << 48;
         // SAFETY: the command asks for the bytes of `data`.
-        unsafe { self.call(ADMIN, 0x02, namespace, words, data) }.map(drop)
+        unsafe { self.call(ADMIN, 0x02, namespace, scope, data) }.map(drop)
     }
 
     /// Reads the data structure `structure` of the Identify command.
@@ -397,13 +403,13 @@ impl Namespace {
     ///
     /// # Safety
     ///
-    /// The device writes at most the bytes of `data` for the opcode and its `words` 10 and 11.
+    /// The device writes at most the bytes of `data` for the opcode and `cdw10`, its words 10 and 11.
     unsafe fn call(
         &self,
         request: Request,
         opcode: u8,
         namespace: u32,
-        words: u64,
+        cdw10: u64,
         data: &mut [u8],
     ) -> io::Result<u64> {
         let mut call = Call {
@@ -412,7 +418,7 @@ impl Namespace {
                 nsid: namespace,
                 addr: data.as_mut_ptr().expose_provenance() as u64,
                 data_len: u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
-                cdw10: words,
+                cdw10: words(cdw10),
                 ..NvmeCommand::default()
             },
             result: 0,
@@ -435,8 +441,8 @@ impl Namespace {
             nsid: self.id,
             addr: address.expose_provenance() as u64,
             data_len,
-            cdw10: block,
-            cdw12: last.into(),
+            cdw10: words(block),
+            cdw12: [last.into(), 0],
             ..NvmeCommand::default()
         })
     }
@@ -544,11 +550,12 @@ impl Driver {
             return Refused::err(Reason::Alignment, lease);
         };
         if mode != WriteMode::Plain {
-            command.cdw12 |= 1 << 30;
+            command.cdw12[0] |= 1 << 30;
         }
         if let Some(id) = placement {
             // The directive of the type 2, data placement.
-            command.cdw12 |= 2 << 20 | u64::from(id) << 48;
+            command.cdw12[0] |= 2 << 20;
+            command.cdw12[1] |= u32::from(id) << 16;
         }
         let completion = self.start_nvme(namespace, command, lease, |lease, _| Some(lease))?;
         Ok(Operation::new(completion, |status, held| {

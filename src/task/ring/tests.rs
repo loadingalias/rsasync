@@ -248,7 +248,7 @@ fn a_timer_never_fires_early_and_wakes_its_owner_from_its_ring() {
 /// `a_timer_never_fires_early_and_wakes_its_owner_from_its_ring`.
 #[cfg(unix)]
 fn signals_do_not_delay_the_timer_of_a_parked_owner(backend: Backend) {
-    /// `SIGUSR1` on x86_64 and aarch64 Linux.
+    /// `SIGUSR1` of Linux.
     const SIGUSR1: c_int = 10;
     /// The time from the park to the deadline: many intervals of the signals.
     const TIMEOUT: Duration = Duration::from_millis(100);

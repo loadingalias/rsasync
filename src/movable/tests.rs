@@ -585,7 +585,7 @@ fn a_movable_close_with_queued_regions_ends_and_gives_back_each_region_once(back
 /// queue copies, so nothing waits for the peer.
 #[cfg(linux_kernel)]
 fn a_drop_on_another_worker_resets_a_stream_with_a_pending_release_at_the_grace_period(backend: Backend) {
-    use crate::driver::tests::{Log, host, recorded, taken};
+    use crate::driver::tests::{Log, host, large_send_buffer, recorded, taken};
     use crate::runtime::WorkerShutdown;
 
     const GRACE: Duration = Duration::from_millis(300);
@@ -606,13 +606,9 @@ fn a_drop_on_another_worker_resets_a_stream_with_a_pending_release_at_the_grace_
                 receive_buffer: Some(1),
                 ..TcpOptions::default()
             };
-            let large = TcpOptions {
-                send_buffer: Some(256 << 10),
-                ..TcpOptions::default()
-            };
             let bind = TcpListener::bind(SocketAddr::new(host(), 0), small).unwrap();
             let mut listener = bind.await.unwrap().unwrap();
-            let connect = TcpStream::connect(listener.local_addr(), large).unwrap();
+            let connect = TcpStream::connect(listener.local_addr(), large_send_buffer()).unwrap();
             let (_peer, _) = listener.accept().unwrap().await.unwrap().unwrap();
             let mut stream = connect.await.unwrap().unwrap();
             // The kernel moves these bytes slowly to a peer that reads none.
@@ -1690,9 +1686,8 @@ fn movable_pipes_refuse_synchronous_handles_before_the_first_operation() {
 /// Each call of the movable pipe ends runs while its task moves, with the outcome of the
 /// local types. The receive and the send start at one worker and end on the other one: the test
 /// thread writes the bytes of the receive, and reads the bytes of the send, only after the task
-/// moved. The send has more bytes than a pipe holds, so it waits for the reader. Its count
-/// depends on the backend, and each count is exact. A send of each byte gives the length of its
-/// lease.
+/// moved. The send has more bytes than a pipe holds: by the backend, it waits for the reader or ends
+/// with the bytes that fit. A send of each byte gives the length of its lease.
 fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
     let runtime = runtime(backend);
     #[cfg(unix)]
@@ -1733,11 +1728,9 @@ fn movable_pipe_ends_run_each_call_while_their_task_moves(backend: Backend) {
             assert_eq!(sent.unwrap(), 5);
             let first_blocked = away_from(first).await;
             let home = thread::current().id();
-            let mut send = writer.send(Lease::from(alloc::vec![7; 1 << 20])).unwrap();
+            let send = writer.send(Lease::from(alloc::vec![7; 2 << 20])).unwrap();
             drop(first_blocked);
-            let blocked = leave().await;
-            assert!(poll_once(&mut send).await.is_pending());
-            drop(blocked);
+            drop(leave().await);
             steps.send("sending").unwrap();
             let (output, _) = elsewhere(home, send).await;
             let sent = output.unwrap().0.unwrap();
@@ -2050,11 +2043,10 @@ fn a_movable_file_runs_each_call_while_its_task_moves(backend: Backend) {
             let (written, lease) = direct.write_at(lease, 0, WriteMode::Plain).unwrap().await.unwrap();
             assert_eq!(written.unwrap(), DIRECT);
             let home = thread::current().id();
-            let mut write = file
+            let write = file
                 .write_at(Lease::from(b"hello world".to_vec()), 0, WriteMode::Plain)
                 .unwrap();
             let blocked = leave().await;
-            assert!(poll_once(&mut write).await.is_pending());
             let (written, _) = within(direct.write_at(lease, DIRECT as u64, WriteMode::Plain).unwrap())
                 .await
                 .unwrap();

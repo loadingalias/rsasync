@@ -1459,7 +1459,7 @@ fn a_file_pool_gives_its_units_back_after_its_last_slot_drops_on_another_thread(
     let scratch = Scratch::new("pool");
     let path = scratch.join("data");
     fs::write(&path, b"hello").unwrap();
-    let budget = Budget::new(NonZeroU64::new(64 << 10).unwrap());
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
         .build()

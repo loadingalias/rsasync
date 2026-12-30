@@ -3248,10 +3248,20 @@ fn a_reset_keeps_each_registered_slot_until_its_own_late_notice() {
     assert_eq!(budget.available(), budget.bound());
 }
 
-/// A stream to `address` of this host and its peer on one driver. The stream asks for a send
-/// buffer of 256 KiB. With `receive_buffer`, the peer has that receive buffer: the smallest one
-/// takes few bytes while the peer reads none, and the kernel then moves its bytes slowly. With the
-/// default limits of Debian 12, the send buffer holds about 120 KiB for such a peer.
+/// The options of a stream that asks for a send buffer of 256 KiB, or of 32 larger pages, because each packet
+/// of a zero-copy send counts whole pages. With the default limits of Debian 12 and the smallest receive
+/// buffer at the peer, 256 KiB hold about 120 KiB.
+#[cfg(linux_kernel)]
+pub(crate) fn large_send_buffer() -> TcpOptions {
+    TcpOptions {
+        send_buffer: Some((32 * crate::uring::sys::getpagesize().cast_unsigned()).max(256 << 10)),
+        ..TcpOptions::default()
+    }
+}
+
+/// A stream with a [`large_send_buffer`] to `address` of this host and its peer on one driver. With
+/// `receive_buffer`, the peer has that receive buffer: the smallest one takes few bytes while the peer
+/// reads none, and the kernel then moves its bytes slowly.
 #[cfg(linux_kernel)]
 fn stream_to_a_receiver(driver: &mut Driver, address: IpAddr, receive_buffer: Option<u32>) -> (TcpStream, TcpStream) {
     let options = TcpOptions {
@@ -3260,11 +3270,7 @@ fn stream_to_a_receiver(driver: &mut Driver, address: IpAddr, receive_buffer: Op
     };
     let bind = driver.bind(core::net::SocketAddr::new(address, 0), options).unwrap();
     let mut listener = drive(driver, bind).unwrap().unwrap();
-    let large = TcpOptions {
-        send_buffer: Some(256 << 10),
-        ..TcpOptions::default()
-    };
-    let connect = driver.connect(listener.local_addr(), large).unwrap();
+    let connect = driver.connect(listener.local_addr(), large_send_buffer()).unwrap();
     let accept = driver.accept(&mut listener).unwrap();
     let (peer, _) = drive(driver, accept).unwrap().unwrap();
     let stream = drive(driver, connect).unwrap().unwrap();
@@ -3756,6 +3762,11 @@ pub(in crate::driver) fn the_send_queue_sends_the_rest_of_a_large_region_that_we
     let log = Log::default();
     // The peer has the default receive buffer and reads no byte before the check of the part.
     let (mut stream, mut peer) = stream_to_a_receiver(&mut driver, host(), None);
+    let small = TcpOptions {
+        send_buffer: Some(256 << 10),
+        ..TcpOptions::default()
+    };
+    driver.set_options(&stream, small).unwrap();
     let limits = SendLimits {
         bytes: NonZeroUsize::new(2 * REGION).unwrap(),
         zero_copy_bytes_min: NonZeroUsize::new(LARGE_REGION),

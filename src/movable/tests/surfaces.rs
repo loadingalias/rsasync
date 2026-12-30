@@ -567,8 +567,10 @@ surfaces! {
                 }
                 drop(send);
                 let mut region = Lease::from(numbered(0, 10));
-                // A cancelled send can end before this call: another worker can turn the driver of its home.
-                if !cancels {
+                if cancels {
+                    // The cancel comes before the peer reads. Else the kernel can take each byte first.
+                    wake_after(Duration::from_millis(1)).await;
+                } else {
                     let refused = stream.admit(region).unwrap_err();
                     assert_eq!(refused.reason(), Reason::Busy);
                     region = refused.into_inner();

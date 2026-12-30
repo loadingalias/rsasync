@@ -5,14 +5,14 @@
 //! processes have their own declarations (`process/sys.rs`).
 //!
 //! Each item agrees with `sys/eventfd.h`, `poll.h`, and `fcntl.h` of glibc and musl, and with
-//! `include/uapi/asm-generic/fcntl.h` and `include/uapi/asm-generic/poll.h` of Linux 6.1, which
-//! x86_64 and aarch64 both use. The file items agree with `include/uapi/linux/fcntl.h` and
-//! `include/uapi/linux/stat.h` of Linux 6.1 and 7.0. Two open flags have other values on aarch64,
-//! from `arch/arm64/include/uapi/asm/fcntl.h`, and the numbers of `statx` and `rt_sigtimedwait` come
-//! from `arch/x86/entry/syscalls/syscall_64.tbl` (x86_64) and `include/uapi/asm-generic/unistd.h`
-//! (aarch64). `connect` agrees with `sys/socket.h` of glibc and musl.
+//! `include/uapi/asm-generic/fcntl.h` and `include/uapi/asm-generic/poll.h` of Linux 6.1. The file
+//! items agree with `include/uapi/linux/fcntl.h` and `include/uapi/linux/stat.h` of Linux 6.1 and 7.0.
+//! Two open flags have other values in `arch/{arm64,powerpc}/include/uapi/asm/fcntl.h`. `connect`
+//! agrees with `sys/socket.h` of glibc and musl.
 
 use core::ffi::{c_int, c_long, c_short, c_uint, c_ulong, c_void};
+
+use crate::kernel::number;
 
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
@@ -66,14 +66,15 @@ pub(super) const O_CREAT: c_int = 0o100;
 pub(super) const O_EXCL: c_int = 0o200;
 pub(super) const O_TRUNC: c_int = 0o1_000;
 pub(super) const O_CLOEXEC: c_int = 0o2_000_000;
-#[cfg(target_arch = "x86_64")]
-pub(super) const O_DIRECT: c_int = 0o40_000;
-#[cfg(target_arch = "aarch64")]
-pub(super) const O_DIRECT: c_int = 0o200_000;
-#[cfg(target_arch = "x86_64")]
-pub(super) const O_DIRECTORY: c_int = 0o200_000;
-#[cfg(target_arch = "aarch64")]
-pub(super) const O_DIRECTORY: c_int = 0o40_000;
+pub(super) const O_DIRECT: c_int = cfg_select! {
+    target_arch = "aarch64" => 0o200_000,
+    target_arch = "powerpc64" => 0o400_000,
+    _ => 0o40_000,
+};
+pub(super) const O_DIRECTORY: c_int = cfg_select! {
+    any(target_arch = "aarch64", target_arch = "powerpc64") => 0o40_000,
+    _ => 0o200_000,
+};
 
 /// The current directory as the directory of a path (`include/uapi/linux/fcntl.h`).
 pub(super) const AT_FDCWD: c_int = -100;
@@ -121,17 +122,11 @@ const _: () = {
 pub(super) const S_IFMT: u16 = 0o170_000;
 pub(super) const S_IFBLK: u16 = 0o060_000;
 
-#[cfg(target_arch = "x86_64")]
-pub(super) const SYS_STATX: c_long = 332;
-#[cfg(target_arch = "aarch64")]
-pub(super) const SYS_STATX: c_long = 291;
+pub(super) const SYS_STATX: c_long = number(332, 291, 383, 379);
 
 /// `rt_sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout, size_t
 /// sigsetsize)`, with a set of 8 bytes and two 64-bit words in a `struct timespec`.
-#[cfg(target_arch = "x86_64")]
-pub(super) const SYS_RT_SIGTIMEDWAIT: c_long = 128;
-#[cfg(target_arch = "aarch64")]
-pub(super) const SYS_RT_SIGTIMEDWAIT: c_long = 137;
+pub(super) const SYS_RT_SIGTIMEDWAIT: c_long = number(128, 137, 176, 177);
 
 #[expect(unsafe_code, reason = "the C library of each Linux target gives this function")]
 unsafe extern "C" {
@@ -163,7 +158,7 @@ pub(super) const SIG_SETMASK: c_int = 2;
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count)`, with a 64-bit
-    /// `off_t` on both targets.
+    /// `off_t`.
     pub(super) fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut i64, count: usize) -> isize;
     /// `int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset)`.
     pub(super) fn pthread_sigmask(how: c_int, set: *const SignalSet, oldset: *mut SignalSet) -> c_int;

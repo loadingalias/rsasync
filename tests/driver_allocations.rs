@@ -3,11 +3,7 @@
 //! allocated buffer fails this test. The handler of a signal stream allocates nothing either,
 //! because a handler can interrupt the allocator. It is a test binary of its own, because a binary
 //! has one global allocator, and the unit tests of the crate have theirs.
-#![cfg(all(
-    linux_kernel,
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    feature = "driver"
-))]
+#![cfg(all(linux_kernel, io_driver))]
 #![cfg_attr(
     target_os = "android",
     expect(

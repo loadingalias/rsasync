@@ -139,10 +139,7 @@ mod membarrier {
     use std::sync::OnceLock;
 
     /// `__NR_membarrier`.
-    const SYS_MEMBARRIER: c_long = cfg_select! {
-        target_arch = "x86_64" => 324,
-        _ => 283,
-    };
+    const SYS_MEMBARRIER: c_long = crate::kernel::number(324, 283, 365, 356);
     /// `MEMBARRIER_CMD_PRIVATE_EXPEDITED`.
     const PRIVATE_EXPEDITED: c_int = 1 << 3;
     /// `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED`.

@@ -22,8 +22,9 @@
 //! `udp::recv_batch` of macOS use one call for the batch: the private system calls `sendmsg_x` and
 //! `recvmsg_x`. A release of macOS can change them. The feature has no effect on another target.
 //!
-//! Each item agrees with the Linux 6.1 headers on x86_64 and aarch64, with the macOS 27.2 SDK on
-//! aarch64, and with the Windows 11 SDK on x86_64, as the `sys` module names them.
+//! Each item agrees with the Linux 6.1 headers on x86_64 and aarch64, with the Linux 7.0 headers on
+//! riscv64, powerpc64 and s390x, with the macOS 27.2 SDK on aarch64, and with the Windows 11 SDK on
+//! x86_64, as the `sys` module names them.
 //! The macOS declarations also compile and link for x86_64. The Windows declarations also compile for aarch64.
 
 #![no_std]

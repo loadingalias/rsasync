@@ -184,8 +184,8 @@ pub(crate) struct Limit {
     pub(crate) max: u64,
 }
 
-/// `RLIMIT_NOFILE`: of `include/uapi/asm-generic/resource.h` on Linux, which x86_64 and aarch64
-/// use, and of `sys/resource.h` of the macOS 27.2 SDK, where 7 is `RLIMIT_NPROC`.
+/// `RLIMIT_NOFILE`: of `include/uapi/asm-generic/resource.h` on Linux, and of `sys/resource.h` of the macOS
+/// 27.2 SDK, where 7 is `RLIMIT_NPROC`.
 #[cfg(unix)]
 pub(crate) const RLIMIT_NOFILE: core::ffi::c_int = if cfg!(linux_kernel) { 7 } else { 8 };
 

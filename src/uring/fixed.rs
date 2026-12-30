@@ -43,7 +43,6 @@ unsafe impl buffer::Arena for Arena {
 impl Ring {
     /// Makes a pool and pins its pages, when the table has a free place and the kernel takes them.
     /// The last slot wakes `waker`, for [`unpin_dropped`](Self::unpin_dropped).
-    #[expect(unsafe_code, reason = "getpagesize reads no caller memory")]
     pub(crate) fn file_pool(
         &mut self,
         budget: &Budget,
@@ -51,8 +50,7 @@ impl Ring {
         slot: Layout,
         waker: Waker,
     ) -> Result<LocalPool, PoolError> {
-        // SAFETY: getpagesize has no arguments or preconditions.
-        let page = usize::try_from(unsafe { sys::getpagesize() }).map_err(|_| PoolError::Layout)?;
+        let page = usize::try_from(sys::getpagesize()).map_err(|_| PoolError::Layout)?;
         if slot.size() == 0 || slot.align() > page {
             return LocalPool::new(budget, slots, slot);
         }

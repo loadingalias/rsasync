@@ -1215,7 +1215,8 @@ impl alloc::task::Wake for Fail {
 /// A timer calls the waker outside the task poll. Its panic fails the worker itself.
 async fn fail_worker() {
     let clock = NativeClock::new(Suspend::Pauses).unwrap();
-    let mut timer = task::timer(crate::time::Deadline::at(clock.now())).unwrap();
+    let deadline = clock.now().checked_add(Duration::from_millis(20)).unwrap();
+    let mut timer = task::timer(crate::time::Deadline::at(deadline)).unwrap();
     let waker = Waker::from(Arc::new(Fail));
     assert!(Pin::new(&mut timer).poll(&mut Context::from_waker(&waker)).is_pending());
     pending::<()>().await;
@@ -1611,16 +1612,12 @@ async fn stream_with_a_pending_release() -> (crate::local::TcpStream, crate::loc
         receive_buffer: Some(1),
         ..driver::TcpOptions::default()
     };
-    let large = driver::TcpOptions {
-        send_buffer: Some(256 << 10),
-        ..driver::TcpOptions::default()
-    };
     let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), small)
         .unwrap()
         .await
         .unwrap()
         .unwrap();
-    let connect = TcpStream::connect(listener.local_addr(), large).unwrap();
+    let connect = TcpStream::connect(listener.local_addr(), driver::tests::large_send_buffer()).unwrap();
     let (peer, _) = listener.accept().unwrap().await.unwrap().unwrap();
     let mut stream = connect.await.unwrap().unwrap();
     let fill = stream.send(Lease::from(alloc::vec![0; FILL])).unwrap();

@@ -177,13 +177,19 @@ fn file_data_uses_its_registered_slot_and_a_refused_registration_keeps_the_descr
     assert_eq!(fs::read(&path).unwrap(), b"plain");
 }
 
-/// A pool of `slots` pages that the kernel pins.
+/// The bytes of the whole pages of `slots` slots of 4096 bytes.
+#[cfg(linux_kernel)]
+fn pages(slots: u32) -> usize {
+    (slots * 4096).next_multiple_of(crate::uring::sys::getpagesize().cast_unsigned()) as usize
+}
+
+/// A pool of `slots` slots of 4096 bytes that the kernel pins.
 #[cfg(linux_kernel)]
 fn pinned_pool(driver: &mut Driver, budget: &Budget, slots: u32) -> LocalPool {
     let before = driver.report().pinned_bytes();
     let slot = Layout::from_size_align(4096, 4096).unwrap();
     let pool = driver.file_pool(budget, NonZeroU32::new(slots).unwrap(), slot).unwrap();
-    assert_eq!(driver.report().pinned_bytes(), before + slots as usize * 4096);
+    assert_eq!(driver.report().pinned_bytes(), before + pages(slots));
     pool
 }
 
@@ -266,7 +272,7 @@ fn each_pinned_pool_moves_its_own_bytes_and_one_pool_more_is_ordinary() {
     let mut ordinary = driver
         .file_pool(&budget, NonZeroU32::MIN, Layout::new::<[u8; 4096]>())
         .unwrap();
-    assert_eq!(driver.report().pinned_bytes(), 8 * 2 * 4096);
+    assert_eq!(driver.report().pinned_bytes(), 8 * pages(2));
     for pool in &mut pools {
         let read = driver.read_at(&file, pool.acquire().unwrap(), 0).unwrap();
         let (count, slot) = drive(&mut driver, read).unwrap();
@@ -1705,7 +1711,8 @@ fn exfat(_volume: &Volume, backend: Backend) {
 /// have, and its flag `FS_SHUTDOWN_FLAGS_NOLOGFLUSH`: the file system stops at once and writes
 /// nothing more, as at a power loss.
 #[cfg(linux_kernel)]
-const FS_IOC_SHUTDOWN: crate::ioctl::Request = (1 << 31) | 0x0004_587D;
+const FS_IOC_SHUTDOWN: crate::ioctl::Request =
+    (1 << if cfg!(target_arch = "powerpc64") { 30 } else { 31 }) | 0x0004_587D;
 #[cfg(linux_kernel)]
 const FS_SHUTDOWN_FLAGS_NOLOGFLUSH: u32 = 2;
 

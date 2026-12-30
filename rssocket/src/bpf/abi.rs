@@ -1,6 +1,6 @@
-//! Linux 6.1, `include/uapi/linux/{bpf,if_link}.h`, `include/uapi/asm-generic/{socket,errno-base,unistd}.h`
-//! and `arch/x86/entry/syscalls/syscall_64.tbl`. Each command takes only the prefix of
-//! `union bpf_attr` that it uses. Linux sets the remaining bytes to zero.
+//! Linux 6.1, `include/uapi/linux/{bpf,if_link}.h`, `include/uapi/asm-generic/{socket,errno-base,unistd}.h`,
+//! `arch/x86/entry/syscalls/syscall_64.tbl` and `arch/{powerpc,s390}/kernel/syscalls/syscall.tbl`. Each
+//! command takes only the prefix of `union bpf_attr` that it uses. Linux sets the remaining bytes to zero.
 
 use core::ffi::{c_char, c_int, c_long};
 use core::mem::{offset_of, size_of};
@@ -12,10 +12,12 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use super::{Error, Instruction, Map, Program, Xdp};
 use crate::sys;
 
-#[cfg(target_arch = "x86_64")]
-const BPF: c_long = 321;
-#[cfg(target_arch = "aarch64")]
-const BPF: c_long = 280;
+const BPF: c_long = cfg_select! {
+    target_arch = "x86_64" => 321,
+    target_arch = "powerpc64" => 361,
+    target_arch = "s390x" => 351,
+    _ => 280,
+};
 
 const MAP_CREATE: u32 = 0;
 const MAP_UPDATE_ELEM: u32 = 2;

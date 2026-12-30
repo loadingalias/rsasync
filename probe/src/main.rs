@@ -34,47 +34,26 @@
 //! zero-copy send, and prints the bytes and the busy time of its host (`probe/run-send.sh`).
 //! `probe service` serves an echo, and `probe overload` puts more load on it than fits (`probe/overload.py`).
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod build;
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod client;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 mod file;
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod histogram;
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod send;
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod server;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 mod service;
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod udp;
 
 /// Runs one probe on a supported target.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.split_first() {
@@ -110,19 +89,13 @@ fn main() -> Result<(), String> {
 }
 
 /// No native driver of the probe runs here.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn main() -> Result<(), String> {
-    Err("the probe needs Linux, macOS or Windows on x86_64 or aarch64".to_owned())
+    Err("the probe needs Linux, macOS or Windows".to_owned())
 }
 
 /// The requested Linux backend. Each probe chooses its own default.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn linux_backend(arguments: &[String]) -> Result<Option<rsasync::driver::Backend>, String> {
     use rsasync::driver::Backend;
 
@@ -137,10 +110,7 @@ fn linux_backend(arguments: &[String]) -> Result<Option<rsasync::driver::Backend
 }
 
 /// The value after `--name` in `arguments`, parsed.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn value<T: core::str::FromStr>(arguments: &[String], name: &str) -> Result<T, String> {
     let flag = format!("--{name}");
     let text = arguments

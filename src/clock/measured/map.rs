@@ -1,7 +1,7 @@
 //! The shared mapping of a model file.
 //!
-//! The declarations agree with `include/uapi/asm-generic/mman-common.h` and `mman.h` of Linux 6.1,
-//! which x86_64 and aarch64 both use. The C library, glibc or musl, gives the calls.
+//! The declarations agree with `include/uapi/asm-generic/mman-common.h` and `mman.h` of Linux 6.1. The
+//! C library, glibc or musl, gives the calls.
 
 #![expect(unsafe_code, reason = "a model file is shared memory, which only a mapping gives")]
 
@@ -19,7 +19,7 @@ const MAP_SHARED: c_int = 0x01;
 
 unsafe extern "C" {
     /// `void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)`, with a
-    /// 64-bit `off_t` on both targets. It gives `MAP_FAILED`, `(void *)-1`, on failure.
+    /// 64-bit `off_t`. It gives `MAP_FAILED`, `(void *)-1`, on failure.
     fn mmap(addr: *mut c_void, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     /// `int munmap(void *addr, size_t length)`.
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
@@ -65,7 +65,7 @@ impl Mapping {
     }
 
     /// The words. A reader that maps the file read-only uses only `Relaxed` loads, which the std
-    /// rule for read-only memory permits for 64-bit atomics on x86_64 and aarch64.
+    /// rule for read-only memory permits for 64-bit atomics on each 64-bit processor.
     pub(super) fn words(&self) -> &Words {
         // SAFETY: the kernel gave `LENGTH` bytes at a page boundary, which is aligned for
         // `AtomicU64`, and the mapping lives as long as `self`. Each process reaches the words only

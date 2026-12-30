@@ -57,7 +57,7 @@ impl Stream {
         let socket = driver.release_stream(stream).unwrap();
         let socket = driver.adopt_plain_stream(socket).unwrap();
         let queue = QueueHandle::new(SendLimits {
-            bytes: NonZeroUsize::new(4 << 20).unwrap(),
+            bytes: NonZeroUsize::new(8 << 20).unwrap(),
             zero_copy_bytes_min: NonZeroUsize::new(LARGE_REGION),
             ..SendLimits::default()
         })
@@ -182,8 +182,8 @@ pub(in crate::driver) fn a_movable_close_at_another_home_leaves_the_peer_each_by
         let logs: [Log; 2] = Default::default();
         let (mut stream, mut peer) = Stream::new(&mut home, HEAD);
         stream.send(&mut home, &logs[0], LARGE_REGION);
-        // More than the buffers of both sockets hold.
-        let end = stream.admit(&mut home, &logs[1], 1 << 20);
+        // More than the buffers of both sockets hold, and less than the limit of locked memory.
+        let end = stream.admit(&mut home, &logs[1], 6 << 20);
         turn_a_while(&mut home);
         let took = stream.queue.accepted().bytes;
         assert!(took < end, "the kernel took each byte");

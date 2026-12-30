@@ -4,8 +4,7 @@
 //! On Linux, each item agrees with `sys/wait.h`, `signal.h`, `unistd.h`, and `sys/timerfd.h` of
 //! glibc and musl, and with `include/uapi/linux/wait.h`, `include/uapi/asm-generic/siginfo.h`,
 //! `include/uapi/asm-generic/unistd.h`, `include/uapi/linux/time.h`, and
-//! `include/uapi/asm-generic/fcntl.h` of Linux 6.1 and 7.0, which x86_64 and aarch64 both use. The
-//! number of each system call also agrees with `arch/x86/entry/syscalls/syscall_64.tbl`.
+//! `include/uapi/asm-generic/fcntl.h` of Linux 6.1 and 7.0.
 //!
 //! On macOS, each item agrees with `sys/wait.h`, `sys/signal.h`, `signal.h`, and `unistd.h` of
 //! the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
@@ -43,8 +42,8 @@ pub(super) const WNOWAIT: c_int = 0x20;
 pub(super) const CLD_EXITED: c_int = 1;
 pub(super) const CLD_DUMPED: c_int = 3;
 
-/// `siginfo_t` of 128 bytes, which x86_64 and aarch64 both use: the fields of a `SIGCHLD`, which a
-/// `waitid` writes, and the others as spare words.
+/// `siginfo_t` of 128 bytes: the fields of a `SIGCHLD`, which a `waitid` writes, and the others as
+/// spare words.
 #[cfg(linux_kernel)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -120,7 +119,7 @@ pub(super) const TFD_NONBLOCK: c_int = 0o4_000;
 #[cfg(linux_kernel)]
 pub(super) const TFD_CLOEXEC: c_int = 0o2_000_000;
 
-/// `struct timespec`, with a 64-bit `time_t` and `long` on both targets.
+/// `struct timespec`, with a 64-bit `time_t` and `long`.
 #[cfg(linux_kernel)]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]

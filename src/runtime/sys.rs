@@ -2,9 +2,8 @@
 //! random bytes, and on Linux the directory calls.
 //!
 //! On Linux, each item agrees with `sched.h`, `sys/random.h`, `dirent.h`, and `errno.h` of glibc
-//! (2.25 or later) and musl (1.1.20 or later) on x86_64 and aarch64. Both wrappers of the affinity
-//! calls return 0, and the one of `sched_getaffinity` clears the part of the mask that the kernel
-//! did not write. A `pid` of 0 names the calling thread. `struct sched_attr` agrees with
+//! (2.25 or later) and musl (1.1.20 or later). Both wrappers of the affinity calls return 0, and the
+//! one of `sched_getaffinity` clears the part of the mask that the kernel did not write. A `pid` of 0 names the calling thread. `struct sched_attr` agrees with
 //! `linux/sched/types.h`, and `SCHED_FLAG_RESET_ON_FORK` with `linux/sched.h`.
 //!
 //! On macOS, `getentropy` and `ENOTSUP` agree with `sys/random.h` and `sys/errno.h` of the macOS
@@ -75,7 +74,7 @@ unsafe extern "system" {
 #[cfg(target_os = "macos")]
 const ENTROPY_BYTES: usize = 256;
 
-/// The offset of `d_name` in `struct dirent` of glibc and musl on x86_64 and aarch64: after
+/// The offset of `d_name` in `struct dirent` of glibc and musl: after
 /// `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2), and `d_type` (1).
 #[cfg(linux_kernel)]
 const NAME_OFFSET: usize = 19;
@@ -131,7 +130,7 @@ const RESET_ON_FORK: u64 = 1;
 
 /// The number of the system call `sched_setattr` (Linux 3.14). The next number is `sched_getattr`.
 #[cfg(linux_kernel)]
-const SCHED_SETATTR: core::ffi::c_long = if cfg!(target_arch = "aarch64") { 274 } else { 314 };
+const SCHED_SETATTR: core::ffi::c_long = crate::kernel::number(314, 274, 355, 345);
 
 /// Asks for time slices of `time` for the calling thread, which Linux gives since 6.12. The threads and
 /// the processes that it starts get the default slice. Their reset also ends a negative nice value, so a
@@ -181,7 +180,7 @@ pub(super) fn bind(_: &CpuSet) -> io::Result<()> {
 
 /// The system call number of `getrandom` (Linux 3.17).
 #[cfg(linux_kernel)]
-const SYS_GETRANDOM: core::ffi::c_long = if cfg!(target_arch = "aarch64") { 278 } else { 318 };
+const SYS_GETRANDOM: core::ffi::c_long = crate::kernel::number(318, 278, 359, 349);
 
 /// Fills `buffer` with random bytes of the kernel. The call waits until the kernel initialized
 /// its generator, at boot.

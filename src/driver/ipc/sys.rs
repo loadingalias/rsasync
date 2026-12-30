@@ -4,8 +4,9 @@
 //! On Linux, each item agrees with `sys/socket.h`, `sys/un.h`, `sys/stat.h`, `sys/file.h`, and
 //! `unistd.h` of glibc and musl, and with `include/uapi/linux/un.h`, `include/linux/socket.h`,
 //! `include/uapi/asm-generic/socket.h`, `fcntl.h`, `errno-base.h`, and `errno.h` of Linux 6.1 and
-//! 7.0, which x86_64 and aarch64 both use. `O_NOFOLLOW` has another value on aarch64, from
-//! `arch/arm64/include/uapi/asm/fcntl.h`.
+//! 7.0. `O_NOFOLLOW` has another value in
+//! `arch/{arm64,powerpc}/include/uapi/asm/fcntl.h`, and `SO_PEERCRED` in
+//! `arch/powerpc/include/uapi/asm/socket.h`.
 //!
 //! On macOS, each item agrees with `sys/socket.h`, `sys/un.h`, `sys/stat.h`, `sys/fcntl.h`,
 //! `unistd.h`, and `sys/errno.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
@@ -84,12 +85,11 @@ const _: () = assert!(size_of::<SockAddrUn>() == 110);
 const _: () = assert!(size_of::<SockAddrUn>() == 106);
 
 /// The open flag that refuses a symbolic link as the last part of the path.
-#[cfg(all(linux_kernel, target_arch = "x86_64"))]
-pub(super) const O_NOFOLLOW: c_int = 0o400_000;
-#[cfg(all(linux_kernel, target_arch = "aarch64"))]
-pub(super) const O_NOFOLLOW: c_int = 0o100_000;
-#[cfg(target_vendor = "apple")]
-pub(super) const O_NOFOLLOW: c_int = 0x100;
+pub(super) const O_NOFOLLOW: c_int = cfg_select! {
+    target_vendor = "apple" => 0x100,
+    any(target_arch = "aarch64", target_arch = "powerpc64") => 0o100_000,
+    _ => 0o400_000,
+};
 
 /// The operations of `flock`: an exclusive lock, and no wait for the lock.
 pub(super) const LOCK_EX: c_int = 2;
@@ -103,7 +103,7 @@ unsafe extern "C" {
 
 /// The credentials of the peer of a Unix-domain socket.
 #[cfg(linux_kernel)]
-pub(super) const SO_PEERCRED: c_int = 17;
+pub(super) const SO_PEERCRED: c_int = if cfg!(target_arch = "powerpc64") { 21 } else { 17 };
 
 /// The level of the options of a Unix-domain socket.
 #[cfg(target_vendor = "apple")]

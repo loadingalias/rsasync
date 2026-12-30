@@ -7,8 +7,10 @@ use alloc::vec::Vec;
 use core::ffi::{c_int, c_short, c_void};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
+use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::thread::{JoinHandleExt as _, RawPthread};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -54,6 +56,7 @@ unsafe extern "C" {
     fn sigaction(sig: c_int, act: *const SigAction, oact: *mut SigAction) -> c_int;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+    fn pthread_kill(thread: RawPthread, sig: c_int) -> c_int;
 }
 
 #[expect(unsafe_code, reason = "raise names no memory")]
@@ -276,6 +279,24 @@ fn the_handler_keeps_errno() {
     sys::set_errno(1234);
     raise_signal(SIGTERM);
     assert_eq!(sys::errno(), 1234);
+}
+
+/// A blocking read of another part of the program goes on after a signal that a stream takes, and does
+/// not end with `Interrupted`.
+#[test]
+#[expect(unsafe_code, reason = "the thread is not joined, so its handle is valid")]
+fn a_blocking_read_goes_on_after_a_handled_signal() {
+    let mut driver = Driver::new(Config::new()).unwrap();
+    let _stream = stream(&mut driver, Signal::TERMINATE);
+    let (mut read, mut write) = std::io::pipe().unwrap();
+    let reader = thread::spawn(move || read.read(&mut [0]));
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(5));
+        // SAFETY: the write below comes later, so the thread still runs.
+        assert_eq!(unsafe { pthread_kill(reader.as_pthread_t(), SIGTERM) }, 0);
+    }
+    write.write_all(b"a").unwrap();
+    assert_eq!(reader.join().unwrap().unwrap(), 1);
 }
 
 /// Fills the wake descriptor of `driver`, so that the next write of the handler fails with

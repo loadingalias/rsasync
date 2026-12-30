@@ -498,9 +498,9 @@ extern "C" fn handle(signal: c_int) {
     sys::set_errno(errno);
 }
 
-/// The declarations of `signal.h`, `unistd.h`, and `errno.h`: of glibc and musl on x86_64 and
-/// aarch64 Linux, which have the same signal numbers and `struct sigaction`, and of the macOS 27.2
-/// SDK (`MacOSX27.2.sdk`) on aarch64, with `sys/signal.h`.
+/// The declarations of `signal.h`, `unistd.h`, and `errno.h`: of glibc and musl on Linux, which have the
+/// same signal numbers on each processor of `kernel.rs`, and of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on
+/// aarch64, with `sys/signal.h`.
 #[cfg(unix)]
 mod sys {
     use core::ffi::{c_int, c_void};
@@ -547,22 +547,28 @@ mod sys {
     pub(super) const NOT_ENDING: [c_int; 9] = [16, 18, 19, 20, 21, 22, 23, 28, 29];
 
     /// `struct sigaction`: the handler, a `sigset_t` of 128 bytes, the flags, and the restorer,
-    /// which the C library sets.
+    /// which the C library sets. glibc on s390x has the set last.
     #[cfg(linux_kernel)]
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub(super) struct SigAction {
         pub(super) handler: usize,
+        #[cfg(not(all(target_arch = "s390x", target_env = "gnu")))]
         mask: [u64; 16],
+        #[cfg(all(target_arch = "s390x", target_env = "gnu"))]
+        reserved: c_int,
         flags: c_int,
         restorer: usize,
+        #[cfg(all(target_arch = "s390x", target_env = "gnu"))]
+        mask: [u64; 16],
     }
 
     #[cfg(linux_kernel)]
     const _: () = {
+        let last = cfg!(all(target_arch = "s390x", target_env = "gnu"));
         assert!(size_of::<SigAction>() == 152);
-        assert!(core::mem::offset_of!(SigAction, flags) == 136);
-        assert!(core::mem::offset_of!(SigAction, restorer) == 144);
+        assert!(core::mem::offset_of!(SigAction, flags) == if last { 12 } else { 136 });
+        assert!(core::mem::offset_of!(SigAction, restorer) == if last { 16 } else { 144 });
     };
 
     #[cfg(linux_kernel)]
@@ -570,6 +576,8 @@ mod sys {
         pub(super) const fn new(handler: usize, flags: c_int) -> Self {
             Self {
                 handler,
+                #[cfg(all(target_arch = "s390x", target_env = "gnu"))]
+                reserved: 0,
                 mask: [0; 16],
                 flags,
                 restorer: 0,

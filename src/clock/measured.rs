@@ -1,45 +1,21 @@
 //! Measured physical time: a [`Publisher`] samples a reference and publishes its model in a model
 //! file, and a [`MeasuredClock`] reads the model files with no system call.
 
-#[cfg(all(
-    linux_kernel,
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(all(test, loom))
-))]
+#[cfg(all(linux_kernel, not(all(test, loom))))]
 mod file;
-#[cfg(all(
-    linux_kernel,
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(all(test, loom))
-))]
+#[cfg(all(linux_kernel, not(all(test, loom))))]
 mod map;
-#[cfg(all(
-    linux_kernel,
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(all(test, loom))
-))]
+#[cfg(all(linux_kernel, not(all(test, loom))))]
 mod model;
-#[cfg(all(
-    feature = "ntp",
-    linux_kernel,
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(all(test, loom))
-))]
+#[cfg(all(feature = "ntp", linux_kernel, not(all(test, loom))))]
 mod ntp;
-#[cfg(all(
-    linux_kernel,
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(all(test, loom))
-))]
+#[cfg(all(linux_kernel, not(all(test, loom))))]
 mod ptp;
-#[cfg(any(
-    all(test, loom),
-    all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
+#[cfg(any(all(test, loom), linux_kernel))]
 mod sequence;
 // Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
 #[cfg(test)]
-#[cfg(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64"), not(loom)))]
+#[cfg(all(linux_kernel, not(loom)))]
 mod tests;
 
 use core::fmt;
@@ -373,8 +349,8 @@ impl core::error::Error for ReplyError {}
 ///
 /// | Target | Reference |
 /// | --- | --- |
-/// | Linux, x86_64 and aarch64, kernel 6.12 or later | A PTP hardware clock that `PTP_SYS_OFFSET_EXTENDED` reads in `CLOCK_MONOTONIC_RAW` |
-/// | Linux, x86_64 and aarch64 | An NTP server that the caller trusts (`Publisher::ntp`) |
+/// | Linux 6.12 or later, on a processor of [`NativeClock`](super::NativeClock) | A PTP hardware clock that `PTP_SYS_OFFSET_EXTENDED` reads in `CLOCK_MONOTONIC_RAW` |
+/// | Linux, on these processors | An NTP server that the caller trusts (`Publisher::ntp`) |
 /// | macOS | None: [`OpenError::Unsupported`] |
 /// | Each other target | None: [`OpenError::Unsupported`], and no `Publisher::ntp` |
 #[derive(Debug)]
@@ -493,11 +469,7 @@ impl MeasuredClock {
 }
 
 cfg_select! {
-    all(
-        linux_kernel,
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        not(all(test, loom))
-    ) => {
+    all(linux_kernel, not(all(test, loom))) => {
         mod sys;
     }
     _ => {

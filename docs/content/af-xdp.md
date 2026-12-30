@@ -11,7 +11,7 @@ It adds no crate from another project, no C library, and no compiler.
 
 You need:
 
-- Linux on x86_64 or aarch64, with glibc or musl.
+- Linux on [a supported processor](platform-support.md#native-operations).
 - The capabilities `CAP_NET_RAW`, `CAP_BPF`, and `CAP_NET_ADMIN`. Without `CAP_IPC_LOCK`, the frames
   also count against the limit of locked memory (`ulimit -l`).
 

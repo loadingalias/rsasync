@@ -1,6 +1,6 @@
 // The tests need a physical-time source.
 #![cfg(any(
-    all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")),
+    linux_kernel,
     target_os = "macos",
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
@@ -42,7 +42,7 @@ fn a_reading_of_the_system_is_the_civil_time_with_the_bound_of_the_system() {
     }
 }
 
-#[cfg(all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(linux_kernel)]
 mod kernel {
     use core::ffi::c_int;
     use core::future::Future;

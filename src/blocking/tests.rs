@@ -32,10 +32,7 @@ fn a_submission_that_the_allocator_refuses_gives_the_job_back() {
 /// expires at once at a deadline that passed, and leaves the job, whose result a later wait takes.
 /// A result that races the deadline is never lost, and a deadline of another domain refuses with
 /// no wait. Each case runs on both native clocks.
-#[cfg(all(
-    any(linux_kernel, target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(linux_kernel, target_os = "macos"))]
 #[test]
 fn a_timed_wait_gives_the_result_or_expires_at_its_deadline_and_keeps_the_job() {
     use core::time::Duration;

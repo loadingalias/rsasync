@@ -90,11 +90,13 @@ pub(in crate::driver) fn a_send_after_the_reader_closed_gives_broken_pipe(backen
 /// The bytes in the pipe of the read end `fd`.
 #[expect(unsafe_code, reason = "the call writes only the one `int`")]
 fn queued(fd: &impl std::os::fd::AsRawFd) -> usize {
-    /// `FIONREAD` (`include/uapi/asm-generic/ioctls.h` of Linux, and `sys/filio.h` of macOS).
-    #[cfg(linux_kernel)]
-    const FIONREAD: crate::ioctl::Request = 0x541B;
-    #[cfg(target_vendor = "apple")]
-    const FIONREAD: crate::ioctl::Request = 0x4004_667F;
+    /// `FIONREAD` (`include/uapi/asm-generic/ioctls.h` of Linux, and `asm/ioctls.h` of powerpc64 and
+    /// `sys/filio.h` of macOS).
+    const FIONREAD: crate::ioctl::Request = if cfg!(any(target_arch = "powerpc64", target_vendor = "apple")) {
+        0x4004_667F
+    } else {
+        0x541B
+    };
     let mut count: core::ffi::c_int = 0;
     // SAFETY: `FIONREAD` writes one `int`, at `count`.
     let result = unsafe { sys::ioctl(fd.as_raw_fd(), FIONREAD, &raw mut count) };
@@ -281,7 +283,8 @@ pub(in crate::driver) fn a_send_of_more_than_a_pipe_holds_ends_with_the_count_th
 
     use super::super::process::tests::kernel_workers;
 
-    const BYTES: usize = 1 << 20;
+    // A pipe holds 16 pages, 1 MiB with the largest ones.
+    const BYTES: usize = 2 << 20;
     let mut driver = suite::driver(Config::new(), backend);
     let (_reader, mut writer) = adopted(&mut driver);
     let before = kernel_workers();

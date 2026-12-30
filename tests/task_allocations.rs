@@ -184,11 +184,7 @@ fn a_blocking_receive_ends_under_an_allocator_that_refuses_its_waker() {
 /// A selected hook adds no allocation: one workload of spawns, polls, wakes, and ends on this
 /// thread allocates as much after the install of a consumer as before it. An event that allocates
 /// fails this test.
-#[cfg(all(
-    feature = "hook",
-    any(linux_kernel, target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "hook", local_io))]
 #[test]
 fn a_selected_hook_adds_no_allocation() {
     use core::sync::atomic::{AtomicU64, Ordering};

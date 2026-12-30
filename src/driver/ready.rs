@@ -48,7 +48,7 @@ use crate::sync::{Arc, Mutex};
 use crate::uring::sys::KernelTimespec;
 use crate::wait::Mark;
 
-/// `__NR_epoll_pwait2` (Linux 5.11), the same number on x86_64 and aarch64.
+/// `__NR_epoll_pwait2` (Linux 5.11), one number on each processor.
 const SYS_EPOLL_PWAIT2: c_long = 441;
 
 /// The events of the reads of a socket: each edge of its data, and the end of the write side of its

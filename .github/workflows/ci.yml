@@ -1,5 +1,5 @@
 # CI tests x86_64 Linux with glibc and musl, Windows ARM64 and the portable subset in Wasmtime.
-# It also checks the builds for Intel macOS, iOS, Android and x86_64 Windows.
+# It also checks the builds for Intel macOS, iOS, Android, x86_64 Windows, and Linux on riscv64, powerpc64le and s390x.
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
@@ -101,7 +101,8 @@ jobs:
             sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
           rustup toolchain install
           rustup toolchain install "$STABLE" --profile minimal \
-            --target x86_64-apple-darwin,x86_64-pc-windows-msvc
+            --target x86_64-apple-darwin,x86_64-pc-windows-msvc \
+            --target riscv64gc-unknown-linux-gnu,powerpc64le-unknown-linux-gnu,s390x-unknown-linux-gnu
           version=$(sed -nE 's/^nextest-version = \{ required = "([^"]+)".*/\1/p' .config/nextest.toml)
           test -n "$version"
           # A separate Cargo home keeps the sources of cargo-nextest out of the build cache.
@@ -124,13 +125,16 @@ jobs:
         run: cargo xtask check
 
       # The borrow checker of the pinned nightly accepts code that stable Rust refuses.
+      # On the processors of the second command, the fast code of rscrypto needs a nightly.
       - name: Check the published crates with stable Rust
         shell: bash
         env:
           STABLE: ${{ steps.keys.outputs.stable }}
         run: |
-          cargo "+$STABLE" check --locked -p rstypes -p rssocket -p rsasync --all-features \
-            --target x86_64-unknown-linux-gnu --target x86_64-apple-darwin --target x86_64-pc-windows-msvc
+          check() { cargo "+$STABLE" check --locked -p rstypes -p rssocket -p rsasync --all-features "$@"; }
+          check --target x86_64-unknown-linux-gnu --target x86_64-apple-darwin --target x86_64-pc-windows-msvc
+          check --features rscrypto/portable-only --target riscv64gc-unknown-linux-gnu \
+            --target powerpc64le-unknown-linux-gnu --target s390x-unknown-linux-gnu
 
       - name: Check the Intel macOS build
         run: cargo xtask check --target x86_64-apple-darwin

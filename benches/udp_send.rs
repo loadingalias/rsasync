@@ -11,13 +11,13 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         println!("Skipped udp_send. Use --isolated inside a private Linux network namespace.");
         return Ok(());
     }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(linux_kernel)]
     return measure::run();
-    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    Err("the UDP send comparison requires Linux on x64 or ARM64".into())
+    #[cfg(not(linux_kernel))]
+    Err("the UDP send comparison requires Linux".into())
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(linux_kernel)]
 mod measure {
     use core::alloc::Layout;
     use core::net::SocketAddr;

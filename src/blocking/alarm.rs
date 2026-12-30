@@ -22,7 +22,7 @@ pub(crate) struct Alarm {
 mod sys {
     use core::ffi::{c_int, c_void};
 
-    /// `include/uapi/linux/time.h` and `timerfd.h` of Linux 6.1: the same on x86_64 and aarch64.
+    /// `include/uapi/linux/time.h` and `timerfd.h` of Linux 6.1.
     pub(super) const CLOCK_MONOTONIC: c_int = 1;
     pub(super) const CLOCK_BOOTTIME: c_int = 7;
     pub(super) const TFD_CLOEXEC: c_int = 0o200_0000;

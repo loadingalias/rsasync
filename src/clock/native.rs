@@ -13,7 +13,7 @@ use crate::time::{ClockDomain, Instant, Suspend};
 ///
 /// | Target | `Suspend::Advances` | `Suspend::Pauses` | Resolution |
 /// | --- | --- | --- | --- |
-/// | Linux, x86_64 and aarch64 | `CLOCK_BOOTTIME` | `CLOCK_MONOTONIC` | `clock_getres` |
+/// | Linux, x86_64, aarch64, riscv64, powerpc64 and s390x | `CLOCK_BOOTTIME` | `CLOCK_MONOTONIC` | `clock_getres` |
 /// | macOS and iOS | `CLOCK_MONOTONIC_RAW` | `CLOCK_UPTIME_RAW` | `clock_getres` |
 /// | Windows, x86_64 and aarch64 | `QueryInterruptTimePrecise` | `QueryUnbiasedInterruptTimePrecise` | 100 ns, the unit of the count |
 ///
@@ -117,7 +117,7 @@ impl ThreadClock {
 ///
 /// | Target | Clock | Resolution |
 /// | --- | --- | --- |
-/// | Linux, x86_64 and aarch64 | `CLOCK_MONOTONIC_RAW` | `clock_getres` |
+/// | Linux, x86_64, aarch64, riscv64, powerpc64 and s390x | `CLOCK_MONOTONIC_RAW` | `clock_getres` |
 /// | Each other target | None: [`RawClock::new`] gives [`Unsupported`] | |
 ///
 /// On Linux, a time daemon changes the rate of the native clocks: chrony slews them by up to
@@ -297,11 +297,7 @@ impl RawMark {
 }
 
 cfg_select! {
-    any(
-        all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")),
-        target_os = "macos",
-        target_os = "ios"
-    ) => {
+    any(linux_kernel, target_os = "macos", target_os = "ios") => {
         /// `clock_gettime` of the C library, on Linux, macOS and iOS.
         mod sys {
             use core::ffi::{c_int, c_long};

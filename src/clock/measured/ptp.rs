@@ -2,9 +2,8 @@
 //! `CLOCK_MONOTONIC_RAW`.
 //!
 //! The declarations agree with `include/uapi/linux/ptp_clock.h` of Linux 6.12, where the first
-//! reserved word became `clockid`, and with `include/uapi/asm-generic/ioctl.h` of Linux 6.1, which
-//! x86_64 and aarch64 both use. A kernel before 6.12 refuses a `clockid` other than 0 with
-//! `EINVAL`. The C library, glibc or musl, gives `ioctl`.
+//! reserved word became `clockid`, and with `include/uapi/asm-generic/ioctl.h` of Linux 6.1. A kernel
+//! before 6.12 refuses a `clockid` other than 0 with `EINVAL`. The C library, glibc or musl, gives `ioctl`.
 
 #![expect(unsafe_code, reason = "a PTP hardware clock is read only through `ioctl`")]
 

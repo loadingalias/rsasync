@@ -1,7 +1,8 @@
 //! The declarations of pipe ends, from the C library: glibc or musl on Linux, and libSystem on
 //! macOS.
 //!
-//! The pipe commands use `asm-generic/ioctls.h` of Linux and `sys/filio.h` of macOS.
+//! The pipe commands use `asm-generic/ioctls.h` of Linux, `arch/powerpc/include/uapi/asm/ioctls.h`, and
+//! `sys/filio.h` of macOS.
 //! The other macOS items use `sys/fcntl.h` and `sys/stat.h` of the macOS 27.2 SDK on aarch64.
 
 use core::ffi::c_int;
@@ -14,10 +15,10 @@ pub(super) use super::super::poller::sys::{O_RDONLY, O_RDWR, O_WRONLY, fcntl};
 #[cfg(linux_kernel)]
 pub(super) use super::super::sys::{F_GETFL, F_GETPIPE_SZ, O_ACCMODE, O_RDONLY, O_RDWR, O_WRONLY, fcntl};
 
-#[cfg(linux_kernel)]
-pub(super) const FIONBIO: Request = 0x5421;
-#[cfg(target_vendor = "apple")]
-pub(super) const FIONBIO: Request = 0x8004_667E;
+pub(super) const FIONBIO: Request = cfg_select! {
+    any(target_vendor = "apple", target_arch = "powerpc64") => 1 << 31 | 0x4_667E,
+    _ => 0x5421,
+};
 
 /// The command of `fcntl` that reads the file status flags, and their access mode.
 #[cfg(target_vendor = "apple")]

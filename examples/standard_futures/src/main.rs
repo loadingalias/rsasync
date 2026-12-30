@@ -5,36 +5,24 @@
 //!
 //! Run it on Linux, macOS, or Windows with `cargo run -p standard_futures`. It prints one line for each outcome.
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The local workers need Linux, macOS, or Windows on x86_64 or aarch64.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+/// The local workers need Linux, macOS, or Windows.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    Err("the standard-futures example needs Linux, macOS, or Windows on x86_64 or aarch64".into())
+    Err("the standard-futures example needs Linux, macOS, or Windows".into())
 }
 
 /// The outcomes that the example prints.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 // The same text as the expected output in `docs/content/runtime.md`. Edit both.
 const EXPECTED: &str = r#"join: a send and a receive ran together, and the receive gave "hello", as the stack data of the task says
 partial: a receive into 4 bytes gave "hell"
@@ -48,10 +36,7 @@ shutdown: 0 tasks cancelled, 0 operations of debt, grace period expired: false
 
 /// The example prints the documented outcomes.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
 fn the_example_prints_its_documented_outcomes() {
     let mut output = Vec::new();

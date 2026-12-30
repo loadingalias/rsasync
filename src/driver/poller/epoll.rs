@@ -6,7 +6,7 @@
 //!
 //! The declarations agree with `sys/epoll.h` of glibc and musl and with
 //! `include/uapi/linux/eventpoll.h` of Linux 6.1 and 7.0. The structure `epoll_event` is packed on
-//! x86_64 (`EPOLL_PACKED`) and has its natural layout on aarch64. The event bits of epoll are the
+//! x86_64 (`EPOLL_PACKED`) and has its natural layout on each other processor. The event bits of epoll are the
 //! `poll` bits that the poller reads.
 
 use core::ffi::c_int;
@@ -306,15 +306,10 @@ pub(in crate::driver) struct Event {
     pub(in crate::driver) data: u64,
 }
 
-#[cfg(target_arch = "x86_64")]
 const _: () = {
-    assert!(size_of::<Event>() == 12);
-    assert!(offset_of!(Event, data) == 4);
-};
-#[cfg(target_arch = "aarch64")]
-const _: () = {
-    assert!(size_of::<Event>() == 16);
-    assert!(offset_of!(Event, data) == 8);
+    const PACKED: bool = cfg!(target_arch = "x86_64");
+    assert!(size_of::<Event>() == if PACKED { 12 } else { 16 });
+    assert!(offset_of!(Event, data) == if PACKED { 4 } else { 8 });
 };
 
 /// `EPOLL_CLOEXEC` is `O_CLOEXEC`.

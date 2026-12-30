@@ -8,17 +8,11 @@
 //! Run it on Linux, macOS, or Windows with `cargo run -p tokio_port -- [port]`. It serves
 //! `127.0.0.1` until Ctrl-C. The default port is 6379.
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod server;
 
 /// Serves the port of the first argument until Ctrl-C.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), server::Error> {
     use core::net::{Ipv4Addr, SocketAddr};
     use core::time::Duration;
@@ -39,11 +33,8 @@ fn main() -> Result<(), server::Error> {
     served.map_err(|error| error.to_string())?
 }
 
-/// The workers need Linux, macOS, or Windows on x86_64 or aarch64.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+/// The workers need Linux, macOS, or Windows.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    Err("the port needs Linux, macOS, or Windows on x86_64 or aarch64".into())
+    Err("the port needs Linux, macOS, or Windows".into())
 }

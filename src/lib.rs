@@ -50,8 +50,8 @@
 //! | `replay` | `replay`, on Linux and macOS, for tests |
 //! | `futures-io`, `tokio-io` | `adapter`, with the traits of that crate |
 //!
-//! `driver` needs Linux, Android, macOS, iOS, or Windows on x86_64 or AArch64. `runtime`, `local`, and
-//! `movable` need one of these but iOS.
+//! `driver` needs Linux or Android on x86_64, AArch64, riscv64, powerpc64, or s390x, or macOS, iOS, or
+//! Windows on x86_64 or AArch64. `runtime`, `local`, and `movable` need one of these but iOS.
 
 #![no_std]
 #![cfg_attr(
@@ -110,16 +110,10 @@ pub mod event;
     expect(dead_code, reason = "with no driver, only the exploration tests use the entries")
 )]
 mod completion;
-#[cfg(any(
-    all(io_driver, unix),
-    all(
-        feature = "std",
-        linux_kernel,
-        any(target_arch = "aarch64", target_arch = "x86_64"),
-        not(all(test, loom))
-    )
-))]
+#[cfg(any(all(io_driver, unix), all(feature = "std", linux_kernel, not(all(test, loom)))))]
 mod ioctl;
+#[cfg(all(feature = "std", linux_kernel))]
+mod kernel;
 mod memory;
 // The cell of `std` holds the value.
 #[cfg(feature = "std")]
@@ -161,10 +155,8 @@ pub mod timer;
 #[cfg(io_driver)]
 pub mod driver;
 
-// The io_uring declarations are checked against the kernel headers of these two architectures
-// only. Another architecture has different constants, so it gets no ring. On Apple systems and Windows, the
-// kqueue and IOCP backends take the same submission entries and post the same completions, so they
-// use only those types of the module.
+// On Apple systems and Windows, the kqueue and IOCP backends take the same submission entries and post
+// the same completions, so they use only those types of the module.
 #[cfg(io_driver)]
 #[cfg_attr(
     not(linux_kernel),

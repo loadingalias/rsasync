@@ -890,6 +890,13 @@ impl Ring {
         if self.room() == 0 {
             return Err(Full);
         }
+        // The kernel takes the events of a poll as two halves, the low one first.
+        #[cfg(target_endian = "big")]
+        let entry = if entry.opcode == sys::IORING_OP_POLL_ADD {
+            entry.with_rw_flags(entry.rw_flags.rotate_left(16))
+        } else {
+            entry
+        };
         let index = (self.sq_pushed & self.sq_mask) as usize;
         // SAFETY: `index` is less than the number of entries in `sqes`. The entry is free: the
         // kernel copied each entry before `sq_taken` before it released that head, and it reads no
@@ -1591,7 +1598,7 @@ fn probe_pipe_nowait() -> io::Result<bool> {
     // SAFETY: the call writes at most one byte into `byte`, which the region names.
     let read = unsafe {
         sys::syscall(
-            sys::SYS_PREADV2,
+            crate::driver::poller::sys::SYS_PREADV2,
             read.as_raw_fd(),
             &raw const region,
             1_usize,

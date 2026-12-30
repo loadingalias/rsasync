@@ -249,7 +249,7 @@ fn zero_copy_close(driver: &mut Driver, out: &mut impl Write) -> Result<(), Box<
         ..TcpOptions::default()
     };
     let large = TcpOptions {
-        send_buffer: Some(256 << 10),
+        send_buffer: Some(4 << 20),
         ..TcpOptions::default()
     };
     let bind = driver.bind(loopback(), small)?;

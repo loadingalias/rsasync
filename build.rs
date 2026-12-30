@@ -3,16 +3,17 @@
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    let os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo supplies the target operating system");
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo supplies the target architecture");
-    if matches!(os.as_str(), "linux" | "android") {
+    println!("cargo::rustc-check-cfg=cfg(io_driver, xdp_io, local_io, movable_io, adapter_io, replay_io)");
+    let [os, arch] = ["CARGO_CFG_TARGET_OS", "CARGO_CFG_TARGET_ARCH"]
+        .map(|name| std::env::var(name).expect("Cargo supplies the target"));
+    let common = matches!(arch.as_str(), "x86_64" | "aarch64");
+    // `src/kernel.rs` has the numbers of these processors.
+    let linux = matches!(os.as_str(), "linux" | "android")
+        && (common || matches!(arch.as_str(), "riscv64" | "powerpc64" | "s390x"));
+    if linux {
         println!("cargo::rustc-cfg=linux_kernel");
     }
-    println!("cargo::rustc-check-cfg=cfg(io_driver, xdp_io, local_io, movable_io, adapter_io, replay_io)");
-    if !cfg!(feature = "driver")
-        || !matches!(os.as_str(), "linux" | "android" | "macos" | "ios" | "windows")
-        || !matches!(arch.as_str(), "x86_64" | "aarch64")
-    {
+    if !cfg!(feature = "driver") || !(linux || common && matches!(os.as_str(), "macos" | "ios" | "windows")) {
         return;
     }
     println!("cargo::rustc-cfg=io_driver");

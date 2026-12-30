@@ -13,7 +13,7 @@ use crate::time::{Reading, ReadingSource};
 ///
 /// | Target | Estimate | Bound |
 /// | --- | --- | --- |
-/// | Linux, x86_64 and aarch64 | `adjtimex` | The maximum error of the kernel, while the clock is synchronized. Else unknown |
+/// | Linux, x86_64, aarch64, riscv64, powerpc64 and s390x | `adjtimex` | The maximum error of the kernel, while the clock is synchronized. Else unknown |
 /// | macOS, and Windows on x86_64 and aarch64 | [`std::time::SystemTime`] | Unknown |
 ///
 /// Each other target has no physical-time source, and [`PhysicalClock::new`] gives
@@ -88,7 +88,7 @@ struct Sample {
 
 cfg_select! {
     any(
-        all(linux_kernel, any(target_arch = "x86_64", target_arch = "aarch64")),
+        linux_kernel,
         target_os = "macos",
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ) => {
@@ -187,7 +187,7 @@ cfg_select! {
 
                 /// The system call number of `adjtimex`. With `modes` 0 it only reads, and each user
                 /// can call it.
-                const SYS_ADJTIMEX: core::ffi::c_long = if cfg!(target_arch = "aarch64") { 171 } else { 159 };
+                const SYS_ADJTIMEX: core::ffi::c_long = crate::kernel::number(159, 171, 124, 124);
 
                 /// One call gives the time and its maximum error together. `None` when the call fails,
                 /// for example in a sandbox that refuses it.

@@ -5,8 +5,7 @@ use core::ptr::{self, NonNull};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd as _};
 
-// `include/uapi/asm-generic/mman.h` and `mman-common.h` of Linux 6.1, which x86_64 and aarch64 both
-// use.
+// `include/uapi/asm-generic/mman.h` and `mman-common.h` of Linux 6.1.
 const PROT_READ: c_int = 0x1;
 const PROT_WRITE: c_int = 0x2;
 const MAP_SHARED: c_int = 0x01;
@@ -16,7 +15,7 @@ const MAP_POPULATE: c_int = 0x00_8000;
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
     /// `void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)`, with a
-    /// 64-bit `off_t` on both targets.
+    /// 64-bit `off_t`.
     fn mmap(addr: *mut c_void, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     /// `int munmap(void *addr, size_t length)`.
     fn munmap(addr: *mut c_void, length: usize) -> c_int;

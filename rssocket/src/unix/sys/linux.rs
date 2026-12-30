@@ -3,9 +3,9 @@
 //!
 //! Each item agrees with `include/uapi/linux/socket.h`, `in.h`, `in6.h`, `udp.h`, `tcp.h`, `uio.h`,
 //! `include/uapi/asm-generic/socket.h`, `include/linux/socket.h`, `include/linux/net.h`, and
-//! `include/uapi/asm-generic/errno.h` of Linux 6.1, on x86_64 and aarch64. The structures have the layout of the kernel. glibc and musl give the functions; musl
-//! declares the `size_t` length fields as an `int` and padding, which is the same memory on these
-//! little-endian targets.
+//! `include/uapi/asm-generic/errno.h` of Linux 6.1. The structures have the layout of the kernel. glibc and
+//! musl give the functions; musl declares the `size_t` length fields as an `int` and padding, which is the
+//! same memory in each byte order.
 
 use core::ffi::{c_int, c_uint, c_void};
 use core::mem::{offset_of, size_of};

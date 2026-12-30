@@ -1,5 +1,5 @@
 //! The layout of a model file: a header and the ring of kept entries, each a 64-bit word, under
-//! one sequence lock. Each word is little-endian, as on each supported target.
+//! one sequence lock. Each word has the byte order of the host.
 
 use crate::sync::atomic::{AtomicU64, Ordering};
 

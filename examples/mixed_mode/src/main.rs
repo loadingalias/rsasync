@@ -7,36 +7,24 @@
 //!
 //! Run it on Linux, macOS, or Windows with `cargo run -p mixed_mode`. It prints one line for each outcome.
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod journey;
 
 /// Runs the example, and prints its outcomes on standard output.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
     journey::run(&mut std::io::stdout().lock())
 }
 
-/// The workers need Linux, macOS, or Windows on x86_64 or aarch64.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+/// The workers need Linux, macOS, or Windows.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn main() -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
-    Err("the mixed-mode example needs Linux, macOS, or Windows on x86_64 or aarch64".into())
+    Err("the mixed-mode example needs Linux, macOS, or Windows".into())
 }
 
 /// The outcomes that the example prints.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 // The same text as the expected output in `docs/content/mixed-mode.md`, Run the examples. Edit both.
 const EXPECTED: &str = r#"plan: worker 0 is local, workers 1 and 2 are movable, and 1 compute thread runs beside them
 handoff: the local task sent 3 requests, and the movable task sent back the sums [45, 4950, 499500]
@@ -51,10 +39,7 @@ shutdown: 1 local and 1 movable task cancelled, 0 operations of debt, 0 compute 
 
 /// The example prints the documented outcomes.
 #[cfg(test)]
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
 fn the_example_prints_its_documented_outcomes() {
     let mut output = Vec::new();

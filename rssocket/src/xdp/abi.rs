@@ -12,9 +12,6 @@ use super::Mode;
 use crate::option::{get, set};
 use crate::{Mapping, sys};
 
-// A frame registration below puts a `u32` and its zero neighbor into one word.
-const _: () = assert!(cfg!(target_endian = "little"));
-
 const AF_XDP: u16 = 44;
 const SOCK_RAW: c_int = 3;
 const SOL_XDP: c_int = 283;
@@ -187,6 +184,12 @@ pub(super) fn socket(frames: &Mapping, frame_bytes: usize) -> io::Result<OwnedFd
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
     // `struct xdp_umem_reg`: the address, the length, the size of a frame with no more headroom, and
     // no flag. The kernel pins the pages, so a later unmap takes no memory from it.
+    // The size is a `u32`, and the headroom is the zero `u32` after it.
+    let frame_bytes = if cfg!(target_endian = "big") {
+        frame_bytes << 32
+    } else {
+        frame_bytes
+    };
     let registration = [
         frames.base().as_ptr().expose_provenance(),
         frames.memory().len(),
