@@ -63,7 +63,8 @@
 //!   that frees a slot moves the value of the first one into the channel, so that send is complete
 //!   before its task runs. No later send passes a waiting one.
 //! - Each value wakes the receiver that waits the longest. A receive that does not wait can take the
-//!   value first. The woken receiver then waits again.
+//!   value first. The woken receiver then waits again. Among movable tasks that work for less than 0.5 µs
+//!   with a value, one wake is for up to 4 values.
 //!
 //! # Cancellation
 //!
@@ -72,7 +73,7 @@
 //! - A drop of a [`RecvFuture`] loses no value. If a value woke it, the drop wakes the next waiting
 //!   receiver.
 //! - A future that its owner forgets, for example with `mem::forget`, keeps its place. The value of a
-//!   forgotten send can still be sent, and a value can wake a forgotten receive and no other one.
+//!   forgotten send can still be sent, and up to 4 values can wake a forgotten receive and no other one.
 //!
 //! # Close
 //!
@@ -88,7 +89,9 @@
 //!
 //! While no endpoint waits, a send or a receive takes its position with one atomic exchange, and it takes
 //! no lock. A wait, a reservation and a close take one short lock. Then each operation takes it too,
-//! until some operations in a row find no such state.
+//! until at most 8 operations in a row find no such state. When a movable task works for 0.5 to 4 µs with a
+//! value, a receive looks again for some microseconds before it waits, and so does a send with at most 8 slots.
+//! So a short wait takes no lock and needs no wake.
 //!
 //! No operation allocates. The place of a wait is in its future, so any number of tasks can wait. No
 //! foreign code runs under the lock: no waker is cloned, woken, or dropped, and no value is dropped. When
@@ -108,17 +111,21 @@ use core::task::{Context, Poll, Waker};
 use super::ring::{Miss, Ring};
 use super::{Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::capacity::{Budget, Permit};
-use crate::sync::{Arc, Guard, Mutex, arc_size, try_arc};
+use crate::coop::{self, Pace};
+use crate::sync::{Arc, Guard, Mutex, arc_size, spin, try_arc};
 #[cfg(feature = "std")]
 use crate::wait::block;
-use crate::wait::list::{Join, List, Node, attempt, serve};
+use crate::wait::list::{Join, List, Node, serve};
 
 /// The most values above the capacity: each is for a receiver that waits (module docs). With
 /// 4 senders, 4 receivers, and one slot, 4 take 0.4 times the time of none, and 16 save no more.
 const EXTRA: u32 = 4;
-/// The operations in a row that need no lock, after which the next ones take none. With 2, a channel of 4 slots
-/// changed its form for each burst, which took 1.3 times the time. With 16, a channel of 16 slots took 1.2 times
-/// the time.
+/// The most slots of a channel in which a send looks for a place before it waits. With more, the receivers have enough
+/// values until a wake brings the sender back, and with 64, the looks took 14% of the time of the workers.
+const SMALL: u32 = 8;
+/// The operations in a row that need no lock, after which the next ones take none, while the tasks have little work.
+/// With 2, a channel of 4 slots changed its form for each burst, which took 1.3 times the time. With 16, a channel of 16
+/// slots took 1.2 times the time. A change costs little when the tasks work for longer.
 const QUIET: u32 = 8;
 
 struct Shared<T> {
@@ -169,7 +176,7 @@ impl<T> Shared<T> {
 
     /// Whether the channel has room for one more value.
     fn room(&self, state: &State<T>) -> bool {
-        let wanted = state.woken + u32::from(!state.receives.is_empty());
+        let wanted = state.woken + state.receives.len();
         state.len + state.reserved < self.ring.capacity() + wanted.min(EXTRA)
     }
 
@@ -205,7 +212,9 @@ impl<T> Shared<T> {
             self.push(state, value);
             return Some(waker);
         }
-        if (state.len > state.woken || state.ended())
+        // A receiver with little work takes some values in one poll, before the next one would run.
+        let each = if coop::pace() == Pace::Brief { EXTRA } else { 1 };
+        if (state.len > state.woken * each || state.ended())
             && let Some(((), waker)) = state.receives.end(|()| Some(()))
         {
             state.woken += 1;
@@ -224,14 +233,18 @@ impl<T> Shared<T> {
     }
 
     /// Ends each wait that `state` permits to end, and frees the lock. After `QUIET` operations in a row that need no
-    /// lock, the next ones take none.
+    /// lock, or after one of a task that works for longer, the next ones take none.
     #[inline]
     fn settle(&self, mut state: Guard<'_, State<T>>) {
         if !(state.sends.is_empty() && state.receives.is_empty()) {
             state.quiet = 0;
             serve(&self.state, state, |state| self.end_wait(state));
         } else if !state.closed && state.reserved == 0 {
-            state.quiet += 1;
+            state.quiet = if matches!(coop::pace(), Pace::Looks { .. } | Pace::Long { .. }) {
+                QUIET
+            } else {
+                state.quiet + 1
+            };
             if state.quiet == QUIET {
                 self.ring.free();
             }
@@ -460,8 +473,8 @@ impl<T> SendFuture<'_, T> {
             if waker.is_none() {
                 match node.carried(|value| shared.ring.send(value)) {
                     Some(Ok(())) => return Poll::Ready(Ok(())),
-                    Some(Err(Miss::Wait)) => return Poll::Pending,
-                    Some(Err(Miss::Held)) | None => {}
+                    Some(Err(Miss::Held)) => {}
+                    Some(Err(Miss::Wait)) | None => return Poll::Pending,
                 }
             }
             let mut guard = shared.lock();
@@ -488,6 +501,27 @@ impl<T> SendFuture<'_, T> {
         let left = node.carried(Option::take).flatten();
         Poll::Ready(left.map_or(Ok(()), |value| Err(SendError(value))))
     }
+
+    /// Joins the waiting sends. A task that works for some microseconds with a value first looks for a place for as long. It
+    /// looks in this poll: with no place in the list between two polls, a later send could pass it.
+    #[inline(never)]
+    fn wait(mut self: Pin<&mut Self>, cx: &Context<'_>) -> Poll<Result<(), SendError<T>>> {
+        let ring = &self.shared.ring;
+        if ring.capacity() <= SMALL
+            && self.node.idle()
+            && coop::look(u8::MAX)
+            && let ready @ Poll::Ready(_) = spin(|| {
+                if ring.has(ring.capacity()) {
+                    Poll::Pending
+                } else {
+                    self.as_mut().step(None)
+                }
+            })
+        {
+            return ready;
+        }
+        self.step(Some(cx.waker().clone()))
+    }
 }
 
 impl<T> Future for SendFuture<'_, T> {
@@ -495,7 +529,10 @@ impl<T> Future for SendFuture<'_, T> {
 
     #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        crate::coop::poll(cx, |cx| attempt(cx, |waker| self.as_mut().step(waker)))
+        coop::meet(cx, |cx| match self.as_mut().step(None) {
+            Poll::Pending => self.wait(cx),
+            ready => ready,
+        })
     }
 }
 
@@ -669,6 +706,17 @@ impl<T> RecvFuture<'_, T> {
             Poll::Pending
         }
     }
+
+    /// Joins the waiting receives, or looks again in the next poll when the task works for some microseconds with a value.
+    #[inline(never)]
+    fn wait(self: Pin<&mut Self>, cx: &Context<'_>) -> Poll<Result<T, Closed>> {
+        // With no place in the list, the operations of the channel still take no lock.
+        if self.node.idle() && coop::look(1) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.step(Some(cx.waker().clone()))
+    }
 }
 
 impl<T> Future for RecvFuture<'_, T> {
@@ -676,7 +724,15 @@ impl<T> Future for RecvFuture<'_, T> {
 
     #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        crate::coop::poll(cx, |cx| attempt(cx, |waker| self.as_mut().step(waker)))
+        let ring = &self.shared.ring;
+        coop::take(
+            cx,
+            || !ring.has(EXTRA),
+            |cx| match self.as_mut().step(None) {
+                Poll::Pending => self.wait(cx),
+                ready => ready,
+            },
+        )
     }
 }
 

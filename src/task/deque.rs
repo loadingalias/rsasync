@@ -44,6 +44,12 @@ fn pack(steal: u32, real: u32) -> u64 {
     (u64::from(steal) << 32) | u64::from(real)
 }
 
+/// The entries of a queue with the ends `ends` ([`Deque::ends`]).
+pub(super) fn count(ends: u64) -> u32 {
+    let (head, tail) = unpack(ends);
+    tail.wrapping_sub(head)
+}
+
 /// Whether the entry at the head of a queue stayed there from the look `seen` to the look `now`
 /// (`Deque::ends`): the queue held it at `seen`, and no take moved the head since. The queue takes
 /// first in, first out, so it is the same entry.
@@ -121,11 +127,18 @@ impl Deque {
         }
     }
 
-    /// The head and the tail of the queue at one time, for a later look of the monitor (`waited`).
+    /// The head and the tail of the queue at one time, for its [`count`] and for a later look ([`waited`]).
     pub(super) fn ends(&self) -> u64 {
-        // Ordering: `Relaxed`: a hint, as `len`, and each take reads `head` again.
+        // Ordering: `Relaxed`: a hint, and each take reads `head` again.
         let (_, real) = unpack(self.head.load(Ordering::Relaxed));
         pack(real, self.tail.load(Ordering::Relaxed))
+    }
+
+    /// The oldest entries of the queue with the ends `ends`, at most `most`. Hints: an old entry is a slot too.
+    pub(super) fn first(&self, ends: u64, most: u32) -> impl Iterator<Item = u32> {
+        let (head, _) = unpack(ends);
+        // Ordering: `Relaxed`: each value of a place is a slot of the table.
+        (0..count(ends).min(most)).map(move |index| self.place(head.wrapping_add(index)).load(Ordering::Relaxed))
     }
 
     /// The index after the last entry. Only the owner calls it.
@@ -141,11 +154,9 @@ impl Deque {
         end.wrapping_sub(real).wrapping_sub(1) < CAPACITY
     }
 
-    /// The entries in the queue, at one time. A thief and an idle worker use it as a hint.
+    /// The entries in the queue, at one time. A hint.
     pub(super) fn len(&self) -> u32 {
-        // Ordering: `Relaxed`: the count is a hint, and each take reads `head` again.
-        let (_, real) = unpack(self.head.load(Ordering::Relaxed));
-        self.tail.load(Ordering::Relaxed).wrapping_sub(real)
+        count(self.ends())
     }
 
     /// Steals the older half of this queue, as `take` rounds it: gives the oldest entry, for the

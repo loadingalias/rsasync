@@ -108,7 +108,7 @@ impl Acquirer {
     pub fn poll_acquire(self: Pin<&mut Self>, cx: &mut Context<'_>, amount: u64) -> Poll<Result<Permit, AboveBound>> {
         // SAFETY: the acquirer never moves its wait, and no safe code reaches the field.
         let wait = unsafe { self.into_ref().map_unchecked(|acquirer| &acquirer.wait) };
-        coop::poll(cx, |cx| wait.poll(cx, amount))
+        coop::meet(cx, |cx| wait.poll(cx, amount))
     }
 
     /// Stops the wait, if a poll started one. The acquirer gives up its place in the order. Units that

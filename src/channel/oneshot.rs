@@ -615,7 +615,7 @@ impl<T> Future for RecvFuture<'_, T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        crate::coop::poll(cx, |cx| this.receiver.poll_recv(cx))
+        crate::coop::meet(cx, |cx| this.receiver.poll_recv(cx))
     }
 }
 

@@ -187,7 +187,7 @@ fn an_acquisition_with_no_poll_budget_left_wakes_its_task_and_takes_no_units() {
     let (count, waker) = wakes();
     let mut cx = Context::from_waker(&waker);
     let mut acquirer = pin!(budget.acquirer());
-    let ready = crate::coop::with_budget(1, || {
+    let ready = crate::coop::with(&mut crate::coop::Terms::new(1), || {
         [
             pin!(budget.acquire(1)).poll(&mut cx).is_ready(),
             pin!(budget.acquire(1)).poll(&mut cx).is_ready(),

@@ -131,6 +131,39 @@ fn a_running_receiver_can_take_the_value_of_a_woken_one_which_then_gets_the_next
     assert_eq!(poll(&mut receive, &waker), Poll::Ready(Ok(2)));
 }
 
+/// Among tasks with little work, one wake is for some values. When the woken receiver takes only one of them, or drops,
+/// the next receiver gets a wake for the others.
+#[cfg(all(feature = "local", not(loom)))]
+#[test]
+fn a_receiver_that_leaves_values_of_its_wake_passes_the_wake_on() {
+    use crate::coop::{Pace, Terms, with};
+
+    let brief = || Terms {
+        pace: Pace::Brief,
+        ..Terms::new(8)
+    };
+    let (sender, receiver) = channel(&budget(), 4).unwrap();
+    let wakes = [(); 3].map(|()| counter());
+    let mut receives = [(); 3].map(|()| Some(Box::pin(receiver.recv())));
+    let woken = || wakes.each_ref().map(|(wakes, _)| wakes.get());
+    for (receive, (_, waker)) in receives.iter_mut().flatten().zip(&wakes) {
+        assert!(poll(receive, waker).is_pending());
+    }
+    with(&mut brief(), || {
+        (1..=3).for_each(|value| sender.try_send(value).unwrap())
+    })
+    .unwrap();
+    assert_eq!(woken(), [1, 0, 0]);
+    let first = receives[0].as_mut().unwrap();
+    assert_eq!(
+        with(&mut brief(), || poll(first, Waker::noop())).unwrap(),
+        Poll::Ready(Ok(1))
+    );
+    assert_eq!(woken(), [1, 1, 0]);
+    with(&mut brief(), || receives[1] = None).unwrap();
+    assert_eq!(woken(), [1, 1, 1]);
+}
+
 /// The blocking service reuses its warm threads with this order.
 #[test]
 fn a_channel_that_joins_first_wakes_the_receiver_that_waited_last() {

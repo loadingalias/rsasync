@@ -31,7 +31,7 @@ use super::waiting::List;
 use super::{Error, JoinError, JoinHandle, Reason, SpawnRefused};
 use crate::capacity::{Budget, Permit};
 use crate::clock::{NativeClock, Until};
-use crate::coop;
+use crate::coop::{self, Terms};
 use crate::memory::{self, Rc, try_uninit};
 use crate::sync::{Arc, arc_size, atomic::Ordering, park, pause, try_arc};
 use crate::time::TimeError;
@@ -546,7 +546,7 @@ impl Local {
         let cancelled = current & CANCELLED != 0 || slot.word.load(Ordering::Relaxed) & slot::CANCEL != 0;
         #[expect(unsafe_code, reason = "the home polls each task of its queue")]
         // SAFETY: a queued task is live, and only this thread polls it.
-        let polled = unsafe { slot.run(generation, cancelled, &mut self.poll_budget.get()) };
+        let polled = unsafe { slot.run(generation, cancelled, &mut Terms::new(self.poll_budget.get())) };
         let Poll::Ready(task) = polled else {
             // A wake or a cancel on the home thread during the poll queues the task again. A
             // wake from another thread waits in the remote word for the harvest.
@@ -733,7 +733,7 @@ impl Local {
         let output = loop {
             if poll_root || self.shared.take_root() || self.queued() {
                 poll_root = false;
-                let polled = coop::with_budget(self.poll_budget.get(), || root.as_mut().poll(&mut cx))
+                let polled = coop::with(&mut Terms::new(self.poll_budget.get()), || root.as_mut().poll(&mut cx))
                     .unwrap_or_else(|payload| resume_unwind(payload));
                 // A failure of the home in the poll ends the loop before a task polls or the
                 // cancel of the end, so each live task ends with `OwnerFailed`.

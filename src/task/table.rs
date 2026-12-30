@@ -35,6 +35,7 @@ use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use super::cell::Entry;
 use super::owner::End;
 use super::{Reason, Target};
+use crate::coop::{self, Terms};
 use crate::memory::{GROUP, Groups, items};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use crate::sync::{Arc, UnsafeCell, pause};
@@ -152,15 +153,15 @@ impl<O: Owner> Slot<O> {
         self.task.with(|task| unsafe { *task })
     }
 
-    /// Polls the task of `generation` with a poll budget of `units`, or ends it when its cancel was `cancelled` to this
-    /// poll boundary. `units` then has what the poll left. Gives the task when it ended: the caller frees the slot, and
-    /// then shows the outcome ([`Entry::show`]).
+    /// Polls the task of `generation` with `terms`, or ends it when its cancel was `cancelled` to this poll boundary.
+    /// `terms` then has what the poll left. Gives the task when it ended: the caller frees the slot, and then shows the
+    /// outcome ([`Entry::show`]).
     ///
     /// # Safety
     ///
     /// The caller holds the slot, whose task did not end.
     #[expect(unsafe_code, reason = "the caller is the one accessor of the task")]
-    pub(super) unsafe fn run(&self, generation: u64, cancelled: bool, units: &mut u32) -> Poll<Entry> {
+    pub(super) unsafe fn run(&self, generation: u64, cancelled: bool, terms: &mut Terms) -> Poll<Entry> {
         hook!(let id = TaskId {
             home: self.owner().table().number,
             slot: self.index,
@@ -173,12 +174,8 @@ impl<O: Owner> Slot<O> {
         } else {
             hook!(let outer = poll(id));
             let polled = self.with_waker(generation, |waker| {
-                crate::coop::with_budget(*units, || {
-                    // SAFETY: the contract of the caller.
-                    let polled = unsafe { task.poll(&mut Context::from_waker(waker)) };
-                    *units = crate::coop::left().unwrap_or(*units);
-                    polled
-                })
+                // SAFETY: the contract of the caller.
+                coop::with(terms, || unsafe { task.poll(&mut Context::from_waker(waker)) })
             });
             hook!(polled(id, outer));
             match polled {

@@ -18,12 +18,11 @@
 //!   permits, and finds data races on the cells. Its spin hint lets another thread run.
 //!   `cargo xtask explore` runs these tests.
 
+use core::task::Poll;
 #[cfg(feature = "std")]
-use core::task::{Poll, Waker};
+use core::task::Waker;
 #[cfg(feature = "std")]
 use core::time::Duration;
-#[cfg(feature = "std")]
-use std::time::Instant;
 
 #[cfg(all(test, loom, feature = "std"))]
 pub(crate) use loom::thread;
@@ -53,6 +52,7 @@ pub(crate) mod atomic {
 
     pub(crate) type AtomicBool = Raced<atomic::AtomicBool>;
     pub(crate) type AtomicU8 = Raced<atomic::AtomicU8>;
+    pub(crate) type AtomicU16 = Raced<atomic::AtomicU16>;
     pub(crate) type AtomicU32 = Raced<atomic::AtomicU32>;
     pub(crate) type AtomicU64 = Raced<atomic::AtomicU64>;
     pub(crate) type AtomicUsize = Raced<atomic::AtomicUsize>;
@@ -133,25 +133,27 @@ pub(crate) fn park_for(waker: Option<&Waker>) {
 }
 
 /// Runs `look` until it is ready, for at most about the time that a park and its wake take. So a short
-/// wait makes no call of the system. It looks one time in a model, which has no clock, and in a replay, where
-/// no other thread runs.
-#[cfg(feature = "std")]
+/// wait makes no call of the system. It looks one time in a model and with no `std`, which have no clock, and in
+/// a replay, where no other thread runs.
 pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
-    const LONGEST: Duration = Duration::from_micros(5);
-    /// 80 to 360 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
-    /// see its change later.
-    const HINTS: u32 = 8;
-    let once = cfg!(all(test, loom)) || replaying();
-    let mut start = None;
-    loop {
-        let result = look();
-        if result.is_ready() || once || start.get_or_insert_with(Instant::now).elapsed() > LONGEST {
-            return result;
-        }
-        for _ in 0..HINTS {
-            hint::spin_loop();
+    #[cfg(all(feature = "std", not(all(test, loom))))]
+    if !replaying() {
+        const LONGEST: Duration = Duration::from_micros(5);
+        /// 80 to 360 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
+        /// see its change later.
+        const HINTS: u32 = 8;
+        let mut start = None;
+        loop {
+            let result = look();
+            if result.is_ready() || start.get_or_insert_with(std::time::Instant::now).elapsed() > LONGEST {
+                return result;
+            }
+            for _ in 0..HINTS {
+                hint::spin_loop();
+            }
         }
     }
+    look()
 }
 
 /// Parks this thread until an [`unpark`], or for `timeout` at most. A model has no timed park.

@@ -113,7 +113,8 @@ values, give each consumer its own channel.
   waiting one. A receive that frees a slot moves the value of the first waiting send into the channel.
   So that send is complete before its task runs.
 - Fairness of the receives: a value wakes the receiver that waits the longest. A receiver that does
-  not wait can take the value first. The woken receiver then waits again.
+  not wait can take the value first. The woken receiver then waits again. Among movable tasks that work for
+  less than 0.5 µs with a value, one wake is for up to 4 values.
 - A value for a receiver that waits needs no free slot. Up to 4 such values can be in the channel above
   its capacity, and its charge pays for them. Thus a channel of one slot does not wait for each side in
   turn for each value.
@@ -248,9 +249,10 @@ for 0.2 µs on each value, one channel with 64 slots moved about 5 million value
 and on Granite Rapids. With one slot it moved 3 to 4 million. When the work for one value takes less than
 about 1 µs, send several of them as one value, for example in a `Vec`, or give each worker its own channel.
 
-Give a queue of short jobs enough slots. A movable worker wakes another one only for
-[enough waiting work](scheduling.md#the-turn-of-a-movable-worker), so a few short jobs stay on one worker. With
-jobs of 1 µs from one sender to four receivers, each job took 1.0 µs with 8 slots, and 0.3 µs with 64.
+Give a job queue at least as many slots as it has receivers. The pool spreads jobs of
+[0.5 µs or more](scheduling.md#the-turn-of-a-movable-worker) to its workers. With jobs of 1 µs from one sender to
+four receivers on four workers, each job took 0.33 µs with 4 slots and 0.29 µs with 64 on Graviton 4. On Granite
+Rapids it took 0.42 and 0.32 µs.
 
 ## One-shot
 

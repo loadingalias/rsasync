@@ -348,7 +348,7 @@ impl Budget {
     /// end.
     pub async fn acquire(&self, amount: u64) -> Result<Permit, AboveBound> {
         let wait = pin!(Wait::new(self));
-        poll_fn(|cx| coop::poll(cx, |cx| wait.as_ref().poll(cx, amount))).await
+        poll_fn(|cx| coop::meet(cx, |cx| wait.as_ref().poll(cx, amount))).await
     }
 
     /// Makes an acquirer: a wait for units that a state machine keeps between its polls.

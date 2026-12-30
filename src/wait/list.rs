@@ -113,6 +113,7 @@ pub(crate) enum Join {
 pub(crate) struct List<T> {
     first: Option<NonNull<Node<T>>>,
     last: Option<NonNull<Node<T>>>,
+    len: u32,
 }
 
 #[expect(unsafe_code, reason = "a list moves between threads only under its lock")]
@@ -126,7 +127,13 @@ impl<T> List<T> {
         Self {
             first: None,
             last: None,
+            len: 0,
         }
+    }
+
+    /// The number of the waits.
+    pub(crate) const fn len(&self) -> u32 {
+        self.len
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
@@ -168,6 +175,7 @@ impl<T> List<T> {
                     Join::First => (None, self.first),
                     Join::Last => (self.last, None),
                 };
+                self.len += 1;
                 self.place(node, |place| (place.prev, place.next) = (prev, next));
                 self.join(prev, Some(node));
                 self.join(Some(node), next);
@@ -213,6 +221,7 @@ impl<T> List<T> {
         unsafe {
             let (prev, next, waker) = self.place(node, |place| (place.prev, place.next, place.waker.take()));
             if waker.is_some() {
+                self.len -= 1;
                 self.join(prev, next);
             }
             waker

@@ -1,5 +1,6 @@
 //! The movable pool on a runtime: refusals, steals and locations, and the outcomes of its tasks.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::future::{pending, poll_fn};
@@ -11,14 +12,17 @@ use std::io::Write as _;
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
-use super::{PARKED, Place, Pool, Turn};
+use super::{PARKED, Place, Pool, Turn, UNTOLD};
 use crate::buffer::Backing;
 use crate::capacity::Budget;
+use crate::channel::mpmc;
 use crate::driver::tests::wait_until;
 use crate::driver::{Backend, Config, TcpOptions};
 use crate::runtime::{Outcome, Runtime};
 use crate::sync::Arc;
-use crate::task::{JoinError, JoinHandle, POOL, Reason, Target, spawn_local, spawn_movable, spawn_movable_spread};
+use crate::task::{
+    JoinError, JoinHandle, POOL, Reason, Target, spawn_local, spawn_movable, spawn_movable_spread, yield_now,
+};
 
 /// The pool of this thread: a worker of a runtime with movable workers.
 fn current() -> Arc<Pool> {
@@ -374,28 +378,133 @@ fn a_worker_whose_tasks_always_wait_wakes_a_parked_one() {
     }
 }
 
-/// Tasks that wake each other from two workers stay on one worker, unless each operation comes with enough work. When
-/// the wakes come from one worker again, the tasks can spread again. A task that no worker polled yet can always move.
+/// A pool of `workers` workers. From its first turn on, this thread is worker 0, so its spawns go to the queue of that
+/// worker. Also gives the time for the turns: the measures of the work use the real one.
+fn timed(workers: usize) -> (Pool, impl Fn() -> u64 + Copy + Sync) {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let pool = Pool::new(&budget, 4, &[None, None][..workers]).unwrap();
+    assert_eq!(pool.turn(0, || 0, &mut || 0), Turn::Idle);
+    let start = Instant::now();
+    (pool, move || start.elapsed().as_nanos().try_into().unwrap())
+}
+
+/// An idle worker takes no task with little work from a worker whose tasks wake those of another one: each operation
+/// takes longer on two workers. When the wakes stay on that worker, it can take them. It always takes a task that works
+/// for some microseconds, and one that no worker polled yet.
 #[test]
-fn tasks_that_mostly_talk_stay_together() {
-    let (pool, clock) = working(2, 2, 1);
-    let lane = &pool.shared.lanes[0];
-    let spread = |foreign: bool, nanos: u32, times: u32| {
-        for _ in 0..times {
-            while !lane.samples() {}
-            lane.woke(foreign);
-            lane.measure(nanos, 1);
+fn an_idle_worker_leaves_tasks_that_only_talk_together() {
+    // The steps of a task: `o` is an operation of a channel, `w` is work of 5 µs, and `-` is a wait that is no leaf, as in
+    // another crate. Then the measures since a wake that crossed the workers.
+    for (steps, since, takes) in [
+        ("ow", 0, true),
+        ("oow", 0, true),
+        ("ow-", 0, true),
+        ("o-w", 0, true),
+        ("-w", 0, true),
+        ("o", 0, false),
+        ("o", 200, true),
+    ] {
+        let (pool, now) = timed(2);
+        let spawn = || {
+            let task = async move {
+                for step in steps.bytes().cycle() {
+                    match step {
+                        b'o' => poll_fn(|cx| crate::coop::meet(cx, |_| Poll::Ready(()))).await,
+                        b'w' => spin(5),
+                        _ => yield_now().await,
+                    }
+                }
+            };
+            drop(Pool::spawn(Some(&pool), task, Place::Here).unwrap());
+        };
+        for _ in 0..3 {
+            spawn();
         }
-        pool.shared.has_work(1)
-    };
-    assert_eq!(pool.turn(0, || clock.load(Ordering::Relaxed), &mut || 0), Turn::Busy);
-    assert!(spread(false, 300, 16), "each task runs on one worker");
-    assert!(!spread(true, 300, 16), "the talk is most of the time of an operation");
-    assert!(spread(true, 5_000, 16), "an operation comes with work");
-    assert!(spread(false, 300, 1_000), "the tasks do not talk any more");
-    assert!(!spread(true, 300, 32));
-    drop(Pool::spawn(Some(&pool), pending::<()>(), Place::Here).unwrap());
-    assert!(pool.shared.has_work(1), "the measures tell nothing of a new task");
+        for _ in 0..4 {
+            assert_eq!(pool.turn(0, now, &mut || 0), Turn::Busy);
+        }
+        if steps == "o" {
+            // One operation of a debug build on a slow CPU takes longer than the limit. So the test gives this measure.
+            for slot in 0..4 {
+                pool.shared.table[slot].own.set_work(UNTOLD + 1, UNTOLD + 1);
+            }
+        }
+        for near in 0..=since {
+            pool.shared.lanes[0].woke(near == 0);
+            pool.shared.lanes[0].measure(1_000);
+        }
+        let steals =
+            || std::thread::scope(|scope| scope.spawn(|| pool.turn(1, now, &mut || 0)).join().unwrap()) == Turn::Busy;
+        assert_eq!(steals(), takes, "{steps}, {since} measures since the wake");
+        spawn();
+        assert!(steals(), "no measure tells the work of a new task");
+    }
+}
+
+/// A receiver that works for a microsecond with each value looks for the next one before it waits, also when its first
+/// value took longer. An empty channel ends these looks, so it does not keep a worker busy.
+#[test]
+fn a_receiver_that_looks_for_its_next_value_soon_waits() {
+    const VALUES: u32 = 8;
+    const ROUNDS: u32 = 8;
+    let (pool, now) = timed(1);
+    let (sender, receiver) = mpmc::channel(&pool.budget, VALUES).unwrap();
+    let (polls, taken) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (polled, took) = (Arc::clone(&polls), Arc::clone(&taken));
+    let mut task = Box::pin(async move {
+        while receiver.recv().await.is_ok() {
+            spin(if took.fetch_add(1, Ordering::Relaxed) == 0 {
+                20
+            } else {
+                1
+            });
+        }
+    });
+    let task = poll_fn(move |cx| {
+        polled.fetch_add(1, Ordering::Relaxed);
+        task.as_mut().poll(cx)
+    });
+    drop(Pool::spawn(Some(&pool), task, Place::Here).unwrap());
+    for round in 1..=ROUNDS {
+        for _ in 0..VALUES {
+            sender.try_send(()).unwrap();
+        }
+        assert_eq!(pool.turn(0, now, &mut || 0), Turn::Idle, "it still looks");
+        assert_eq!(taken.load(Ordering::Relaxed), round * VALUES);
+    }
+    // With no look, a round has at most one poll for each value and one that waits.
+    assert!(polls.load(Ordering::Relaxed) > ROUNDS * (VALUES + 1), "it never looked");
+}
+
+/// While few values are left, a receiver that works for long with each one takes one in each poll. Else it holds values
+/// that another receiver can start now.
+#[test]
+fn receivers_that_work_for_long_take_turns() {
+    const VALUES: usize = 4;
+    let (pool, now) = timed(1);
+    let (sender, receiver) = mpmc::channel(&pool.budget, 8).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for id in 0..2 {
+        let (receiver, order) = (receiver.clone(), Arc::clone(&order));
+        let task = async move {
+            while receiver.recv().await.is_ok() {
+                order.lock().unwrap().push(id);
+                spin(200);
+            }
+        };
+        drop(Pool::spawn(Some(&pool), task, Place::Here).unwrap());
+    }
+    // The first values give the measures.
+    for _ in 0..3 {
+        order.lock().unwrap().clear();
+        for _ in 0..VALUES {
+            sender.try_send(()).unwrap();
+        }
+        assert_eq!(pool.turn(0, now, &mut || 0), Turn::Idle);
+    }
+    let order = order.lock().unwrap();
+    assert_eq!(order.len(), VALUES);
+    assert!(order.array_windows().all(|[one, next]| one != next), "{order:?}");
 }
 
 /// The longest poll that a test of a busy worker lets run. A ready task that waits that long did

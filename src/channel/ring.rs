@@ -125,6 +125,12 @@ impl<T> Ring<T> {
         (self.tail.0.0.load(Ordering::Relaxed) ^ self.head.0.load(Ordering::Relaxed)) & !HELD == 0
     }
 
+    /// Whether the ring has `count` values or more. A hint.
+    pub(super) fn has(&self, count: u32) -> bool {
+        let head = self.head.0.load(Ordering::Relaxed) & !HELD;
+        self.tail.0.0.load(Ordering::Relaxed) >= self.after(head, count)
+    }
+
     /// Sends the value, if the words have no mark and the ring has room.
     #[inline]
     pub(super) fn send(&self, value: &mut Option<T>) -> Result<(), Miss> {

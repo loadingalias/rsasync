@@ -186,8 +186,14 @@ pub fn pause(round: u32) {
             loom::hint::spin_loop();
         }
         feature = "std" => {
-            if round < 5 {
-                back_off(round);
+            // Each look takes the cache line from the holder. But a sleep stops the other tasks of a worker too, so a task
+            // that works for longer with a value looks more often. With 5 looks, 8 such receivers took 1.25 times the time.
+            let (looks, spin) = match crate::coop::pace() {
+                crate::coop::Pace::Looks { .. } | crate::coop::Pace::Long { .. } => (10, round.min(2)),
+                _ => (5, round),
+            };
+            if round < looks {
+                back_off(spin);
             } else {
                 std::thread::sleep(core::time::Duration::from_micros(50));
             }

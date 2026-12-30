@@ -198,7 +198,7 @@ impl Future for Wait<'_> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        crate::coop::poll(cx, |cx| attempt(cx, |waker| self.as_mut().step(waker)))
+        crate::coop::meet(cx, |cx| attempt(cx, |waker| self.as_mut().step(waker)))
     }
 }
 

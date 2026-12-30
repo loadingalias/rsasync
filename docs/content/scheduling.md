@@ -103,10 +103,17 @@ enough:
 - A task that no worker polled yet is behind its next one. The mean time tells nothing of such a task, so
   a worker makes this wake at most one time in 50 µs.
 
-Tasks that mostly wake each other stay on one worker, and an idle worker leaves them there. On two workers,
-each send, receive, and wake moves cache lines between two CPUs and takes longer. A worker sees such talk in
-its wakes, and it does not count that time as work that another worker can do. A task that no worker polled yet
-can always move.
+Two tasks can wait for each other, for example at a channel. On two workers, each send, receive, and wake moves
+cache lines between two CPUs and takes longer. So the pool measures the work of each task between two such waits:
+
+| Work of the longer one | Rule |
+| --- | --- |
+| Less than 0.5 µs | The two stay on one worker. Other such pairs spread to the idle workers |
+| 0.5 to 4 µs | They run on several workers. Before a receive of an MPMC channel waits, it looks again for some microseconds, because a park and its wake take longer. So does a send, in a channel of at most 8 slots |
+| More than 4 µs | While few values are left, a receive of an MPMC channel takes one in each poll, so the other receivers get the next ones |
+
+A task that no worker polled yet, or that calls the system, can always move. When a task waits for something else,
+such as a channel of another crate, the mean time of the polls counts as its work.
 
 A worker that parks at the same time can miss the wake. The first worker then runs the tasks, or the
 monitor moves them within its bound. So a load of few short tasks runs on fewer workers than the pool has.
