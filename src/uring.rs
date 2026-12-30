@@ -1235,10 +1235,26 @@ impl Ring {
         Completions(self)
     }
 
-    /// Probes each later feature. Call it once, on a new ring with no entry, completion, or buffer
-    /// group: a probe registers a buffer group and posts a completion, and it removes both before
-    /// it returns.
+    /// Gives each later feature. Call it once, on a new ring with no entry, completion, or buffer
+    /// group. The kernel keeps its features, so only the first ring of the process probes them.
     pub(crate) fn probe(&mut self, wake: &std::fs::File) -> io::Result<Features> {
+        static KERNEL: std::sync::Mutex<Option<Features>> = std::sync::Mutex::new(None);
+        let mut kernel = KERNEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let features = match *kernel {
+            Some(features) => features,
+            None => *kernel.insert(self.probe_kernel(wake)?),
+        };
+        drop(kernel);
+        Ok(Features {
+            absolute_timer: self.register_clock(crate::time::Suspend::Pauses),
+            nvme_commands: self.entries == Entries::Wide,
+            ..features
+        })
+    }
+
+    /// Probes the features of the kernel. It registers a buffer group and posts a completion, and it
+    /// removes both before it returns.
+    fn probe_kernel(&mut self, wake: &std::fs::File) -> io::Result<Features> {
         let opcodes = self.opcodes()?;
         Ok(Features {
             child_wait: opcodes.supports(sys::IORING_OP_WAITID),
@@ -1249,9 +1265,9 @@ impl Ring {
             zero_copy_send: opcodes.supports(sys::IORING_OP_SEND_ZC)
                 && opcodes.supports(sys::IORING_OP_SENDMSG_ZC)
                 && self.probe_send_zc(wake)?,
-            pipe_nowait: probe_pipe_nowait(),
-            absolute_timer: self.register_clock(crate::time::Suspend::Pauses),
-            nvme_commands: self.entries == Entries::Wide,
+            pipe_nowait: probe_pipe_nowait()?,
+            absolute_timer: false,
+            nvme_commands: false,
         })
     }
 
@@ -1562,14 +1578,11 @@ unsafe fn register(fd: RawFd, opcode: u32, arg: *mut c_void, nr_args: u32) -> io
 /// Whether a read of an empty pipe with `RWF_NOWAIT` ends at once with `EAGAIN`: the pipe has
 /// `FMODE_NOWAIT`, so the ring waits on a pipe that blocks with a poll of its own. An earlier
 /// kernel, such as Linux 6.1, refuses the flag with `EOPNOTSUPP`, and its ring reads such a pipe on
-/// a kernel worker thread (`io-wq`). A pipe that cannot open gives `false`: the driver then waits
-/// for readiness first, which is right on each kernel.
+/// a kernel worker thread (`io-wq`).
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the call writes at most the one byte that the region names")]
-fn probe_pipe_nowait() -> bool {
-    let Ok((read, _write)) = io::pipe() else {
-        return false;
-    };
+fn probe_pipe_nowait() -> io::Result<bool> {
+    let (read, _write) = io::pipe()?;
     let mut byte = 0_u8;
     let region = Region {
         iov_base: (&raw mut byte).cast(),
@@ -1587,5 +1600,5 @@ fn probe_pipe_nowait() -> bool {
             sys::RWF_NOWAIT,
         )
     };
-    read < 0 && io::Error::last_os_error().raw_os_error() == Some(sys::EAGAIN)
+    Ok(read < 0 && io::Error::last_os_error().raw_os_error() == Some(sys::EAGAIN))
 }

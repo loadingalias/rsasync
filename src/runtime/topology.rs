@@ -12,14 +12,14 @@ use core::alloc::AllocError;
 
 use super::placement::CpuSet;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use super::placement::MAX_CPUS;
+use super::placement::{MAX_CPUS, Placement};
 use crate::memory::push;
 
 #[cfg(linux_kernel)]
 mod linux;
 
 #[cfg(linux_kernel)]
-pub(super) use linux::{discover, memory};
+pub(super) use linux::{discover, limits};
 
 /// The CPU limit of the cgroup of the process (`cpu.max` of cgroup v2), the smallest on its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,16 +33,17 @@ pub enum Quota {
     Unknown,
 }
 
-/// The memory that this process can use, in bytes. macOS and Windows give none of it.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Memory {
-    /// The physical memory.
+/// What this process can use. macOS and Windows give none of it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// The physical memory, in bytes.
     pub(super) machine: Option<u64>,
-    /// The smallest memory limit of the control groups of the process.
+    /// The smallest memory limit of the control groups of the process, below the physical memory.
     pub(super) group: Option<u64>,
+    pub(super) quota: Quota,
 }
 
-/// The facts of the host that a start read.
+/// The facts of a host, from [`Host::read`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
     pub(super) online: Option<CpuSet>,
@@ -59,6 +60,16 @@ pub struct Host {
 }
 
 impl Host {
+    /// Reads each fact of this host, for example to select a [`Placement`](super::Placement). A start
+    /// reads only the facts that its placement uses.
+    ///
+    /// # Errors
+    ///
+    /// `AllocError` when the allocator refuses the memory of the facts.
+    pub fn read() -> Result<Self, AllocError> {
+        discover(None, limits()?.quota)
+    }
+
     /// The CPUs that are online, or `None` if the host did not say.
     #[must_use]
     pub const fn online(&self) -> Option<&CpuSet> {
@@ -214,11 +225,15 @@ fn labelled(labels: &[Option<u32>], label: u32) -> CpuSet {
     set
 }
 
-/// The runtime does not read the memory of the host.
+/// The runtime reads no limit of the process.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[expect(clippy::unnecessary_wraps, reason = "the reader of Linux allocates")]
-pub(super) fn memory() -> Result<Memory, AllocError> {
-    Ok(Memory::default())
+pub(super) const fn limits() -> Result<Limits, AllocError> {
+    Ok(Limits {
+        machine: None,
+        group: None,
+        quota: Quota::Unknown,
+    })
 }
 
 /// Reads the facts of this host: the online CPUs, which `std` counts (`sysctl` on macOS, and the
@@ -228,7 +243,7 @@ pub(super) fn memory() -> Result<Memory, AllocError> {
     clippy::unnecessary_wraps,
     reason = "the discovery of Linux allocates its facts, and the start refuses at its `AllocError`"
 )]
-pub(super) fn discover() -> Result<Host, AllocError> {
+pub(super) fn discover(_placement: Option<&Placement>, quota: Quota) -> Result<Host, AllocError> {
     let online = std::thread::available_parallelism().ok().map(|count| {
         let mut set = CpuSet::new();
         for cpu in 0..u32::try_from(count.get()).unwrap_or(MAX_CPUS).min(MAX_CPUS) {
@@ -243,7 +258,7 @@ pub(super) fn discover() -> Result<Host, AllocError> {
         core: Box::default(),
         domain: Box::default(),
         node: Box::default(),
-        quota: Quota::Unknown,
+        quota,
         network_interrupts: None,
     })
 }

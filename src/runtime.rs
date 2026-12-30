@@ -3,10 +3,10 @@
 //! ([`spawn_movable`](crate::task::spawn_movable)), and [`Runtime::block_on`], which makes the
 //! calling thread a local owner for the call.
 //!
-//! [`Builder::build`] validates the plan, places the workers, and starts them one at a time. Each
+//! [`Builder::build`] validates the plan, places the workers, and starts them at the same time. Each
 //! worker binds its thread, then makes its driver, its tables, and its timers on that thread, so
 //! their memory is local to its node, and then reports that it is ready. The runtime is ready only
-//! after each worker is. A failure at worker k stops and joins each worker before it, and the
+//! after each worker is. A failure of one worker stops and joins each other one, and the
 //! [`StartError`] gives the cause and the cleanup outcome of each worker that started. No thread
 //! of a failed start remains, and a failed start leaves nothing to reuse.
 //!
@@ -47,7 +47,7 @@
 //! asked for, what the plan resolved, and what its thread applied. The default, `Domain`, binds each
 //! worker to the CPUs that share one last-level cache and leaves the core to the kernel. On a host
 //! with one such domain, it binds nothing. `Dedicated` pins each worker to one CPU, for a host or
-//! a CPU set that the process owns. [`Startup::host`] gives the facts of the host, and
+//! a CPU set that the process owns. [`Host::read`] gives the facts of the host, and
 //! [`Host::shows_dedication`] says when they show such a set.
 //!
 //! # Random values
@@ -105,7 +105,7 @@ use crate::task::Pool;
 use crate::task::{self, Drain, Ended, JoinHandle, RingOwner, Route, SpawnRefused};
 use crate::time::Suspend;
 use crate::timer;
-use topology::Memory;
+use topology::Limits;
 use worker::Role;
 
 /// The task slots of each owner that [`Builder::task_slots`] did not change: one for each resource of
@@ -145,12 +145,12 @@ pub const MAX_WORKERS: u32 = placement::MAX_CPUS;
 /// charges: the heap of the application, the buffers of the kernel and the touched stacks.
 #[must_use]
 pub fn memory_limit() -> Option<u64> {
-    topology::memory().ok().and_then(limit)
+    topology::limits().ok().and_then(memory)
 }
 
 /// The smaller of the memory of the machine and the limit of the group.
-fn limit(memory: Memory) -> Option<u64> {
-    memory.group.or(memory.machine)
+fn memory(limits: Limits) -> Option<u64> {
+    limits.group.or(limits.machine)
 }
 
 /// The settings of a runtime, from [`Runtime::builder`].
@@ -451,11 +451,11 @@ impl Builder {
         Self { grace, ..self }
     }
 
-    /// Validates the plan, places the workers, and starts them one at a time. The runtime is
+    /// Validates the plan, places the workers, and starts them at the same time. The runtime is
     /// ready after each worker made its driver and its tables and applied its placement.
     ///
-    /// The plan reads the topology of the host from `/sys` and the CPU set of the process, and the
-    /// seed of the generator from the operating system, unless [`Builder::seed`] gives one.
+    /// The plan reads the CPU set of the process and the facts of the host that its placement uses,
+    /// and the seed of the generator from the operating system, unless [`Builder::seed`] gives one.
     ///
     /// # Errors
     ///
@@ -484,21 +484,21 @@ impl Builder {
             self.task_slots = self.task_slots.max(slots.min(task::MAX_SLOTS));
             self.timers.0 = self.timers.0.max(NonZeroU32::new(slots).unwrap_or(NonZeroU32::MIN));
         }
-        let memory = topology::memory().map_err(|_| fail(Cause::Allocation))?;
+        let limits = topology::limits().map_err(|_| fail(Cause::Allocation))?;
         let budget = match self.budget {
             Some(budget) => budget,
             None => {
-                let half = memory.machine.map_or(DEFAULT_BUDGET, |machine| machine / 2);
+                let half = limits.machine.map_or(DEFAULT_BUDGET, |machine| machine / 2);
                 Budget::try_new(
-                    NonZeroU64::new(memory.group.map_or(half, |limit| limit / 4)).unwrap_or(NonZeroU64::MIN),
+                    NonZeroU64::new(limits.group.map_or(half, |limit| limit / 4)).unwrap_or(NonZeroU64::MIN),
                 )
                 .map_err(|_| fail(Cause::Allocation))?
             }
         };
         let bound = budget.bound();
         let sockets = self.socket_memory.map(NonZeroU64::get);
-        let sockets = sockets.or_else(|| memory.group.map(|limit| limit.saturating_sub(bound).min(limit / 4)));
-        if let Some(memory) = limit(memory)
+        let sockets = sockets.or_else(|| limits.group.map(|limit| limit.saturating_sub(bound).min(limit / 4)));
+        if let Some(memory) = memory(limits)
             && bound.saturating_add(sockets.unwrap_or(0)) > memory
         {
             return Err(fail(Cause::Plan(PlanError::BudgetAboveMemory {
@@ -541,7 +541,12 @@ impl Builder {
                 .map(|thread| thread.cpu),
             _ => None,
         };
-        let mut host = topology::discover().map_err(|_| fail(Cause::Allocation))?;
+        let placement = if workers == 0 {
+            &Placement::Unpinned
+        } else {
+            &self.placement
+        };
+        let mut host = topology::discover(Some(placement), limits.quota).map_err(|_| fail(Cause::Allocation))?;
         // The compute threads run their jobs on the CPUs of the workers.
         let compute_threads = self.compute.map_or(0, blocking::Config::thread_count);
         let threads = workers
@@ -553,7 +558,7 @@ impl Builder {
         if let (Some(allowed), Some(cpu)) = (&mut host.allowed, polled) {
             allowed.remove(cpu);
         }
-        let plans = placement::resolve(&self.placement, self.selection, workers, &host).map_err(fail)?;
+        let plans = placement::resolve(placement, self.selection, workers, &host).map_err(fail)?;
         host.allowed = allowed;
         let shared = placement::shared(&plans, &host, compute_threads, polled).map_err(|_| fail(Cause::Allocation))?;
         let generator = match self.generator {
@@ -626,7 +631,7 @@ impl Builder {
             Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool, clock).map_err(fail)?),
             _ => None,
         };
-        for ((index, plan), shared) in (0_u32..).zip(plans).zip(shared) {
+        let refused = (0..).zip(plans).zip(shared).try_for_each(|((index, plan), shared)| {
             let start = worker::Start {
                 index,
                 plan,
@@ -642,24 +647,28 @@ impl Builder {
                 tickets: tickets.clone(),
                 shared,
             };
-            if let Err((cause, failed)) = started.start(start, self.local_workers, Arc::clone(&lifecycle)) {
-                lifecycle.close(Drain::Now);
-                let mut cleanup = started.stop();
-                cleanup.extend(failed);
-                // No thread of the start remains, also no thread of a service. The return drops the
-                // monitor, which joins its thread.
-                for service in [compute, service].into_iter().flatten() {
-                    let _teardown = service.teardown();
-                }
-                return Err(StartError { cause, cleanup });
+            started.spawn(start, self.local_workers, Arc::clone(&lifecycle))
+        });
+        // The worker that the system did not start comes after each one that it started.
+        if let Err(cause) = started.wait(self.local_workers).and(refused) {
+            lifecycle.close(Drain::Now);
+            let cleanup = started.stop();
+            // No thread of the start remains, also no thread of a service. The return drops the
+            // monitor, which joins its thread.
+            for service in [compute, service].into_iter().flatten() {
+                let _teardown = service.teardown();
             }
+            return Err(StartError { cause, cleanup });
         }
         let Started {
-            workers,
+            threads,
+            wakes,
+            mut workers,
             routes,
             reports,
             ..
         } = started;
+        workers.extend((threads.into_iter().zip(wakes)).map(|((thread, _), wake)| Worker { thread, wake, mark: 0 }));
         assert!(lifecycle.routes.set(routes.into_boxed_slice()).is_ok());
         hook!(emit(crate::hook::Event::Started));
         Ok(Runtime {
@@ -678,7 +687,6 @@ impl Builder {
             calls: Cell::new(0),
             resting: Cell::new(None),
             report: Startup {
-                host,
                 workers: reports.into_boxed_slice(),
                 connections: most,
                 compute_threads,
@@ -809,8 +817,11 @@ struct Worker {
     mark: u64,
 }
 
-/// Startup reserves room for the cleanup report before it creates any thread.
+/// The workers of a start, by index. Startup reserves each table before it creates any thread.
 struct Started {
+    /// Each thread, and the way of its ready report.
+    threads: Vec<(Thread<io::Result<Ended>>, channel::oneshot::Receiver<worker::Ready>)>,
+    wakes: Vec<WakeHandle>,
     workers: Vec<Worker>,
     routes: Vec<Route>,
     reports: Vec<WorkerReport>,
@@ -820,6 +831,8 @@ struct Started {
 impl Started {
     fn new(workers: usize, locals: usize) -> Result<Self, core::alloc::AllocError> {
         Ok(Self {
+            threads: room(workers)?,
+            wakes: room(workers)?,
             workers: room(workers)?,
             routes: room(locals)?,
             reports: room(workers)?,
@@ -827,57 +840,49 @@ impl Started {
         })
     }
 
-    /// Starts the worker of `start`, and waits until it is ready. A failure gives the cause and,
-    /// if its thread started, its cleanup outcome.
-    fn start(
-        &mut self,
-        start: worker::Start,
-        locals: u32,
-        lifecycle: Arc<Lifecycle>,
-    ) -> Result<(), (Cause, Option<Cleanup>)> {
+    /// Starts the thread of the worker of `start`.
+    fn spawn(&mut self, start: worker::Start, locals: u32, lifecycle: Arc<Lifecycle>) -> Result<(), Cause> {
         let index = start.index;
-        let failed = |error| (Cause::Worker { index, error }, None);
-        let budget = &start.budget;
+        let failed = |error| Cause::Worker { index, error };
         let (role, name) = match index.checked_sub(locals) {
             #[cfg(feature = "movable")]
             Some(lane) => (Role::Movable(lane), alloc::format!("rsasync-movable-{lane}")),
             _ => (Role::Local, alloc::format!("rsasync-local-{index}")),
         };
-        let (ready, mut ready_wait) =
-            channel::oneshot::channel(budget).map_err(|refused| failed(WorkerError::Channel(refused)))?;
+        let (ready, report) =
+            channel::oneshot::channel(&start.budget).map_err(|refused| failed(WorkerError::Channel(refused)))?;
         let builder = thread::Builder::new().name(name);
         let thread = sync::spawn(builder, move || worker::run(start, lifecycle, role, ready))
             .map_err(|error| failed(WorkerError::Thread(error)))?;
-        match ready_wait.recv_blocking() {
-            Ok(Ok((report, route, wake))) => {
-                self.workers.push(Worker { thread, wake, mark: 0 });
-                if index < locals {
-                    self.routes.push(route);
-                }
-                self.reports.push(report);
-                Ok(())
-            }
-            Ok(Err(error)) => Err((Cause::Worker { index, error }, Some(join(index, thread)))),
-            // The thread ended with no report: it panicked.
-            Err(channel::Closed) => Err((
-                Cause::Worker {
-                    index,
-                    error: WorkerError::Ended,
-                },
-                Some(join(index, thread)),
-            )),
-        }
+        self.threads.push((thread, report));
+        Ok(())
     }
 
-    /// Stops each worker that started, and joins it. Gives the outcome of each, with room for the
-    /// outcome of the worker that failed.
-    fn stop(&mut self) -> Vec<Cleanup> {
-        stop(&self.routes);
-        let mut cleanup = core::mem::take(&mut self.cleanup);
-        for (index, worker) in (0..).zip(self.workers.drain(..)) {
-            cleanup.push(join(index, worker.thread));
+    /// Waits until each thread is ready or ended. Gives the first failure by index.
+    fn wait(&mut self, locals: u32) -> Result<(), Cause> {
+        let mut result = Ok(());
+        for (index, (_, report)) in (0..).zip(&mut self.threads) {
+            // A thread that ends with no report panicked.
+            match report.recv_blocking().unwrap_or(Err(WorkerError::Ended)) {
+                Ok((report, route, wake)) => {
+                    self.wakes.push(wake);
+                    self.reports.push(report);
+                    if index < locals {
+                        self.routes.push(route);
+                    }
+                }
+                Err(error) => result = result.and(Err(Cause::Worker { index, error })),
+            }
         }
-        cleanup
+        result
+    }
+
+    /// Stops each worker that is ready, and joins each thread. Gives the outcome of each.
+    fn stop(mut self) -> Vec<Cleanup> {
+        stop(&self.routes);
+        self.cleanup
+            .extend((0..).zip(self.threads).map(|(index, (thread, _))| join(index, thread)));
+        self.cleanup
     }
 }
 
@@ -996,7 +1001,7 @@ impl Runtime {
         &self.budget
     }
 
-    /// What the start found and applied: the host, and the placement and the driver of each worker.
+    /// What the start found and applied: the placement and the driver of each worker.
     #[must_use]
     pub const fn report(&self) -> &Startup {
         &self.report
@@ -1355,7 +1360,6 @@ impl core::error::Error for HandleError {}
 /// What a start found and applied.
 #[derive(Debug)]
 pub struct Startup {
-    host: Host,
     workers: Box<[WorkerReport]>,
     connections: u64,
     compute_threads: u32,
@@ -1365,12 +1369,6 @@ pub struct Startup {
 }
 
 impl Startup {
-    /// The facts of the host that the plan used.
-    #[must_use]
-    pub const fn host(&self) -> &Host {
-        &self.host
-    }
-
     /// The report of each worker, by index.
     #[must_use]
     pub const fn workers(&self) -> &[WorkerReport] {

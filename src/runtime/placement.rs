@@ -71,10 +71,12 @@ impl CpuSet {
 
     /// The CPUs of the set, in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..).zip(self.words).flat_map(|(index, word)| {
-            (0..64_u32)
-                .filter(move |bit| word & (1 << bit) != 0)
-                .map(move |bit| index * 64 + bit)
+        (0..).zip(self.words).flat_map(|(index, mut word)| {
+            core::iter::from_fn(move || {
+                let bit = word.lowest_one()?;
+                word &= word - 1;
+                Some(index * 64 + bit)
+            })
         })
     }
 
@@ -92,20 +94,23 @@ impl CpuSet {
 
     /// The CPUs of both sets.
     fn and(&self, other: &Self) -> Self {
-        let mut words = self.words;
-        for (word, other) in words.iter_mut().zip(other.words) {
-            *word &= other;
-        }
-        Self { words }
+        self.with(other, |word, other| word & other)
+    }
+
+    /// The CPUs of one of the sets.
+    fn or(&self, other: &Self) -> Self {
+        self.with(other, |word, other| word | other)
     }
 
     /// The CPUs of this set that `other` does not have.
     fn without(&self, other: &Self) -> Self {
-        let mut words = self.words;
-        for (word, other) in words.iter_mut().zip(other.words) {
-            *word &= !other;
+        self.with(other, |word, other| word & !other)
+    }
+
+    fn with(&self, other: &Self, each: fn(u64, u64) -> u64) -> Self {
+        Self {
+            words: core::array::from_fn(|index| each(self.words[index], other.words[index])),
         }
-        Self { words }
     }
 }
 
@@ -456,30 +461,22 @@ pub(super) fn shared(
     polled: Option<u32>,
 ) -> Result<Vec<CpuSet>, AllocError> {
     let all = host.allowed.clone().unwrap_or_default();
-    let runs_on = |plan: &Placed| plan.target.as_ref().unwrap_or(&all).clone();
-    let mut workers = filled(MAX_CPUS as usize, || 0_u32)?;
-    for cpu in all.iter() {
-        if let Some(count) = workers.get_mut(cpu as usize) {
-            *count = unpinned.saturating_add(u32::from(polled == Some(cpu)));
-        }
+    let runs_on = |index: usize| plans[index].target.as_ref().unwrap_or(&all);
+    // The CPUs of a thread, and the CPUs of two or more.
+    let [mut one, mut two] = [CpuSet::new(), CpuSet::new()];
+    let mut add = |cpus: &CpuSet| {
+        two = two.or(&one.and(cpus));
+        one = one.or(cpus);
+    };
+    for _ in 0..unpinned.min(2) {
+        add(&all);
     }
-    for plan in plans {
-        for cpu in runs_on(plan).iter() {
-            if let Some(count) = workers.get_mut(cpu as usize) {
-                *count = count.saturating_add(1);
-            }
-        }
-    }
+    let mut poller = CpuSet::new();
+    polled.map(|cpu| poller.insert(cpu));
+    add(&poller);
+    (0..plans.len()).for_each(|index| add(runs_on(index)));
     let mut shared = room(plans.len())?;
-    shared.extend(plans.iter().map(|plan| {
-        let mut cpus = CpuSet::new();
-        for cpu in runs_on(plan).iter() {
-            if workers.get(cpu as usize).is_some_and(|count| *count > 1) {
-                cpus.insert(cpu);
-            }
-        }
-        cpus
-    }));
+    shared.extend((0..plans.len()).map(|index| runs_on(index).and(&two)));
     Ok(shared)
 }
 

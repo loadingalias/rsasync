@@ -88,9 +88,9 @@ The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Ra
 
 `build()` does these steps, in this order:
 
-1. It validates the settings, and it reads the facts of the host: the CPU set of the process,
-   `/sys/devices/system`, and the CPU and memory limits of the cgroup. It raises the soft limit of open files
-   for its resource slots.
+1. It validates the settings, and it reads the CPU and memory limits of the cgroup, the CPU set of the process,
+   and the [facts of the host](#read-the-facts-of-the-host) that the placement uses. It raises the soft limit of
+   open files for its resource slots.
 2. It resolves the placement of each worker. A strict placement that falls back refuses here.
 3. It reads the seed from the kernel with `getrandom(2)`, unless `seed` or `generator` gives one.
 4. It makes the blocking service, unless `blocking(None)` turns it off, and starts the threads of
@@ -99,32 +99,26 @@ The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Ra
 5. With movable workers, it makes the movable pool. With two or more, it also starts the thread of
    the [pool monitor](#the-pool-monitor). A failure gives `Cause::Pool` or `Cause::Monitor`, and no
    worker starts.
-6. It starts the workers one at a time. Each worker binds its thread, makes its driver, its task
-   tables, and its timers on that thread, and then reports that it is ready. The next worker
-   starts only after that report.
-
-The runtime is ready only after each worker is ready. A failure at a worker stops the start there:
-no later worker starts.
+6. It starts the workers at the same time, and it waits until each one is ready. Each worker binds its
+   thread, then makes its driver, its task tables, and its timers on that thread.
 
 ## A failed start
 
-A failure at worker k stops and joins each worker before it, and joins worker k too. Then
-`build()` gives a `StartError`. No thread of the failed start remains, and nothing of it can be
-used again.
+When a worker fails, the start stops and joins each worker. Then `build()` gives a `StartError`. No
+thread of the failed start remains, and nothing of it can be used again.
 
-- `cause()` gives the failure that ended the start.
-- `cleanup()` gives one `Cleanup` for each worker whose thread started, the failed one too. Each
+- `cause()` gives the failure that ended the start. If more than one worker fails, it gives the
+  failure of the lowest index.
+- `cleanup()` gives one `Cleanup` for each worker whose thread started, a failed one too. Each
   has its `worker()` and its `outcome()`.
 
-For example, a process whose hard descriptor limit (`ulimit -H -n`) leaves worker 2 of 4 too few
-descriptors for its driver gets this report. The tests of the runtime check this case on Linux and
-macOS:
+For example, the hard descriptor limit (`ulimit -H -n`) of a process leaves room for the drivers of two of
+its four workers. The tests of the runtime check this case on Linux and macOS:
 
 | Part | Value |
 | --- | --- |
-| `cause()` | `Cause::Worker { index: 2, error: WorkerError::Driver(_) }`, with the `io::Error` of `EMFILE` as its source |
-| `cleanup()` | Worker 0: `Outcome::Joined`. Worker 1: `Outcome::Joined`. Worker 2: `Outcome::Joined` |
-| Worker 3 | Did not start |
+| `cause()` | `Cause::Worker { index, error: WorkerError::Driver(_) }`, with the `io::Error` of `EMFILE` as its source. Any worker can get too few descriptors |
+| `cleanup()` | `Outcome::Joined` for each of the four workers |
 
 ```rust
 use rsasync::runtime::{Cause, Outcome, Runtime};
@@ -417,8 +411,7 @@ interrupt CPU first, then the other CPUs that are not interrupt CPUs, and then t
 For example, a host has two cores, and the interrupts fire on both CPUs of core 0. Two workers then
 get one CPU of each core, and the worker on core 0 gets an interrupt CPU. To keep each worker off
 the interrupt CPUs, start at most as many workers as the cores with no interrupt CPU, or name the
-CPUs in `Exact`. The [placement report](#read-the-placement-report) gives the cores and the
-interrupt CPUs of the host.
+CPUs in `Exact`. [`Host::read`](#read-the-facts-of-the-host) gives the cores and the interrupt CPUs.
 
 The plan reads the interrupt CPUs one time, at the start: the effective affinity
 (`/proc/irq/<n>/effective_affinity_list`) of each interrupt of the PCI device of each interface in
@@ -554,9 +547,11 @@ Each set of CPUs is a `CpuSet`: `iter()` gives its CPU numbers, and `contains(cp
 `node()` gives the NUMA node of the CPUs of the binding, if they share one. Each worker makes its
 tables and its driver after its binding, so their memory is on that node.
 
-`runtime.report().host()` gives the facts that the plan used: `online()`, `allowed()`,
-`isolated()`, `cores()`, `domains()`, `nodes()`, `quota()`, and `network_interrupts()`, the CPUs
-where an interrupt of a network device fires. `quota()` is `Quota::Millis(n)` when the cgroup limits the
+### Read the facts of the host
+
+`Host::read()` gives the facts for the choice of a placement: `online()`, `allowed()`, `isolated()`,
+`cores()`, `domains()`, `nodes()`, `quota()`, and `network_interrupts()`, the CPUs where an
+interrupt of a network device fires. `quota()` is `Quota::Millis(n)` when the cgroup limits the
 process to `n` thousandths of a CPU, and `Quota::None` when it sets no limit. A fact that the host did not
 give is `None`, or `Quota::Unknown`, which is not the same as no limit. More CPUs than cores means SMT.
 `host.shows_dedication()` is true when the operator gave the process fewer CPUs than are online and

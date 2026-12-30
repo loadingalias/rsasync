@@ -12,9 +12,9 @@ use core::ffi::CStr;
 use core::fmt;
 use std::io::{self, Read as _, Write as _};
 
-use super::super::placement::{CpuSet, MAX_CPUS};
+use super::super::placement::{CpuSet, MAX_CPUS, Placement};
 use super::super::sys;
-use super::{Host, Memory, Quota};
+use super::{Host, Limits, Quota, distinct};
 use crate::memory::items;
 
 /// The most bytes of one file of `/sys` or `/proc` that the discovery reads. A list of 4096 CPUs
@@ -38,52 +38,59 @@ const INTERFACES: u32 = 4096;
 /// one PCI function.
 const VECTORS: u32 = 2048;
 
-/// Reads the facts of this host, or `AllocError` when the allocator refuses their memory.
-pub(in crate::runtime) fn discover() -> Result<Host, AllocError> {
+/// Reads the facts of this host that a plan with `placement` uses, or each fact with no placement. Gives
+/// `AllocError` when the allocator refuses their memory.
+pub(in crate::runtime) fn discover(placement: Option<&Placement>, quota: Quota) -> Result<Host, AllocError> {
     let mut buffer = Vec::new();
     let allowed = sys::affinity().ok();
-    let online = read(&mut buffer, "/sys/devices/system/cpu/online")?.and_then(cpu_list);
-    let isolated = read(&mut buffer, "/sys/devices/system/cpu/isolated")?.and_then(cpu_list);
-    let size = allowed
-        .as_ref()
-        .and_then(|allowed| allowed.iter().last())
-        .map_or(0, |last| last + 1);
-    let mut core = items(size, |_| None)?;
-    let mut domain = items(size, |_| None)?;
-    let mut node = items(size, |_| None)?;
-    if let Some(allowed) = &allowed {
-        for cpu in allowed.iter() {
-            if core[cpu as usize].is_none() {
-                let path = format_args!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-                label(&mut core, read_at(&mut buffer, path)?.and_then(cpu_list));
-            }
+    let cpus = allowed.clone().unwrap_or_default();
+    let size = cpus.iter().last().map_or(0, |last| last + 1);
+    let unknown = || items(size, |_| None);
+    let (mut core, mut domain, mut node) = (unknown()?, unknown()?, unknown()?);
+    if !matches!(placement, Some(Placement::Unpinned)) {
+        for cpu in cpus.iter() {
             if domain[cpu as usize].is_none() {
                 label(&mut domain, last_level_cache(&mut buffer, cpu)?);
             }
         }
-        if let Some(nodes) = read(&mut buffer, "/sys/devices/system/node/online")?.and_then(cpu_list) {
-            for id in nodes.iter() {
+        // `Domain` binds nothing on a host with one domain.
+        if !matches!(placement, Some(Placement::Domain)) || distinct(&cpus, &domain) != Some(1) {
+            for cpu in cpus.iter() {
+                if core[cpu as usize].is_none() {
+                    let path = format_args!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+                    label(&mut core, read_at(&mut buffer, path)?.and_then(cpu_list));
+                }
+            }
+            let nodes = read(&mut buffer, "/sys/devices/system/node/online")?.and_then(cpu_list);
+            for id in nodes.unwrap_or_default().iter() {
                 let path = format_args!("/sys/devices/system/node/node{id}/cpulist");
-                if let Some(cpus) = read_at(&mut buffer, path)?.and_then(cpu_list) {
-                    for cpu in cpus.iter() {
-                        if let Some(entry) = node.get_mut(cpu as usize) {
-                            *entry = Some(id);
-                        }
+                let cpus = read_at(&mut buffer, path)?.and_then(cpu_list);
+                for cpu in cpus.unwrap_or_default().iter() {
+                    if let Some(entry) = node.get_mut(cpu as usize) {
+                        *entry = Some(id);
                     }
                 }
             }
         }
     }
-    Ok(Host {
-        online,
+    let mut host = Host {
+        online: None,
         allowed,
-        isolated,
+        isolated: None,
         core,
         domain,
         node,
-        quota: quota(&mut buffer)?,
-        network_interrupts: network_interrupts(&mut buffer)?,
-    })
+        quota,
+        network_interrupts: None,
+    };
+    if matches!(placement, None | Some(Placement::Dedicated)) {
+        host.network_interrupts = network_interrupts(&mut buffer)?;
+    }
+    if placement.is_none() {
+        host.online = read(&mut buffer, "/sys/devices/system/cpu/online")?.and_then(cpu_list);
+        host.isolated = read(&mut buffer, "/sys/devices/system/cpu/isolated")?.and_then(cpu_list);
+    }
+    Ok(host)
 }
 
 /// Gives each CPU of `set` the first CPU of `set` as its label.
@@ -101,27 +108,17 @@ fn label(labels: &mut [Option<u32>], set: Option<CpuSet>) {
     }
 }
 
-/// The CPUs that share the cache of the highest level of `cpu`, other than an instruction cache.
+/// The CPUs that share the last cache of `cpu`: the kernel gives the caches from the first level to the last.
 fn last_level_cache(buffer: &mut Vec<u8>, cpu: u32) -> Result<Option<CpuSet>, AllocError> {
-    let mut highest: Option<(u32, u32)> = None;
+    let mut last = None;
     for index in 0..CACHE_INDEXES {
-        let path = format_args!("/sys/devices/system/cpu/cpu{cpu}/cache/index{index}/level");
-        let Some(level) = read_at(buffer, path)?.and_then(|text| text.parse::<u32>().ok()) else {
+        let path = format_args!("/sys/devices/system/cpu/cpu{cpu}/cache/index{index}/shared_cpu_list");
+        let Some(list) = read_at(buffer, path)? else {
             break;
         };
-        let path = format_args!("/sys/devices/system/cpu/cpu{cpu}/cache/index{index}/type");
-        if read_at(buffer, path)?.is_some_and(|kind| kind == "Instruction") {
-            continue;
-        }
-        if highest.is_none_or(|(top, _)| level > top) {
-            highest = Some((level, index));
-        }
+        last = cpu_list(list);
     }
-    let Some((_, index)) = highest else {
-        return Ok(None);
-    };
-    let path = format_args!("/sys/devices/system/cpu/cpu{cpu}/cache/index{index}/shared_cpu_list");
-    Ok(read_at(buffer, path)?.and_then(cpu_list))
+    Ok(last)
 }
 
 /// The CPUs of each interrupt of a network device, or `None` if no interrupt gave its CPUs, or a list
@@ -166,68 +163,52 @@ fn fires(buffer: &mut Vec<u8>, irq: u32, cpus: &mut Option<CpuSet>) -> Result<()
     Ok(())
 }
 
-/// The smallest CPU limit on the cgroup v2 path of the process.
-fn quota(buffer: &mut Vec<u8>) -> Result<Quota, AllocError> {
-    let mut quota = Quota::Unknown;
-    limits(buffer, &["/cpu.max"], |limit| {
-        let mut fields = limit.split_whitespace().map(str::parse::<u64>);
-        let millis = match (fields.next(), fields.next()) {
-            (Some(Ok(max)), Some(Ok(period))) => max.checked_mul(1000).and_then(|max| max.checked_div(period)),
-            _ => None,
-        };
-        quota = match (quota, millis) {
-            (Quota::Millis(smallest), Some(millis)) => Quota::Millis(smallest.min(millis)),
-            (_, Some(millis)) => Quota::Millis(millis),
-            (Quota::Unknown, None) => Quota::None,
-            (quota, None) => quota,
-        };
-    })?;
-    Ok(quota)
-}
-
-/// The physical memory, and the smallest `memory.max` or `memory.high` on the cgroup v2 path of the
-/// process, when it is below the physical memory.
-pub(in crate::runtime) fn memory() -> Result<Memory, AllocError> {
+/// The physical memory, and the smallest `memory.max` or `memory.high` and the smallest `cpu.max` on the
+/// cgroup v2 path of the process.
+pub(in crate::runtime) fn limits() -> Result<Limits, AllocError> {
+    const ROOT: &str = "/sys/fs/cgroup";
+    const FILES: [&str; 3] = ["/memory.max", "/memory.high", "/cpu.max"];
     let mut buffer = Vec::new();
     // The first line is `MemTotal:`, in KiB.
     let machine = read(&mut buffer, "/proc/meminfo")?
         .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024));
-    let mut group: Option<u64> = None;
-    // A level with no limit has the text `max`.
-    limits(&mut buffer, &["/memory.max", "/memory.high"], |limit| {
-        group = group.into_iter().chain(limit.parse().ok()).min();
-    })?;
-    Ok(Memory {
+    let mut limits = Limits {
         machine,
-        group: group.filter(|group| machine.is_none_or(|machine| *group < machine)),
-    })
-}
-
-/// Gives `each` the text of each of `files` at each level of the cgroup v2 path of the process that
-/// has it.
-fn limits(buffer: &mut Vec<u8>, files: &[&str], mut each: impl FnMut(&str)) -> Result<(), AllocError> {
-    const ROOT: &str = "/sys/fs/cgroup";
-    let Some(group) =
-        read(buffer, "/proc/self/cgroup")?.and_then(|groups| groups.lines().find_map(|line| line.strip_prefix("0::")))
-    else {
-        return Ok(());
+        group: None,
+        quota: Quota::Unknown,
     };
-    let group = group.trim_end_matches('/');
+    let groups = read(&mut buffer, "/proc/self/cgroup")?;
+    let Some(group) = groups.and_then(|groups| groups.lines().find_map(|line| line.strip_prefix("0::"))) else {
+        return Ok(limits);
+    };
     // The directory only gets shorter, so the room for its longest path holds each path.
     let mut directory = String::new();
     directory
-        .try_reserve_exact(ROOT.len() + group.len() + files.iter().map(|file| file.len()).sum::<usize>())
+        .try_reserve_exact(ROOT.len() + group.len() + FILES[1].len())
         .map_err(|_| AllocError)?;
     directory.push_str(ROOT);
-    directory.push_str(group);
+    directory.push_str(group.trim_end_matches('/'));
     for _ in 0..CGROUP_DEPTH {
         let len = directory.len();
-        for file in files {
+        for file in FILES {
             directory.push_str(file);
-            if let Some(limit) = read(buffer, &directory)? {
-                each(limit);
-            }
+            let text = read(&mut buffer, &directory)?;
             directory.truncate(len);
+            // A level with no limit has the text `max`. The period of a CPU limit comes after it.
+            match text.map(|text| text.split_once(' ').ok_or(text)) {
+                None => {}
+                Some(Err(limit)) => limits.group = limits.group.into_iter().chain(limit.parse().ok()).min(),
+                Some(Ok((limit, period))) => {
+                    let [limit, period] = [limit, period].map(|field| field.parse::<u64>().ok());
+                    let millis = limit.and_then(|limit| limit.checked_mul(1000)?.checked_div(period?));
+                    limits.quota = match (limits.quota, millis) {
+                        (Quota::Millis(smallest), Some(millis)) => Quota::Millis(smallest.min(millis)),
+                        (_, Some(millis)) => Quota::Millis(millis),
+                        (Quota::Unknown, None) => Quota::None,
+                        (quota, None) => quota,
+                    };
+                }
+            }
         }
         if directory == ROOT {
             break;
@@ -237,7 +218,8 @@ fn limits(buffer: &mut Vec<u8>, files: &[&str], mut each: impl FnMut(&str)) -> R
             None => break,
         }
     }
-    Ok(())
+    limits.group = (limits.group).filter(|group| machine.is_none_or(|machine| *group < machine));
+    Ok(limits)
 }
 
 /// The trimmed text of the file at `path`, or `None` if it is missing, larger than `READ_LIMIT`,

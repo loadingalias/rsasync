@@ -279,26 +279,25 @@ fn a_lazy_driver_that_does_not_start_fails_block_on_and_each_live_task() {
 }
 
 /// A worker that the descriptor limit leaves no room for its driver fails the start. The start
-/// stops and joins each worker before it, reports the cleanup of each one, and leaves no thread,
-/// including the pool monitor. In a mixed build the first movable worker fails.
+/// stops and joins each worker, reports the cleanup of each one, and leaves no thread, including the
+/// pool monitor.
 #[test]
 #[cfg(unix)]
-fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
+fn a_worker_that_fails_stops_the_start_which_joins_each_worker() {
     const WORKERS: u32 = 4;
-    const FAILED: u32 = 2;
+    const STARTED: u32 = 2;
     let before = descriptors().len();
     let runtime = Runtime::builder().local_workers(1).build().unwrap();
     let held = descriptors().len() - before;
     drop(runtime);
     assert!(held > 1, "a worker holds the descriptors of its driver");
     let threads_before = threads();
-    // Worker FAILED gets one descriptor fewer than a worker holds. Each worker before it gets at
-    // least twice that while it starts, which covers the pipe of the probe of its driver.
-    let limit = limit_for(&descriptors(), held * FAILED as usize + held - 1);
+    // At most STARTED workers get each descriptor that a worker holds.
+    let limit = limit_for(&descriptors(), held * STARTED as usize + held - 1);
     #[cfg(feature = "movable")]
     let builder = Runtime::builder()
-        .local_workers(FAILED)
-        .movable_workers(WORKERS - FAILED);
+        .local_workers(STARTED)
+        .movable_workers(WORKERS - STARTED);
     #[cfg(not(feature = "movable"))]
     let builder = Runtime::builder().local_workers(WORKERS);
     // The start raises the soft limit, so the hard one goes down too, for the life of this process.
@@ -314,8 +313,8 @@ fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
     assert_matches!(
         failure.cause(),
         Cause::Worker {
-            index: FAILED,
-            error: WorkerError::Driver(_)
+            error: WorkerError::Driver(_),
+            ..
         }
     );
     let cleanup: Vec<_> = failure
@@ -323,7 +322,7 @@ fn a_failure_at_worker_k_stops_and_joins_each_worker_before_it() {
         .iter()
         .map(|cleanup| (cleanup.worker().index(), cleanup.outcome() == &Outcome::Joined))
         .collect();
-    assert_eq!(cleanup, [(0, true), (1, true), (FAILED, true)]);
+    assert_eq!(cleanup, [(0, true), (1, true), (2, true), (3, true)]);
     assert_no_new_thread(&threads_before);
 }
 
@@ -1862,11 +1861,10 @@ fn a_kill_child_dies_and_a_keep_child_runs_on_and_the_report_counts_it() {
 #[cfg(all(linux_kernel, feature = "movable"))]
 fn the_report_gives_the_mode_of_each_worker_and_the_cpus_that_it_shares() {
     let allowed = sys::affinity().unwrap();
-    let mut cpus = allowed.iter();
-    let pinned = Box::from([cpus.next().unwrap(), cpus.next().unwrap()]);
+    let pinned = allowed.iter().take(2).collect();
     for (placement, shared) in [
         (Placement::Exact(pinned), CpuSet::new()),
-        (Placement::Unpinned, allowed.clone()),
+        (Placement::Unpinned, allowed),
     ] {
         let runtime = Runtime::builder()
             .local_workers(1)
@@ -2134,10 +2132,7 @@ fn the_plan_counts_the_one_kernel_thread_that_polls_and_binds_no_worker_to_its_c
     };
     let runtime = builder().local_workers(cpus - 1).build().unwrap();
     let report = runtime.report();
-    assert_eq!(
-        (report.polled_cpu(), report.host().allowed()),
-        (Some(cpu), Some(&allowed))
-    );
+    assert_eq!(report.polled_cpu(), Some(cpu));
     for worker in report.workers() {
         assert!(!worker.placement().resolved().unwrap().contains(cpu), "{worker:?}");
     }

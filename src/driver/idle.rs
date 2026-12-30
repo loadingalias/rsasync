@@ -293,7 +293,7 @@ const UNMEASURED: u8 = 15;
 /// the next timer.
 #[derive(Debug)]
 pub(super) struct FileLimit {
-    /// The host has such a state, and the caller did not select [`FileWait::Host`].
+    /// The driver has a ring, and the caller did not select [`FileWait::Host`].
     possible: bool,
     /// The last 8 sleeps that it measured, one bit for each: 1 for a sleep above [`SLEEP_EVEN`].
     long: u8,
@@ -304,7 +304,7 @@ pub(super) struct FileLimit {
 impl FileLimit {
     pub(super) fn new(queue: &Queue, wait: FileWait) -> Self {
         Self {
-            possible: matches!(queue, Queue::Ring(_)) && wait != FileWait::Host && sleeps_deep(),
+            possible: matches!(queue, Queue::Ring(_)) && wait != FileWait::Host,
             long: u8::MAX,
             unmeasured: 0,
         }
@@ -312,7 +312,7 @@ impl FileLimit {
 
     /// Whether a wait can need the limit while `operations` file operations run.
     pub(super) fn watches(&self, operations: u32) -> bool {
-        self.possible && operations > 0
+        self.possible && operations > 0 && sleeps_deep()
     }
 
     pub(super) fn applies(&self) -> bool {

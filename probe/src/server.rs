@@ -47,7 +47,7 @@ use rsasync::local::{TcpListener, TcpStream};
 use rsasync::movable;
 #[cfg(target_os = "windows")]
 use rsasync::runtime::WorkerId;
-use rsasync::runtime::{Handle, Placement, ReceiveBuffers, Runtime, Selection};
+use rsasync::runtime::{Handle, Host, Placement, ReceiveBuffers, Runtime, Selection};
 use rsasync::task;
 
 use crate::client::send_all;
@@ -273,7 +273,8 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     }
     let runtime = builder.build().map_err(|failure| format!("start: {failure:?}"))?;
     let mut output = std::io::stdout().lock();
-    let interrupts = runtime.report().host().network_interrupts();
+    let host = Host::read().map_err(|error| format!("host: {error}"))?;
+    let interrupts = host.network_interrupts();
     writeln!(output, "network interrupts on {interrupts:?}").map_err(|error| format!("output: {error}"))?;
     for (index, worker) in runtime.report().workers().iter().enumerate() {
         writeln!(

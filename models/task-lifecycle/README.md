@@ -382,7 +382,7 @@ The [runtime tests](../../src/runtime/tests.rs) cover thread exit, deadlines and
 - `shutdown_cancels_local_tasks_before_the_pool_drains` checks a movable poll that needs a local task to release a resource.
 - `shutdown_releases_the_peers_and_tasks_of_a_failed_worker` fails a local worker and each movable worker in turn.
 - `a_nested_shutdown_ends_in_a_poll_of_a_runtime_with_a_driver` stops another runtime from a poll with a driver.
-- `a_failure_at_worker_k_stops_and_joins_each_worker_before_it` checks a partial start on Unix.
+- `a_worker_that_fails_stops_the_start_which_joins_each_worker` checks a partial start on Unix.
 
 ## Properties
 
