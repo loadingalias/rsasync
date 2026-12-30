@@ -128,15 +128,26 @@ fn owned(fd: core::ffi::c_int) -> io::Result<OwnedFd> {
 impl Alarm {
     /// A timer at `at` nanoseconds of the native clock of `suspend`.
     pub(crate) fn new(suspend: Suspend, at: u64) -> io::Result<Self> {
+        let alarm = Self::on(suspend)?;
+        alarm.at(at)?;
+        Ok(alarm)
+    }
+
+    /// A timer that never ends, for [`Alarm::after`].
+    #[cfg(all(feature = "movable", not(all(test, loom))))]
+    pub(crate) fn stopped() -> io::Result<Self> {
+        Self::on(Suspend::Pauses)
+    }
+
+    /// A timer that is not set, on the native clock of `suspend`.
+    fn on(suspend: Suspend) -> io::Result<Self> {
         let clock = match suspend {
             Suspend::Advances => sys::CLOCK_BOOTTIME,
             Suspend::Pauses => sys::CLOCK_MONOTONIC,
         };
         // SAFETY: the call takes no pointer.
         let fd = unsafe { sys::timerfd_create(clock, sys::TFD_CLOEXEC) };
-        let alarm = Self { fd: owned(fd)? };
-        alarm.at(at)?;
-        Ok(alarm)
+        Ok(Self { fd: owned(fd)? })
     }
 
     /// Sets the timer to `at` nanoseconds of its clock. A driver waits for it in its poller, which
@@ -170,8 +181,14 @@ impl Alarm {
         unsafe { sys::timerfd_settime(self.fd.as_raw_fd(), flags, &raw const new, core::ptr::null_mut()) }
     }
 
+    /// Sets the timer to `nanos` nanoseconds from now, or stops it with zero. It is not due before.
+    #[cfg(all(feature = "movable", not(all(test, loom))))]
+    pub(crate) fn after(&self, nanos: u64) {
+        self.set(0, nanos);
+    }
+
     /// Blocks until the timer is due or a wake made it due. A signal ends it early.
-    pub(super) fn wait(&self) {
+    pub(crate) fn wait(&self) {
         let mut count = 0_u64;
         // SAFETY: the call writes at most 8 bytes, the size of `count`.
         let _ = unsafe { sys::read(self.fd.as_raw_fd(), (&raw mut count).cast(), size_of::<u64>()) };
@@ -179,7 +196,7 @@ impl Alarm {
 
     /// Makes the timer due now, for a wake of the waiter. The timer and the value are valid, so
     /// the call does not fail.
-    fn ring(&self) {
+    pub(crate) fn ring(&self) {
         self.set(0, 1);
     }
 }

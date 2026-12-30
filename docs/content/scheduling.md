@@ -195,20 +195,24 @@ it would otherwise take the task back before the parked worker wakes.
 A movable task that becomes ready on a worker goes to the queue of that worker, which polls it
 next. When that worker holds its thread in a long poll, the task does not wait for that poll while
 another worker of the pool is parked. A pool of two or more movable workers has one more thread,
-the [monitor](runtime.md#the-pool-monitor). While a worker of the pool runs, the monitor wakes each
-millisecond and looks at the head of each queue and the ends of each remote-ready list. When the head of a queue stayed for a whole
-millisecond while the queue held a task, or a list kept its ends with a task in it, the monitor
-wakes a parked worker at once. That worker
+the [monitor](runtime.md#the-pool-monitor). It finds a worker that held its thread for a millisecond while
+a task waits there, and it wakes a parked worker at once. That worker
 takes the older half of the queue, and at least its head task. So a ready task waits at most about
 2 ms for a busy worker, plus the wake delay of the operating system. An idle worker that looks for work
 leaves the one ready task of another worker there for one to three microseconds, because its memory is
 near that worker. When the task still waits then, the idle worker takes it.
 
-The monitor costs nothing for each request. Its wakes cost about 2.5 ms of CPU each second while
-a worker of the pool runs, measured on an AWS host with 16 Neoverse-V2 vCPUs and Linux 7.0. When no
-worker came back from its park for 4 ms, it waits with no deadline, so an idle pool uses no CPU for
-it. The first worker that comes back wakes it. A pool of one movable worker has no monitor, because
-no other worker can take its tasks.
+The monitor uses less than 0.5% of one CPU:
+
+- While two or more workers run, or while work starts more than about 2,000 times each second, it looks at the
+  workers 1,000 times each second. That takes 2 to 5 ms of CPU.
+- With less work, as in a server with 1,000 requests each second, it sleeps on Linux. The worker that runs then sets a
+  timer of the kernel before its first task, and it stops the timer before it parks. That takes about 1 µs of CPU.
+  On macOS and Windows, the monitor looks as with two workers.
+- In an idle pool, it uses no CPU.
+
+These numbers come from AWS hosts with 16 vCPUs of Neoverse V2 and Granite Rapids, and Linux 7.0. A pool of
+one movable worker has no monitor, because no other worker can take its tasks.
 
 A completion of an operation of the pool does not wait for its whole home poll either, and neither
 does a [timer](timers.md#timers-of-a-task). The monitor also looks at the driver of each worker. When a

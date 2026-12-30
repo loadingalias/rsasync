@@ -70,16 +70,22 @@ fn threads() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The CPU time of the thread of this process named `name`: the first field of its `schedstat`,
-/// its time on a CPU in nanoseconds.
+/// The `schedstat` of the thread of this process named `name`: its nanoseconds on a CPU, its nanoseconds in the wait for
+/// one, and the number of times that it got one.
 #[cfg(all(linux_kernel, feature = "movable"))]
-fn cpu_time(name: &str) -> Duration {
+fn schedule(name: &str) -> Vec<u64> {
     let (id, _) = threads()
         .into_iter()
         .find(|(_, thread)| thread == name)
         .expect("the thread runs");
     let stat = std::fs::read_to_string(alloc::format!("/proc/self/task/{id}/schedstat")).unwrap();
-    Duration::from_nanos(stat.split_whitespace().next().unwrap().parse().unwrap())
+    stat.split_whitespace().map(|field| field.parse().unwrap()).collect()
+}
+
+/// The CPU time of the thread of this process named `name`.
+#[cfg(all(linux_kernel, feature = "movable"))]
+fn cpu_time(name: &str) -> Duration {
+    Duration::from_nanos(schedule(name)[0])
 }
 
 /// `sizeof(struct proc_threadinfo)` of `sys/proc_info.h` of the macOS 27.2 SDK. Its first two
@@ -1925,6 +1931,26 @@ fn the_monitor_of_an_idle_movable_pool_uses_no_cpu() {
     }
     thread::sleep(Duration::from_millis(100));
     assert_eq!(cpu_time(MONITOR), idle, "the monitor of the idle pool ran");
+    drop(handle);
+    drop(runtime.shutdown());
+}
+
+/// A server with few requests does not pay for the monitor: the worker that takes a request stops the alarm before the
+/// monitor wakes. A busy host can hold a worker for longer, so less than one wake for each request passes.
+#[test]
+#[cfg(all(linux_kernel, feature = "movable"))]
+fn a_short_task_in_an_idle_movable_pool_does_not_wake_the_monitor() {
+    const TASKS: u32 = 50;
+    let runtime = Runtime::builder().movable_workers(2).build().unwrap();
+    let handle = runtime.handle().unwrap();
+    let wakes = || schedule("rsasync-monitor")[2];
+    let before = wakes();
+    for _ in 0..TASKS {
+        thread::sleep(Duration::from_millis(3));
+        assert_matches!(handle.spawn_movable(async {}).unwrap().join_blocking(), Ok(()));
+    }
+    let wakes = wakes() - before;
+    assert!(wakes < TASKS.into(), "the monitor woke {wakes} times for {TASKS} tasks");
     drop(handle);
     drop(runtime.shutdown());
 }

@@ -153,6 +153,8 @@ mod select;
 mod slot;
 mod table;
 mod waiting;
+#[cfg(any(all(test, loom), movable_io))]
+mod watch;
 
 #[cfg(local_io)]
 pub(crate) use factory::Route;

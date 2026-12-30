@@ -1,7 +1,7 @@
 //! The named risks: a worker steals a task while another worker polls it, or the location of a
 //! task is not the worker that polls it; a close that races a spawn leaves the task uncancelled, or
 //! the pool does not end; a cancel from another thread that races the turns of two workers is lost;
-//! the monitor waits with no deadline while a worker runs, and no worker wakes it; a balance
+//! the monitor waits with no deadline while a worker runs, and nothing wakes it; a balance
 //! that races the return of a worker from its park leaves its mark with no worker on its way, so no
 //! later balance wakes a parked worker; each worker waits, and none of them reads the
 //! readiness queue; a wake of a scheduled task publishes nothing, and the poll that follows misses
@@ -13,7 +13,7 @@ use core::future::{Future as _, pending, poll_fn};
 use core::num::NonZeroU64;
 use core::task::Poll;
 
-use super::{IDLE_LOOKS, Look, Place, Pool, Turn};
+use super::{Place, Pool, Turn};
 use crate::capacity::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -251,39 +251,33 @@ fn a_cancel_from_another_thread_that_races_a_steal_ends_the_task_once_and_the_po
     });
 }
 
-/// The monitor marks the pool idle while a worker comes back from its park. The worker ends the
-/// mark and wakes the monitor, or the monitor sees the worker come back and waits with its deadline.
+/// The monitor leaves the watch while a worker comes back from its park. The worker sets the alarm,
+/// or the monitor sees the worker come back and waits with its deadline.
 /// A monitor that waits with no deadline and gets no wake stops the model.
 #[test]
-fn a_worker_that_comes_back_while_the_monitor_marks_the_pool_idle_wakes_the_monitor_or_the_monitor_keeps_its_deadline()
-{
+fn a_worker_that_comes_back_while_the_monitor_leaves_the_watch_sets_the_alarm_or_the_monitor_keeps_its_deadline() {
     let mut model = loom::model::Builder::new();
     // Three threads: 2 preemptions, as the other models with three threads.
     model.preemption_bound = Some(2);
     model.check(|| {
         let pool = pool(1);
-        // Both workers wait for a signal, and the monitor is one look from the mark.
+        // Both workers wait for a signal, and none drove since the last look of the monitor.
         pool.park(0);
         pool.park(1);
-        let mut quiet = 0;
-        for _ in 1..IDLE_LOOKS {
-            assert_eq!(pool.look(&mut quiet, 0), Look::Busy);
-        }
-        // The monitor thread waits on a spawned thread, so an unpark that its park did not use
-        // stays on that thread. The start of the runtime gives the pool the thread before a worker
-        // parks; here the monitor gives it before its look.
         let monitor = {
             let pool = Arc::clone(&pool);
             loom::thread::spawn(move || {
-                pool.attach_monitor(Arc::new(loom::thread::current()));
-                if pool.look(&mut quiet, 0) == Look::Idle {
-                    loom::thread::park();
+                if pool.look().is_none() {
+                    pool.shared.watch.wait(None);
                 }
             })
         };
         let runner = {
             let pool = Arc::clone(&pool);
-            loom::thread::spawn(move || pool.unpark(0))
+            loom::thread::spawn(move || {
+                pool.unpark(0);
+                pool.runs(0);
+            })
         };
         runner.join().unwrap();
         monitor.join().unwrap();

@@ -288,13 +288,13 @@ one across an `await`.
 ### The pool monitor
 
 A runtime with two or more movable workers runs one more thread, the monitor of the pool. Its name
-is `rsasync-monitor`. While a movable worker runs, the monitor wakes each millisecond. When a task
-waited a whole millisecond in the queue of a busy worker, the monitor wakes a parked worker, which
-takes the task. So a ready task, or a due timer, waits at most about 2 ms for a worker that a long poll holds. See
+is `rsasync-monitor`. When a long poll holds a worker for a millisecond while a task waits there, the
+monitor wakes a parked worker, which takes the task. So a ready task, or a due timer, waits at most about 2 ms
+for a worker that a long poll holds. See
 [A task that waits for a busy worker](scheduling.md#a-task-that-waits-for-a-busy-worker).
 
-- In an idle pool, the monitor waits with no deadline and uses no CPU. The first worker that comes
-  back from its park wakes it.
+- In an idle pool, the monitor uses no CPU. On Linux, it also sleeps in a pool with little work, for example a server
+  with 1,000 requests each second, and it has one `timerfd`.
 - `runtime.report().monitor()` is `true` when the runtime runs the monitor. A pool of one movable
   worker has no monitor, because no other worker can take its tasks.
 - The monitor runs unpinned. The CPU check of the plan does not count it, because it uses only a

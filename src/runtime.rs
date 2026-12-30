@@ -628,7 +628,7 @@ impl Builder {
         // that comes back from its park can wake it.
         #[cfg(feature = "movable")]
         let monitor = match &lifecycle.pool {
-            Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool, clock).map_err(fail)?),
+            Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool).map_err(fail)?),
             _ => None,
         };
         let refused = (0..).zip(plans).zip(shared).try_for_each(|((index, plan), shared)| {
@@ -960,10 +960,10 @@ struct Monitor {
 #[cfg(feature = "movable")]
 impl Monitor {
     /// Starts the monitor of `pool`, and gives the pool its thread.
-    fn start(pool: &Arc<Pool>, clock: NativeClock) -> Result<Self, Cause> {
+    fn start(pool: &Arc<Pool>) -> Result<Self, Cause> {
         let own = Arc::clone(pool);
         let builder = thread::Builder::new().name("rsasync-monitor".into());
-        let thread = sync::spawn(builder, move || own.monitor(clock)).map_err(Cause::Monitor)?;
+        let thread = sync::spawn(builder, move || own.monitor()).map_err(Cause::Monitor)?;
         let handle = try_arc(thread.thread().clone());
         let monitor = Self {
             pool: Arc::clone(pool),

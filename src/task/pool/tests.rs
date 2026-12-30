@@ -627,18 +627,17 @@ fn a_movable_task_that_a_poll_makes_ready_runs_while_that_poll_holds_the_worker(
     }
 }
 
-/// Waits until the monitor marks the pool idle, after which it waits with no deadline.
+/// Waits until the monitor leaves the watch, after which it waits with no deadline.
 fn wait_idle(pool: &Pool, backend: Backend) {
-    // Ordering: `Relaxed`: the mark only tells when the pool became idle.
     assert!(
-        wait_until(|| pool.shared.idle.load(Ordering::Relaxed)),
+        wait_until(|| pool.shared.watch.is_free()),
         "on {backend:?}, the monitor of the idle pool did not wait with no deadline"
     );
 }
 
 /// The pool was idle long enough that its monitor waits with no deadline. Then a spawn from another
 /// thread wakes a worker, which makes a movable task ready and holds its thread in the same poll.
-/// The worker that came back woke the monitor, so the ready task runs during the hold.
+/// The worker that came back set the alarm of the monitor or woke it, so the ready task runs during the hold.
 #[test]
 fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
@@ -673,8 +672,8 @@ fn a_movable_task_that_a_poll_makes_ready_after_the_pool_was_idle_runs_while_tha
 
 /// The pool was idle long enough that its monitor waits with no deadline. Then a receive on the
 /// driver of a worker ends the park of that worker, with no wake from another thread, and its task
-/// makes a movable task ready and holds that worker. The worker that came back woke the monitor, so
-/// the ready task runs on the other worker during the hold.
+/// makes a movable task ready and holds that worker. The worker that came back set the alarm of the monitor
+/// or woke it, so the ready task runs on the other worker during the hold.
 #[test]
 fn a_movable_task_that_a_poll_makes_ready_after_a_completion_of_its_worker_runs_while_that_poll_holds_the_worker() {
     for &backend in BACKENDS {
