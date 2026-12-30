@@ -11,8 +11,7 @@ For a reuse-port group or XDP, see [Route packets on Linux](packet-steering.md),
 interface, [AF_XDP](af-xdp.md).
 
 The calls need the `std` feature, which is on by default.
-The tests ran on Linux and Windows on x86_64 and aarch64, and on macOS on aarch64.
-Linux tests cover both glibc and musl.
+[Platform support](platform-support.md) names the processors and the C libraries of the test runs.
 The [iOS build](platform-support.md#ios) links the public datagram calls and excludes the private macOS batch calls.
 The [Android build](platform-support.md#android) also links the datagram calls. Neither mobile target has run evidence.
 
