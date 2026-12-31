@@ -2076,7 +2076,9 @@ pub(in crate::driver) fn a_full_driver_keeps_the_connection_for_the_accept_after
 /// memory" alone hid the cause.
 pub(in crate::driver) fn a_full_driver_refuses_a_new_resource_and_names_the_setting(backend: Backend) {
     let mut driver = suite::driver(Config::new().resources(2), backend);
-    let address = listen(&mut driver, "127.0.0.1:0").local_addr();
+    let _listener = listen(&mut driver, "127.0.0.1:0");
+    // Another socket can have the UDP port with the number of the TCP port.
+    let address = "127.0.0.1:0".parse().unwrap();
     let program = std::env::current_exe().unwrap();
     let open = driver.open_file(&program, OpenOptions::new().read(true)).unwrap();
     let _last = driver.bind_udp(address, UdpOptions::default()).unwrap();
