@@ -826,6 +826,9 @@ only its operations have a home:
   with `ECANCELED`, and `id()` gives `None`. A close with no other operation of the stream needs no
   memory, so the budget never refuses it. When the runtime of the queue ends, a receive that waits
   there gives `Err(Ended)`. Under `Delivery::Controlled`, each receive is an operation.
+- On Linux the last holder removes a registered stream from the shared queue before it closes the
+  descriptor. This costs one `epoll_ctl` call per registered stream. Without it, a worker that waits
+  in epoll can keep the connection open until another socket has data.
 - On Linux and macOS, `send(lease)` and `send_all(lease)`, also of a `WriteHalf`, first try the send
   on the worker that polls the task, with no wait, when no earlier operation of the write direction
   runs or left a result. When the stream takes each byte, the send ends in the call: its future is

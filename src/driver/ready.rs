@@ -5,10 +5,10 @@
 //!
 //! The first receive of a socket on a worker of the pool adds it, edge-triggered. The data
 //! of its events names a slot of a fixed table and the generation of that slot. The slot holds the
-//! [`Mark`] that the events change and that the receive waits for. The last holder of the descriptor
-//! gives the slot its next generation and then closes the socket, which removes it from the queue. A
-//! worker can hold an event that it took before: the mark compares the generation, so that event
-//! changes nothing and wakes no later socket.
+//! [`Mark`] that the events change and that the receive waits for. The last holder removes the socket
+//! from epoll, advances the generation and closes the descriptor. On kqueue the close removes the socket.
+//! A worker can still hold an earlier event. The mark checks the generation, so that event cannot wake
+//! the next socket of the slot.
 //!
 //! # The seat
 //!
@@ -263,15 +263,12 @@ impl Registration {
         self.mark().wake();
     }
 
-    /// Frees the slot of a socket whose descriptor closes next. That close removes the socket from
-    /// the queue, unless it has another descriptor on Linux: an adopted one, `shared`, leaves the
-    /// queue here. Each removal takes the one lock of the queue, and the search of this call holds it
-    /// longer than a close does.
-    pub(super) fn remove(self, #[cfg(linux_kernel)] shared: Option<RawFd>) {
+    /// Frees the slot before the descriptor closes. An epoll scan can hold the last file reference
+    /// until its next event. Remove the socket while we still hold a reference, so the peer never
+    /// needs another event for its end of stream.
+    pub(super) fn remove(self, #[cfg(linux_kernel)] fd: RawFd) {
         #[cfg(linux_kernel)]
-        if let Some(fd) = shared {
-            self.queue.selector.remove(fd);
-        }
+        self.queue.selector.remove(fd);
         self.mark().renew();
         self.queue.free.lock().0.push(self.slot);
     }
@@ -413,6 +410,26 @@ mod tests {
         matches!(stream.poll_readable(cx), Poll::Ready(Ok(())))
     }
 
+    /// A second descriptor holds the file as an epoll scan can. The queue must lose its watch
+    /// before the last reference to the file goes away.
+    #[cfg(linux_kernel)]
+    #[test]
+    fn a_socket_leaves_epoll_even_when_a_scan_keeps_its_file_alive() {
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let charge = budget.reserve(ReadyQueue::size(1)).unwrap();
+        let queue = Arc::new(ReadyQueue::new(1, 1, charge).unwrap());
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let watch = ReadyQueue::add(&queue, socket.as_raw_fd()).unwrap();
+        let held = socket.try_clone().unwrap();
+        watch.remove(socket.as_raw_fd());
+        drop(socket);
+        drop(peer);
+        let mut events = Events::new();
+        queue.take(0, None, None, Some(Duration::ZERO), &mut events, 1).unwrap();
+        assert_eq!(events.count(), 0, "epoll still watches the file after close");
+        drop(held);
+    }
+
     /// A worker takes the event of a stream, and that stream closes before the worker publishes the
     /// event. The next stream has its slot. The event changes nothing for that stream: its receive
     /// gets no wake, and it does not see the end of the closed stream.
@@ -432,7 +449,7 @@ mod tests {
         assert_eq!(events.count(), 1, "the end of the peer gives an event");
         closed.remove(
             #[cfg(linux_kernel)]
-            None,
+            socket.as_raw_fd(),
         );
         drop(socket);
 

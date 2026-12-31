@@ -165,9 +165,6 @@ pub(crate) struct Descriptor {
     /// worker of the pool.
     #[cfg(unix)]
     registration: std::sync::OnceLock<super::ready::Registration>,
-    /// The socket came from the user, who can hold another descriptor of it.
-    #[cfg(linux_kernel)]
-    adopted: AtomicBool,
     /// The driver whose port the socket joined at its first operation, [`UNJOINED`] before it, and
     /// [`NO_PORT`] when that port refused it. The socket stays on that port for its life.
     #[cfg(target_os = "windows")]
@@ -397,7 +394,7 @@ impl Drop for Descriptor {
         if let Some(registration) = self.registration.take() {
             registration.remove(
                 #[cfg(linux_kernel)]
-                (*self.adopted.get_mut()).then(|| self.fd.as_raw_fd()),
+                self.fd.as_raw_fd(),
             );
         }
     }
@@ -455,8 +452,6 @@ impl Room {
             mark: super::poller::Mark::default(),
             #[cfg(unix)]
             registration: std::sync::OnceLock::new(),
-            #[cfg(linux_kernel)]
-            adopted: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             port: core::sync::atomic::AtomicU64::new(UNJOINED),
             #[cfg(target_os = "windows")]
@@ -2222,11 +2217,7 @@ impl Driver {
             return Refused::err(Reason::NotTcp, fd);
         }
         Ticket::fit(Some(&room.ticket), Some(&fd));
-        let stream = room.fill(fd, Medium::Stream, None);
-        // Ordering: `Relaxed`: no other thread has the stream yet.
-        #[cfg(linux_kernel)]
-        stream.adopted.store(true, Ordering::Relaxed);
-        Ok(stream)
+        Ok(room.fill(fd, Medium::Stream, None))
     }
 
     /// Takes `fd`, the read end of a pipe or a FIFO when `read` holds and else its write end, as the

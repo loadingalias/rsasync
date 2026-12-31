@@ -173,7 +173,7 @@ impl Shared {
         control(self.0.as_fd(), EPOLL_CTL_ADD, fd, READS, data)
     }
 
-    /// Removes the socket `fd`, which another descriptor can keep open after its close.
+    /// Removes the socket while its descriptor still holds a file reference.
     pub(in crate::driver) fn remove(&self, fd: RawFd) {
         // A failure leaves nothing to remove.
         drop(control(self.0.as_fd(), EPOLL_CTL_DEL, fd, 0, 0));
