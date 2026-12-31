@@ -125,18 +125,19 @@ its exit, and signals it through the descriptor, as for a child that it spawned.
 3. Call `driver.adopt_pidfd(process, options)`. It gives a `Child` with no standard streams.
 4. Give each pipe end of the child to `Driver::adopt_reader` or `Driver::adopt_writer`.
 
-The driver reads the process ID of the child from the `Pid:` line of the
-`/proc/self/fdinfo/<descriptor>` file. Then a `waitid` with `WNOWAIT`, which reaps nothing, checks
-that the descriptor names an unreaped child of this process. A child that ended and that nothing
-reaped passes: its wait gives the status at once.
+The driver first checks that the descriptor names an unreaped child of this process.
+It uses `waitid` with `WNOWAIT` to leave the status available.
+The driver gets the process ID directly from the descriptor with `PIDFD_GET_INFO`.
+If the kernel cannot supply it, the driver reads `/proc/self/fdinfo/<descriptor>`.
+An exited child that still has a status can join the driver. Its wait returns that status at once.
 
-An adoption refuses, gives the descriptor back open, and changes nothing:
+A refusal returns the open descriptor. The caller still owns the child.
 
 | `Refused::reason()` | Cause |
 | --- | --- |
 | `Reason::NotChild` | The descriptor names no unreaped child of this process: the descriptor of another process, such as the parent, of a child that something reaped, or a descriptor that is no process descriptor |
 | `Reason::NoGroup` | `Tree::Made`, and the child does not lead its process group |
-| `Reason::Unsupported` | `Tree::New`, the kernel gives no process descriptor, or the host has no `/proc` |
+| `Reason::Unsupported` | `Tree::New`, no kernel support for process descriptors, or neither lookup can supply the ID |
 | `Reason::Children` | Each child slot of the driver is in use |
 | `Reason::Operations`, `Reason::Queue` | The driver has no room for the operation |
 

@@ -23,6 +23,30 @@ pub(super) const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
 #[cfg(linux_kernel)]
 pub(super) const SYS_PIDFD_OPEN: c_long = 434;
 
+/// The first 64 bytes of `struct pidfd_info` in Linux 6.13, `include/uapi/linux/pidfd.h`.
+/// Later kernels accept this size. Only the mask and the process ID matter here.
+#[cfg(linux_kernel)]
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct PidInfo {
+    pub(super) mask: u64,
+    cgroup: u64,
+    pub(super) pid: u32,
+    rest: [u32; 11],
+}
+
+#[cfg(linux_kernel)]
+const _: () = {
+    assert!(size_of::<PidInfo>() == 64);
+    assert!(core::mem::offset_of!(PidInfo, pid) == 16);
+};
+
+/// `_IOWR(0xff, 11, struct pidfd_info)` with `PIDFD_INFO_SIZE_VER0`.
+#[cfg(linux_kernel)]
+pub(super) const PIDFD_GET_INFO: crate::ioctl::Request = (3 << 30) | (64 << 16) | 0xff0b;
+#[cfg(linux_kernel)]
+pub(super) const PIDFD_INFO_PID: u64 = 1;
+
 /// The kind of the identity of a `waitid` of the driver: a process descriptor on Linux, and a
 /// process ID on macOS, which has no process descriptor.
 #[cfg(linux_kernel)]

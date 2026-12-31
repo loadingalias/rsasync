@@ -1199,9 +1199,9 @@ mod clone {
 
     /// Starts `argv`, a program path and its arguments, as a child of this process with `clone3`
     /// and `CLONE_PIDFD`, in the control group of `cgroup` when it is given. Gives the process
-    /// descriptor of the child.
+    /// ID and descriptor of the child.
     #[expect(unsafe_code, reason = "the child calls only `execve` and `_exit` after the clone")]
-    pub(super) fn start(argv: &[&CStr], cgroup: Option<&std::fs::File>) -> OwnedFd {
+    pub(super) fn start(argv: &[&CStr], cgroup: Option<&std::fs::File>) -> (u32, OwnedFd) {
         // Each pointer is ready before the clone, so the child allocates nothing.
         let arguments: Vec<*const c_char> = argv
             .iter()
@@ -1229,8 +1229,9 @@ mod clone {
             }
         }
         assert!(pid > 0, "clone3 starts the child: {}", std::io::Error::last_os_error());
+        let pid = u32::try_from(pid).expect("a process ID fits in u32");
         // SAFETY: `CLONE_PIDFD` gave a new descriptor that nothing else owns.
-        unsafe { OwnedFd::from_raw_fd(pidfd) }
+        (pid, unsafe { OwnedFd::from_raw_fd(pidfd) })
     }
 }
 
@@ -1242,13 +1243,14 @@ pub(in crate::driver) fn a_child_that_clone3_starts_reports_its_exit_once_throug
     backend: Backend,
 ) {
     let (mut driver, _service) = with_service(Config::new(), 4, backend);
-    let process = clone::start(&[c"/bin/sh", c"-c", c"exit 7"], None);
+    let (pid, process) = clone::start(&[c"/bin/sh", c"-c", c"exit 7"], None);
     let mut child = driver
         .adopt_pidfd(process, ChildOptions::new())
         .expect("the child is a child of the test");
+    assert_eq!(child.id(), pid);
     let status = drive(&mut driver, child.wait()).expect("the driver runs");
     assert_eq!(status.expect("the wait works").code(), Some(7));
-    assert_eq!(state(child.id()), State::Reaped);
+    assert_eq!(state(pid), State::Reaped);
     let again = poll_ready(pin!(child.wait()), &mut Context::from_waker(Waker::noop()));
     let again = again
         .expect("a second wait gives the status at once")
@@ -1265,10 +1267,10 @@ pub(in crate::driver) fn a_signal_and_a_kill_through_an_adopted_descriptor_reach
     let (mut driver, _service) = with_service(Config::new(), 4, backend);
     let sleep = [c"/bin/sleep", c"600"];
     let mut signalled = driver
-        .adopt_pidfd(clone::start(&sleep, None), ChildOptions::new())
+        .adopt_pidfd(clone::start(&sleep, None).1, ChildOptions::new())
         .expect("the child is a child of the test");
     let mut killed = driver
-        .adopt_pidfd(clone::start(&sleep, None), ChildOptions::new())
+        .adopt_pidfd(clone::start(&sleep, None).1, ChildOptions::new())
         .expect("the child is a child of the test");
     driver
         .signal_child(&signalled, Signal::TERMINATE)
@@ -1298,7 +1300,7 @@ pub(in crate::driver) fn a_descriptor_of_no_unreaped_child_is_refused_and_given_
     let parent = c_int::try_from(parent).expect("the parent of the test runs");
     // SAFETY: `pidfd_open` gave a new descriptor that nothing else owns.
     let parent = unsafe { std::os::fd::FromRawFd::from_raw_fd(parent) };
-    let reaped = clone::start(&[c"/bin/true"], None);
+    let (_, reaped) = clone::start(&[c"/bin/true"], None);
     let mut info = sys::SigInfo::default();
     // SAFETY: the call writes only `info`.
     let waited = unsafe {
@@ -1332,7 +1334,7 @@ pub(in crate::driver) fn a_child_that_clone3_starts_in_a_new_control_group_repor
     std::fs::create_dir(&group).expect("root makes a control group");
     let _remove = DropGuard::new(&group, |group| drop(std::fs::remove_dir(group)));
     let directory = std::fs::File::open(&group).expect("the group opens");
-    let process = clone::start(&[c"/bin/sleep", c"600"], Some(&directory));
+    let (_, process) = clone::start(&[c"/bin/sleep", c"600"], Some(&directory));
     let mut child = driver
         .adopt_pidfd(process, ChildOptions::new())
         .expect("the child is a child of the test");

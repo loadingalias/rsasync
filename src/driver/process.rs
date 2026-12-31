@@ -583,7 +583,7 @@ fn grouped(tree: Tree, pid: u32) -> Result<(), Reason> {
 /// `/proc/self/fdinfo` file: `Unsupported` with no such file. The line gives 0 for a process of
 /// another PID namespace, and -1 for one that ended and was reaped, so each is `NotChild`.
 #[cfg(linux_kernel)]
-fn pid_of(process: &OwnedFd) -> Result<u32, Reason> {
+fn pid_from_proc(process: &OwnedFd) -> Result<u32, Reason> {
     use std::io::{Read as _, Write as _};
     // The longest path has 18 bytes and 10 digits. A path this short and the text need no
     // allocation.
@@ -948,6 +948,20 @@ mod unsafe_call {
         io::Error::last_os_error().raw_os_error().unwrap_or(super::EIO)
     }
 
+    /// The ID from a process descriptor that passed the non-reaping wait. Older kernels need procfs.
+    #[cfg(linux_kernel)]
+    pub(super) fn pid_of(process: &Process) -> Result<u32, super::Reason> {
+        let mut info = sys::PidInfo::default();
+        info.mask = sys::PIDFD_INFO_PID;
+        // SAFETY: the request reads the mask and writes at most the 64 bytes of `info`.
+        let result = unsafe { crate::ioctl::ioctl(process.as_raw_fd(), sys::PIDFD_GET_INFO, &raw mut info) };
+        if result == 0 && info.mask & sys::PIDFD_INFO_PID != 0 {
+            (info.pid != 0).then_some(info.pid).ok_or(super::Reason::NotChild)
+        } else {
+            super::pid_from_proc(process)
+        }
+    }
+
     /// The handle of the child `pid`, which the caller holds unreaped: its process descriptor,
     /// which closes on `exec`.
     #[cfg(linux_kernel)]
@@ -1212,7 +1226,7 @@ fn adopted_pidfd(process: OwnedFd, tree: Tree) -> Result<Spawned, (Reason, Owned
     // A descriptor of no unreaped child of this process gives `ECHILD`, and one that is no
     // process descriptor gives `EINVAL`.
     let pid = if unsafe_call::held(&process) {
-        pid_of(&process)
+        unsafe_call::pid_of(&process)
     } else {
         Err(Reason::NotChild)
     };
@@ -1539,17 +1553,16 @@ impl Driver {
     /// no piped standard streams for the driver: adopt each pipe end with
     /// [`Driver::adopt_reader`] or [`Driver::adopt_writer`].
     ///
-    /// The driver reads the process ID of the child from the descriptor, in its
-    /// `/proc/self/fdinfo` file, and a look that reaps nothing (`waitid` with `WNOWAIT`) checks that
-    /// the descriptor names an unreaped child of this process. A child that ended and that nothing
-    /// reaped is such a child: its wait gives the status at once.
+    /// The driver checks for an unreaped child of this process with `waitid` and `WNOWAIT`.
+    /// It gets the process ID with `PIDFD_GET_INFO`, or from `/proc/self/fdinfo` when the request
+    /// gives no ID. If the child already exited, the wait gives its status at once.
     ///
     /// # Errors
     ///
     /// A refusal, with `process`, that gives [`Reason::NotChild`] when the descriptor names no
     /// unreaped child of this process, [`Reason::NoGroup`] for [`Tree::Made`] and a child that does
     /// not lead its group, [`Reason::Unsupported`] for [`Tree::New`], when the kernel gives no
-    /// process descriptor, or with no `/proc`, [`Reason::Children`] when each child slot is in use,
+    /// process descriptor, or when neither lookup is available, [`Reason::Children`] when each child slot is in use,
     /// or [`Reason::Operations`] or [`Reason::Queue`] when the driver has no room for the operation.
     #[cfg(linux_kernel)]
     pub fn adopt_pidfd(&mut self, process: OwnedFd, options: ChildOptions) -> Result<Child, Refused<OwnedFd>> {
