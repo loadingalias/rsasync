@@ -62,6 +62,28 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_a_fast_test_command_must_have_run_each_case_and_cleaned_each_tree(self):
+        probe = runpy.run_path(str(Path(__file__).with_name("sr.py")))
+        expected = {"one", "two"}
+        build = dict(type="build", compiled=0)
+        one = dict(type="case", name="one", outcome="passed", status="exit 0", reused=None)
+        two = dict(one, name="two")
+        totals = dict(type="tests", passed=2, executed=2, reused=0)
+        probe["check"]([build, one, two, totals], expected, False)
+        for bad in (dict(name="one"), dict(outcome="failed"), dict(status="exit 1"), dict(reused="prior")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                probe["check"]([build, one, two | bad, totals], expected, False)
+        for rows in ([build, one, totals], [dict(build, compiled=1), one, two, totals],
+                     [build, one, two, dict(totals, executed=1)]):
+            with self.assertRaises(ValueError):
+                probe["check"](rows, expected, False)
+        process = dict(cat="process", name="many0-test", dur=5, args=dict(cleaned=True, status="Exited(0)"))
+        probe["cleanup"]([process] * 3, "many0", 2)
+        with self.assertRaises(ValueError):
+            probe["cleanup"]([process] * 2, "many0", 2)
+        with self.assertRaises(ValueError):
+            probe["cleanup"]([process, process, dict(process, args=dict(cleaned=False))], "many0", 2)
+
     def test_a_throttled_host_or_lost_reply_cannot_set_the_saturation_rate(self):
         check = runpy.run_path(str(Path(__file__).with_name("window.py")))["check"]
         row = dict(work="0", scheduled=100, requests=100, achieved=100, lag_ns=dict(p99=1200),

@@ -161,6 +161,28 @@ For 2,001 job returns, sort wake times and use index 1,980 from zero. Require at
 A 200 ms job permits at most two root polls. Report each missed bound.
 Compare actual builds and tests separately with 1, 5 and 30 clients under one machine budget.
 
+### Compare one test client
+
+Use two release binaries of Subrosa from the same revision with the same features and compiler settings.
+Change only the operation under study in a disposable source tree. Record both source revisions and the diff.
+Keep CPU placement, worker limits and the toolchain file the same. On Linux or macOS, run both loads.
+
+```sh
+python3 -I probe/sr.py "$BASELINE" "$CANDIDATE" "$TOOLCHAIN" --jobs 16 --micros 0
+python3 -I probe/sr.py "$BASELINE" "$CANDIDATE" "$TOOLCHAIN" --jobs 16 --micros 2000
+```
+
+`TOOLCHAIN` names the project's `rust-toolchain.toml`. Each command uses a new store for each observation.
+The probe prepares 4,096 tests with `--no-run`, repeats preparation, runs each case and checks reuse.
+It reverses the order for the second pair. A separate trace checks the inventory process and each case for cleanup.
+A failure or a 240-second timeout stops the comparison. Use `--cases 8 --jobs 2` to check the procedure.
+
+The JSON reports time to command exit and to the first and last case records in nanoseconds.
+CPU time and maximum resident size come from `wait4`. This reports a high-water mark in bytes for an individual process.
+Use the untraced pairs for timing and memory. Run each load in a fresh Python process.
+Measure the process tree and the admission service separately. Keep preparation in the cost of a new store.
+These pairs can locate a cost. They cannot qualify a runtime or replace the multi-client comparison.
+
 ### Check the build probe
 
 Use a clean checkout on an idle host. Use `kqueue` on macOS, `uring` or `epoll` on Linux and `iocp` on Windows.
