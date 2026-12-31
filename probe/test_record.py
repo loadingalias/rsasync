@@ -62,6 +62,33 @@ def build_records():
 
 
 class Evidence(unittest.TestCase):
+    def test_a_throttled_host_or_lost_reply_cannot_set_the_saturation_rate(self):
+        check = runpy.run_path(str(Path(__file__).with_name("window.py")))["check"]
+        row = dict(work="0", scheduled=100, requests=100, achieved=100, lag_ns=dict(p99=1200),
+                   held_back=0, client_held_back=0, processes=1, client_processes=1, burst_ms=[])
+        check(row, 1, 0)
+        for change in (dict(held_back=1), dict(client_held_back=2), dict(requests=99), dict(achieved=0),
+                       dict(scheduled=0, requests=0), dict(client_processes=9), dict(processes=9)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(dict(row, **change), 1, 0)
+        late = dict(row, lag_ns=dict(p99=1_000_000))
+        check(late, 1, 15)
+        with self.assertRaisesRegex(ValueError, "late"):
+            check(late, 1, 0)
+
+    def test_a_mixed_window_must_complete_all_its_bursts_on_time(self):
+        check = runpy.run_path(str(Path(__file__).with_name("window.py")))["check"]
+        row = dict(work="none", scheduled=100, requests=100, achieved=10, lag_ns=dict(p99=1200),
+                   held_back=0, client_held_back=0, processes=0, client_processes=0, burst_ms=[])
+        check(row, 10, 0)
+        with self.assertRaisesRegex(ValueError, "burst"):
+            check(dict(row, burst_ms=[100]), 10, 0)
+        for work in ("cpu", "io", "both"):
+            check(dict(row, work=work, burst_ms=[100] * 50), 10, 0)
+            for bursts in ([], [100] * 49, [100] * 51, [100] * 49 + [200]):
+                with self.subTest(work=work, bursts=len(bursts)), self.assertRaisesRegex(ValueError, "burst"):
+                    check(dict(row, work=work, burst_ms=bursts), 10, 0)
+
     def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
         check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]
         row = dict(burst="gro", rate=10, window=30, warmup=5, mode="multi", active=dict(drops=0),

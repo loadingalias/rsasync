@@ -45,6 +45,9 @@ They are prospective limits for these plans. Report the difference in every grou
 Use 1 KiB requests and replies at 1,000 and 10,000 connections. Measure saturation per core and p99 and p999 at 70%.
 Require both named wins. Use a separate generator, a 10 s warmup and a 60 s window.
 Limit server cores before the NIC limits the result. Compare Tokio on the same host.
+Use the counters of each host between warmup and drain. Reject a window if either network allowance counter rises.
+Require a reply to every scheduled request, including during calibration. Stop if a case has no valid window.
+Inspect server idle time separately before attributing the limit to the runtime.
 RT-T1 and T3 use HTTP on Threadripper. RT-T2 uses closed-loop Xeon or Graviton4.
 All three differ from this shape. Report the RT-T4 NIC and kernel floors separately.
 Allow 4 KiB per connection after worker warmup.
@@ -66,6 +69,7 @@ DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> \
 
 1. Each server gets CPUs 0 to 7. The echo and the one queue of the network use CPU 0, and the bursts use the others.
 2. A burst starts every 200 ms and has a fixed amount of work. A window counts only when each burst ended before the next.
+   Require 50 completed bursts in 10 s for each active load. Require zero for `none`.
    Set the work in `probe/src/server.rs` and in the rivals so that a burst takes about 100 ms.
 3. Send 60,000 requests of 1 KiB each second on 1,000 connections, in windows of 10 s with slices of 20 ms.
 4. The three loads with bursts decide: 1.25 for p99.9 and 1.10 for the CPU of the host. Report `none` separately.

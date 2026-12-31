@@ -39,7 +39,8 @@
 # line is that of the client with the counts of `window.py`. The CPU of the host is the window less the
 # idle and iowait time of its CPUs. The tick samples the busy kinds of `/proc/stat`, so their sum is
 # wrong. A login changes the tail of a window, so a window with more than 8 new processes on a host runs
-# again. The host manager logs in every 30 s. A window whose client sent 1% of its requests more than 1 ms late
+# again. Reject network throttling on either host, missing replies and an incorrect burst count.
+# The host manager logs in every 30 s. A window whose client sent 1% of its requests more than 1 ms late
 # also runs again: the host of the client stalled. With `PROBE_BURST`, a connection waits for the last one of its
 # slot, so a slow server makes it late too, and no limit applies. The end of the run gives the medians of each
 # server, and Tokio / rsasync for each load, with the interval of `probe/qualification.md` for 12 rounds.
@@ -101,7 +102,7 @@ echo "== build"
     cp rsasync/rust-toolchain.toml rivals/ && cd rivals && cargo build --quiet --release --locked"
 on "$server" "cd ~/rsasync && $build_env cargo build --quiet --release --locked -p probe"
 on "$client" 'cd ~/rsasync && cargo build --quiet --release --locked -p probe'
-on "$server" 'cd ~/rsasync && cargo test --quiet --release --locked -p probe 2>&1 | tail -3'
+on "$server" 'set -o pipefail; cd ~/rsasync && cargo test --quiet --release --locked -p probe 2>&1 | tail -3'
 on "$server" 'mkdir -p ~/tokio-echo/src && cp ~/rsasync/rust-toolchain.toml ~/tokio-echo/ && cat > ~/tokio-echo/Cargo.toml' <<'EOF'
 [package]
 name = "tokio-echo"
@@ -180,79 +181,8 @@ fn main() {
 EOF
 on "$server" "cd ~/tokio-echo && $build_env cargo build --quiet --release && grep -A1 '^name = \"tokio\"' Cargo.lock"
 [ -z "${PROBE_PROFILE:-}" ] || on "$server" 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y linux-tools-aws > /dev/null 2>&1 || true'
-for host in "$server" "$client"; do on "$host" 'cat > ~/window.py' <<'EOF'
-"""window.py <instant> <seconds> <process>, or window.py <instant> <seconds> <lead> <command>...
-
-Prints one JSON object with the counts of this host in the window of <seconds> from <instant>, in seconds since the
-epoch. Both hosts follow one NTP source, so one instant starts the window on both. With a process, it adds the counts of
-that server. With a command, it starts the command <lead> seconds before the window, and adds the JSON line of the command.
-"""
-import json, os, re, subprocess, sys, time
-
-instant, seconds, first, *command = float(sys.argv[1]), float(sys.argv[2]), *sys.argv[3:]
-tick = os.sysconf('SC_CLK_TCK')
-interface = next(line.split()[0] for line in open('/proc/net/route') if line.split()[1] == '00000000')
-
-
-def until(at):
-    if at < time.time():
-        sys.exit('the instant passed before the login')
-    time.sleep(at - time.time())
-
-
-def held_back():
-    """The packets that passed an allowance of the instance type, which its network queued or dropped."""
-    lines = subprocess.run(['ethtool', '-S', interface], capture_output=True, text=True, check=True).stdout.splitlines()
-    return sum(int(line.split()[1]) for line in lines if 'allowance_exceeded' in line)
-
-
-def snapshot():
-    now, rows = time.time(), {line.split()[0]: line.split()[1:] for line in open('/proc/stat')}
-    idle = {name: (int(row[3]) + int(row[4])) / tick for name, row in rows.items() if name.startswith('cpu')}
-    return now, idle, int(rows['processes'][0])
-
-
-def server(process):
-    """The CPU seconds of the server and its context switches."""
-    used = open(f'/proc/{process}/stat').read().rsplit(')', 1)[1].split()
-    tasks = [open(f'/proc/{process}/task/{task}/status').read() for task in os.listdir(f'/proc/{process}/task')]
-    switches = sum(int(line.split()[1]) for task in tasks for line in task.splitlines() if 'ctxt_switches' in line)
-    return (int(used[11]) + int(used[12])) / tick, switches
-
-
-def bursts():
-    """The milliseconds of each burst so far."""
-    return [int(time) for time in re.findall(r'burst: (\d+) ms', open('server.log').read())]
-
-
-held = held_back()
-if command:
-    until(instant - float(first))
-    client = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
-until(instant)
-work = None if command else server(first)
-burst = None if command else len(bursts())
-now, idle, processes = snapshot()
-time.sleep(seconds)
-later, idle_later, processes_later = snapshot()
-idled = {name: idle_later[name] - idle[name] for name in idle}
-counts = {'processes': processes_later - processes}
-if command:
-    output = client.communicate()[0]
-    if client.returncode:
-        sys.exit(client.returncode)
-    counts = {'client_' + name: value for name, value in counts.items()} | json.loads(output)
-    counts['client_held_back'] = held_back() - held
-else:
-    used, switches = (after - before for after, before in zip(server(first), work))
-    cpus = [f'cpu{cpu}' for cpu in os.sched_getaffinity(int(first))]
-    counts |= {'host_cpu_s': round((later - now) * os.cpu_count() - idled['cpu'], 3), 'server_cpu_s': round(used, 2),
-               'server_idle': round(sum(idled[cpu] for cpu in cpus) / len(cpus) / (later - now), 3),
-               'switches': switches, 'held_back': held_back() - held, 'burst_ms': bursts()[burst:],
-               'pss_kib': int(re.search(r'Pss: +(\d+)', open(f'/proc/{first}/smaps_rollup').read())[1]),
-               'tcp_pages': int(re.search(r'TCP:.* mem (\d+)', open('/proc/net/sockstat').read())[1])}
-print(json.dumps(counts))
-EOF
+for host in "$server" "$client"; do
+    on "$host" 'cat > ~/window.py' < probe/window.py
 done
 
 # Starts server `$1` with the fourth field `$2` of its case, on node 1 in place of the server before it, and
@@ -282,7 +212,7 @@ client_command() {
 
 # One window of the server `$1`, process `$5`, with `$2` connections at rate `$3` and the fourth field `$4`,
 # for the load `$6` of the report. A window that a login, a stall of the client or a long burst disturbed runs
-# again, at most two times. It fails when none of the three is valid, and the case then has no result in this round.
+# again, at most two times. It fails when none of the three is valid, so no result can use a partial round or calibration.
 measure() {
     local instant
     for _ in 1 2 3; do
@@ -294,9 +224,8 @@ measure() {
         wait "$!" || continue
         jq -cs --arg server "$1" --arg load "$6" --arg work "${4:-0}" --argjson round "$round" \
             '{server: $server, load: $load, work: $work, round: $round} + .[0] + .[1]' \
-            "$files/server" "$files/client" | tee "$files/window"
-        jq -e --argjson burst "${PROBE_BURST:-0}" '.processes <= 8 and .client_processes <= 8
-            and ($burst > 0 or .lag_ns.p99 < 1000000) and all(.burst_ms[]; . < 200)' "$files/window" > /dev/null || continue
+            "$files/server" "$files/client" | tee "$files/window" || continue
+        python3 -I probe/window.py check "$window" "${PROBE_BURST:-0}" < "$files/window" || continue
         cat "$files/window" >> "$files/windows"
         return
     done
@@ -343,17 +272,17 @@ for round in $(seq 0 "${PROBE_ROUNDS:-12}"); do
         [ "$round" != 0 ] || [ "$rate" = saturate ] || continue
         pid="$(start_server "$kind" "$work")"
         if [ "$rate" != saturate ]; then
-            measure "$kind" "$connections" "$rate" "$work" "$pid" "$rate/s" || true
+            measure "$kind" "$connections" "$rate" "$work" "$pid" "$rate/s" || exit 1
             continue
         fi
-        measure "$kind" "$connections" saturate "$work" "$pid" saturation || continue
+        measure "$kind" "$connections" saturate "$work" "$pid" saturation || exit 1
         load="$connections:$work"
         if [ "$round" = 0 ]; then
             found="$(jq '.achieved * 0.7 | floor' "$files/window")"
             [ "${rates[$load]:-$found}" -lt "$found" ] || rates[$load]="$found"
             continue
         fi
-        measure "$kind" "$connections" "${rates[$load]}" "$work" "$pid" "${rates[$load]}/s, 70% of the lowest saturation" || true
+        measure "$kind" "$connections" "${rates[$load]}" "$work" "$pid" "${rates[$load]}/s, 70% of the lowest saturation" || exit 1
     done
     cases="$(tr ' ' '\n' <<<"$cases" | tail -r | paste -sd' ' -)"
 done
@@ -364,8 +293,6 @@ for line in open(sys.argv[1]):
     window = json.loads(line)
     if window['round'] == 0:
         continue
-    if window['requests'] != window['scheduled']:
-        sys.exit(f'a window has missing replies: {line}')
     load = f"{window['connections']} connections at {window['load']}, work {window['work']}"
     loads.setdefault(load, {}).setdefault(window['server'], {})[window['round']] = window
 # Each cost is in µs: the CPU for each reply, and the latency. At saturation, the CPU of the host gives the
