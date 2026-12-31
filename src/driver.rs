@@ -156,7 +156,7 @@ use crate::buffer::{Arm, Backing, Buffer as _, BufferMut as _, Lease, LocalPool,
 use crate::capacity::Acquirer;
 #[cfg(linux_kernel)]
 use crate::memory::try_uninit;
-use crate::memory::{Groups, put, room, try_box};
+use crate::memory::{Groups, List, Space, put, room, try_box};
 use crate::sync::{Arc, atomic::AtomicBool, try_arc};
 use crate::table::{
     CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
@@ -329,7 +329,7 @@ pub enum FileWait {
 #[cfg(linux_kernel)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Issuers {
-    /// Only the thread that made it, which runs the deferred task work of the kernel: a local
+    /// Only the first thread that enters it, which runs the deferred task work of the kernel: a local
     /// worker and `block_on`.
     Owner,
     /// Each thread, one at a time: a movable worker, whose driver a parked worker harvests while
@@ -466,6 +466,23 @@ impl Config {
         match self.operations {
             Some(operations) => operations,
             None => self.resources.saturating_mul(2).saturating_add(64),
+        }
+    }
+
+    /// The room for the completions of a driver of this value.
+    fn completions(&self) -> u32 {
+        (self.operation_slots().max(self.submissions))
+            .saturating_mul(2)
+            .min(1 << 16)
+    }
+
+    /// The size of the entries of the ring of a driver of this value.
+    #[cfg(linux_kernel)]
+    fn entries(&self) -> Entries {
+        if self.required.contains(Feature::NvmeCommands) {
+            Entries::Wide
+        } else {
+            Entries::Narrow
         }
     }
 
@@ -1725,13 +1742,16 @@ impl Owned {
     }
 }
 
-/// The descriptors that the driver owns, in a slice that it allocates once.
+/// The descriptors that the driver owns.
 #[derive(Debug)]
 struct Resources {
     /// The driver of the resources.
     driver: DriverId,
     /// The slots that resources used, with room for each one of the limit.
-    slots: Vec<Owned>,
+    slots: List<Owned>,
+    /// The entries of [`Shared::closes`], which come with the slots.
+    #[cfg(local_io)]
+    closes: Requests,
     /// The first free slot of these, or `NO_SLOT`: a release puts its slot first, so a new resource
     /// gets the slot that freed last, with no search.
     first_free: u32,
@@ -1791,11 +1811,13 @@ type Registrar = Option<poller::Registrar>;
 type Registrar = iocp::Registrar;
 
 impl Resources {
-    /// Room for `count` resource slots of `driver`. It allocates here, one time.
-    fn new(driver: DriverId, count: u32, registrar: Registrar) -> Result<Self, AllocError> {
+    /// Room for `count` resource slots of `driver` in `space`.
+    fn new(driver: DriverId, count: u32, registrar: Registrar, space: &mut Space) -> Result<Self, AllocError> {
         Ok(Self {
             driver,
-            slots: room(count as usize)?,
+            slots: space.room(count as usize)?,
+            #[cfg(local_io)]
+            closes: Requests::new(count)?,
             first_free: NO_SLOT,
             free: count,
             file_operations: 0,
@@ -1936,7 +1958,10 @@ impl Resources {
     fn vacant(&mut self) -> Option<u32> {
         self.vacancy().ok()?;
         if self.first_free == NO_SLOT {
-            self.first_free = u32::try_from(self.slots.len()).ok()?;
+            let next = u32::try_from(self.slots.len()).ok()?;
+            #[cfg(local_io)]
+            self.closes.reach(next)?;
+            self.first_free = next;
             self.slots.push(Owned {
                 next_free: NO_SLOT,
                 ..Owned::default()
@@ -2618,11 +2643,9 @@ pub struct Driver {
     /// an operation that follows another one changes no atomic count.
     spare: Option<Arc<Shared>>,
     resources: Resources,
-    /// The requests that a take gives, applied after the take: at most two for each slot.
-    taken: Vec<Taken<Tag>>,
     /// The resources whose directions need the home after an operation ended: an operation waits
     /// for that one, or a close waits for it. Each resource is in it at most one time.
-    pending: Vec<Resource>,
+    pending: List<Resource>,
     /// The bytes that receives copied from the data that an abandoned receive left.
     copied: u64,
     selected: Option<Selected>,
@@ -2675,7 +2698,7 @@ pub struct Driver {
     /// and of the waits for a slot and for units of the provided pool.
     waker: core::task::Waker,
     /// The operations that run on the blocking service. New operations go at the end.
-    jobs: Vec<OpId>,
+    jobs: List<OpId>,
     /// The prefix that registered the waker and needs no poll until it wakes.
     armed_jobs: usize,
     /// The steps of the file ranges of the send queues, which run on the blocking service.
@@ -2686,11 +2709,11 @@ pub struct Driver {
     /// The file operations that wait for an operation that runs alone on their file, or that such
     /// an operation waits for, in start order: at most one entry for each operation.
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-    waiting: Vec<file::Waiting>,
+    waiting: List<file::Waiting>,
     /// The operations that wait here before their submission: an accept for the ticket of its
     /// connection, and an operation of a movable resource for an earlier one of its direction, or for
     /// room in the queue. At most one entry for each operation.
-    following: Vec<OpId>,
+    following: List<OpId>,
     /// The readiness queue of the pool of this worker, and its lane.
     #[cfg(all(movable_io, linux_kernel))]
     ready: Option<(Arc<ReadyQueue>, u32)>,
@@ -2698,7 +2721,7 @@ pub struct Driver {
     /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
     /// operation.
     #[cfg(linux_kernel)]
-    stepping: Vec<(OpId, Step)>,
+    stepping: List<(OpId, Step)>,
     /// The consumers of the home operations: the operations of local types.
     #[cfg(local_io)]
     consumers: home::Consumers,
@@ -2724,7 +2747,8 @@ impl fmt::Debug for Driver {
 }
 
 impl Driver {
-    /// Starts a driver with the limits of `config`. It allocates here, one time. On io_uring, it
+    /// Starts a driver with the limits of `config`. It takes the room of its tables here, and the first
+    /// use of a slot can allocate the records of 64 slots. On io_uring, it
     /// opens three descriptors: the ring, the wake descriptor, and the timer of the children whose
     /// status a poll did not find. On epoll, the epoll descriptor takes the place of the ring. On
     /// macOS, it opens one kqueue and the two ends of its wake pipe, and on Windows one completion port.
@@ -2739,6 +2763,11 @@ impl Driver {
     /// drivers of the process, it gives the kind `QuotaExceeded`, so no two drivers have one
     /// identity.
     pub fn new(config: Config) -> Result<Self, Error> {
+        Self::with_space(config, &mut Space::new().map_err(refused)?)
+    }
+
+    /// Starts a driver as [`Driver::new`] does, with its tables in `space`.
+    pub(crate) fn with_space(config: Config, space: &mut Space) -> Result<Self, Error> {
         let operations = config.operation_slots();
         if operations == 0
             || operations > MAX_SLOTS
@@ -2749,8 +2778,8 @@ impl Driver {
         {
             return Err(Error::Config);
         }
-        let completions = operations.max(config.submissions).saturating_mul(2).min(1 << 16);
-        let mut driver = Self::start_backend(config, completions)?;
+        let completions = config.completions();
+        let mut driver = Self::start_backend(config, completions, space)?;
         if config.delivery == Delivery::Controlled {
             driver.control = Some(control::Controlled::new(operations, completions).map_err(refused)?);
             driver.indirect = true;
@@ -2761,7 +2790,7 @@ impl Driver {
     /// Starts the port of a valid `config` with room for `completions` operations in flight, and
     /// the ring of its files where the IoRing probe passes, or where the caller requires it.
     #[cfg(target_os = "windows")]
-    fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
+    fn start_backend(config: Config, completions: u32, space: &mut Space) -> Result<Self, Error> {
         if config
             .backend
             .is_some_and(|backend| !matches!(backend, Backend::Iocp | Backend::IoRing))
@@ -2786,13 +2815,13 @@ impl Driver {
             selection.fallback = Some(error);
         }
         let wake = port.wake();
-        Self::assemble(config, selection, Features::NONE, Queue::Soft(port), wake)
+        Self::assemble(config, selection, Features::NONE, Queue::Soft(port), space, wake)
     }
 
     /// Starts the kqueue poller of a valid `config` with room for `completions` operations in
     /// flight.
     #[cfg(target_vendor = "apple")]
-    fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
+    fn start_backend(config: Config, completions: u32, space: &mut Space) -> Result<Self, Error> {
         if config.backend.is_some_and(|backend| backend != Backend::Kqueue) {
             return Err(Error::Refused(io::ErrorKind::Unsupported.into()));
         }
@@ -2803,13 +2832,21 @@ impl Driver {
         };
         let (wake_read, wake) = wake_pipe().map_err(Error::System)?;
         let poller = poller::Poller::new(&config, completions, wake_read.as_fd()).map_err(start_error)?;
-        Self::assemble(config, selection, Features::NONE, Queue::Soft(poller), wake, wake_read)
+        Self::assemble(
+            config,
+            selection,
+            Features::NONE,
+            Queue::Soft(poller),
+            space,
+            wake,
+            wake_read,
+        )
     }
 
     /// Starts the backend of a valid `config` with room for `completions` completions: io_uring,
     /// or epoll where the kernel refuses io_uring, and epoll on Android.
     #[cfg(linux_kernel)]
-    fn start_backend(config: Config, completions: u32) -> Result<Self, Error> {
+    fn start_backend(config: Config, completions: u32, space: &mut Space) -> Result<Self, Error> {
         // io_uring and epoll are the backends of Linux.
         let rings = rings();
         if config.backend.is_some_and(|backend| {
@@ -2823,16 +2860,12 @@ impl Driver {
             backend: Backend::IoUring,
             fallback: None,
         };
-        let entries = if config.required.contains(Feature::NvmeCommands) {
-            Entries::Wide
-        } else {
-            Entries::Narrow
-        };
+        let entries = config.entries();
         let ring_completions = completions.min(RING_COMPLETIONS_MAX);
         let ring = match config.backend {
             Some(Backend::Epoll) => None,
             _ if !rings => None,
-            requested => match Ring::new(config.submissions, ring_completions, config.issuers, entries) {
+            requested => match Ring::new(config.submissions, ring_completions, config.issuers, entries, space) {
                 Ok(ring) => Some(ring),
                 // The permissive selection runs epoll where the kernel refuses io_uring.
                 Err(SetupError::Refused(error)) if requested.is_none() => {
@@ -2851,20 +2884,20 @@ impl Driver {
                 selection,
                 zero_copy::epoll_features(),
                 Queue::Soft(poller),
+                space,
                 wake,
             );
         };
-        // Each probe needs a new ring, with no entry, completion, or buffer group. Nothing reads the
-        // wake descriptor yet, so it gets no registration, and the kernel does not signal it
-        // (`Driver::use_wake`).
-        let probed = Features::probed(ring.probe(&wake).map_err(Error::System)?);
-        // A ring that cannot register its table, or whose kernel keeps the file of an emptied place
-        // open, names the plain descriptors. The kernel refuses a table with more places than this process
-        // can have descriptors.
+        // The first entry gives a ring to its thread (`Ring`), and another thread can own the driver. So the
+        // start makes none. Nothing reads the wake descriptor yet, so it gets no registration, and the
+        // kernel does not signal it (`Driver::use_wake`).
+        let probed = Features::probed(ring.probe().map_err(Error::System)?);
+        // A ring with no table names the plain descriptors. The kernel refuses a table with more places than
+        // this process can have descriptors.
         let places = u32::try_from(plan::descriptors(0)).map_or(config.resources, |limit| limit.min(config.resources));
         let registered = config.files == Files::Registered && ring.register_files(places).is_ok();
         let native = config.issuers == Issuers::Owner && config.delivery == Delivery::Native;
-        let polled = polled::Polled::new(&config, ring_completions, entries, &wake)?;
+        let polled = polled::Polled::new(&config, ring_completions, entries, &wake, space)?;
         // The CPU time of the polls would hide what a sleep costs.
         let idle = if native && polled.is_none() {
             idle::Idle::new(&ring)
@@ -2873,7 +2906,7 @@ impl Driver {
         };
         let own_thread = polled.is_some() && config.poll_thread().is_some_and(|thread| thread.of.is_none());
         let fd = ring.fd();
-        let mut driver = Self::assemble(config, selection, probed, Queue::Ring(ring), wake)?;
+        let mut driver = Self::assemble(config, selection, probed, Queue::Ring(ring), space, wake)?;
         driver.idle = idle;
         driver.indirect = polled.is_some();
         driver.resources.polled = polled;
@@ -2889,12 +2922,13 @@ impl Driver {
     }
 
     /// Makes the driver of a valid `config` on its started `queue`, whose kernel has the `probed`
-    /// features. `wake` ends a wait of the queue.
+    /// features, with its tables in `space`. `wake` ends a wait of the queue.
     fn assemble(
         config: Config,
         selection: capability::Selection,
         probed: Features,
         queue: Queue,
+        space: &mut Space,
         #[cfg(unix)] wake: fs::File,
         #[cfg(target_os = "windows")] wake: iocp::Wake,
         #[cfg(target_vendor = "apple")] wake_read: fs::File,
@@ -2906,23 +2940,8 @@ impl Driver {
         }
         let slots = config.operation_slots();
         let operations = slots as usize;
-        let table = Table::new(slots).map_err(refused)?;
+        let table = Table::new(slots, space).map_err(refused)?;
         let driver = DriverId::next()?;
-        let shared = try_arc(Shared {
-            driver,
-            entries: Groups::new(slots).map_err(refused)?,
-            requests: table.requests(),
-            jobs_woken: AtomicBool::new(false),
-            #[cfg(local_io)]
-            closes: Requests::new(config.resources).map_err(refused)?,
-            wake,
-            #[cfg(target_vendor = "apple")]
-            wake_read,
-            #[cfg(local_io)]
-            dropped_sent: AtomicU64::new(0),
-            sleep: Sleep::new(),
-        })
-        .map_err(refused)?;
         let registrar = match &queue {
             #[cfg(linux_kernel)]
             Queue::Ring(_) => None,
@@ -2931,6 +2950,22 @@ impl Driver {
             #[cfg(target_os = "windows")]
             Queue::Soft(port) => port.registrar(config.delivery),
         };
+        let resources = Resources::new(driver, config.resources, registrar, space).map_err(refused)?;
+        let shared = try_arc(Shared {
+            driver,
+            entries: Groups::new(slots).map_err(refused)?,
+            requests: table.requests(),
+            jobs_woken: AtomicBool::new(false),
+            #[cfg(local_io)]
+            closes: resources.closes.clone(),
+            wake,
+            #[cfg(target_vendor = "apple")]
+            wake_read,
+            #[cfg(local_io)]
+            dropped_sent: AtomicU64::new(0),
+            sleep: Sleep::new(),
+        })
+        .map_err(refused)?;
         Ok(Self {
             waker: file::driver_waker(
                 &shared,
@@ -2947,9 +2982,8 @@ impl Driver {
             table,
             shared,
             spare: None,
-            resources: Resources::new(driver, config.resources, registrar).map_err(refused)?,
-            taken: room(operations * 2).map_err(refused)?,
-            pending: room(config.resources as usize).map_err(refused)?,
+            resources,
+            pending: space.room(config.resources as usize).map_err(refused)?,
             copied: 0,
             selected: None,
             starved: VecDeque::new(),
@@ -2970,20 +3004,20 @@ impl Driver {
             signals: room(signal::STREAMS).map_err(refused)?,
             children: process::Children::new(config.children, driver).map_err(Error::System)?,
             blocking: None,
-            jobs: room(operations).map_err(refused)?,
+            jobs: space.room(operations).map_err(refused)?,
             armed_jobs: 0,
             #[cfg(unix)]
             file_sends: range::Sends::new(operations).map_err(refused)?,
-            group: file::Group::new(slots).map_err(refused)?,
+            group: file::Group::new(operations, space).map_err(refused)?,
             #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-            waiting: room(operations).map_err(refused)?,
-            following: room(operations).map_err(refused)?,
+            waiting: space.room(operations).map_err(refused)?,
+            following: space.room(operations).map_err(refused)?,
             #[cfg(all(movable_io, linux_kernel))]
             ready: None,
             #[cfg(linux_kernel)]
-            stepping: room(operations).map_err(refused)?,
+            stepping: space.room(operations).map_err(refused)?,
             #[cfg(local_io)]
-            consumers: home::Consumers::new(slots).map_err(refused)?,
+            consumers: home::Consumers::new(operations, space).map_err(refused)?,
             control: None,
             indirect: false,
         })
@@ -3058,6 +3092,18 @@ impl Driver {
     /// [`SignalError`] gives the reason, and nothing changes.
     pub fn signal(&mut self, signal: Signal, escalation: Escalation) -> Result<SignalStream, SignalError> {
         signal::register(&self.shared, &mut self.signals, signal, escalation)
+    }
+
+    /// Makes this thread the home of the provided buffers, which only the driver has until now.
+    #[cfg(local_io)]
+    pub(crate) fn arrive(&mut self) {
+        if let Some(selected) = &mut self.selected {
+            selected.pool.settle();
+        }
+        #[cfg(linux_kernel)]
+        if let Some(regions) = &mut self.resources.regions {
+            regions.buffers.pool.settle();
+        }
     }
 
     /// Gives the slots of `pool` to the kernel as the buffers of [`Driver::recv_selected`]: a
@@ -3588,7 +3634,7 @@ impl Driver {
         self.end_waiting_syncs();
         // An operation that waits for the one before it never ran, so it ends now.
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-        for waiting in mem::take(&mut self.waiting) {
+        while let Some(waiting) = self.waiting.pop() {
             self.complete_now(waiting.id(), -ECANCELED);
         }
         // A selected receive that waits for a free buffer has no entry in the kernel, so it ends
@@ -4039,15 +4085,12 @@ impl Driver {
     /// Applies the requests that other threads posted.
     #[inline(never)]
     fn apply_requests(&mut self) {
-        let mut taken = mem::take(&mut self.taken);
-        self.table.take_requests(|request| taken.push(request));
-        for request in taken.drain(..) {
-            match request {
-                Taken::Cancel(id, cause) => self.cancel(id, cause),
-                Taken::Abandoned(id, ended) => self.claimed(id, ended),
-            }
-        }
-        self.taken = taken;
+        let requests = self.shared.requests.clone();
+        requests.take(|id, request| match self.table.apply(id, request) {
+            Some(Taken::Cancel(id, cause)) => self.cancel(id, cause),
+            Some(Taken::Abandoned(id, ended)) => self.claimed(id, ended),
+            None => {}
+        });
     }
 
     /// The operation `id` ended, and its consumer ended its interest. If the consumer took the
@@ -4813,7 +4856,7 @@ fn pipe_step(
     table: &Table<Tag>,
     resources: &mut Resources,
     shared: &Shared,
-    stepping: &mut Vec<(OpId, Step)>,
+    stepping: &mut List<(OpId, Step)>,
 ) -> bool {
     let Some(id) = OpId::from_user_data(cqe.user_data).filter(|&id| resources.pipes_poll && table.runs(id)) else {
         return false;

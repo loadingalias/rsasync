@@ -285,8 +285,8 @@ fn a_lazy_driver_that_does_not_start_fails_block_on_and_each_live_task() {
 }
 
 /// A worker that the descriptor limit leaves no room for its driver fails the start. The start
-/// stops and joins each worker, reports the cleanup of each one, and leaves no thread, including the
-/// pool monitor.
+/// stops and joins each worker that started, reports the cleanup of each one, also of the failed one, and
+/// leaves no thread, including the pool monitor.
 #[test]
 #[cfg(unix)]
 fn a_worker_that_fails_stops_the_start_which_joins_each_worker() {
@@ -316,19 +316,22 @@ fn a_worker_that_fails_stops_the_start_which_joins_each_worker() {
     let lowered = unsafe { setrlimit(RLIMIT_NOFILE, &raw const limit) };
     assert_eq!(lowered, 0);
     let failure = builder.build().unwrap_err();
-    assert_matches!(
-        failure.cause(),
-        Cause::Worker {
-            error: WorkerError::Driver(_),
-            ..
-        }
-    );
-    let cleanup: Vec<_> = failure
-        .cleanup()
-        .iter()
-        .map(|cleanup| (cleanup.worker().index(), cleanup.outcome() == &Outcome::Joined))
-        .collect();
-    assert_eq!(cleanup, [(0, true), (1, true), (2, true), (3, true)]);
+    let Cause::Worker {
+        index: failed,
+        error: WorkerError::Driver(_),
+    } = failure.cause()
+    else {
+        panic!("{failure}");
+    };
+    let mut started = 0;
+    for cleanup in failure.cleanup() {
+        assert_eq!(
+            (cleanup.worker().index(), cleanup.outcome()),
+            (started, &Outcome::Joined)
+        );
+        started += 1;
+    }
+    assert!((failed + 1..=WORKERS).contains(&started));
     assert_no_new_thread(&threads_before);
 }
 

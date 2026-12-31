@@ -9,7 +9,7 @@ use std::fs;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 
 use super::{Config, Device, Error, FileWait, Issuers, file, refused, start_error};
-use crate::memory::try_box;
+use crate::memory::{Space, try_box};
 use crate::uring::{Cqe, Entries, Ring};
 
 /// How the reads and the writes of a file end ([`Driver::file_polling`](super::Driver::file_polling)).
@@ -43,18 +43,19 @@ impl Polled {
         completions: u32,
         entries: Entries,
         wake: &fs::File,
+        space: &mut Space,
     ) -> Result<Option<Box<Self>>, Error> {
         let thread = config.poll_thread();
         let polls = thread.is_some() || config.file_wait == FileWait::Polled;
         if !polls || config.issuers != Issuers::Owner {
             return Ok(None);
         }
-        let ring = Ring::polled(config.submissions, completions, entries, thread).map_err(start_error)?;
+        let ring = Ring::polled(config.submissions, completions, entries, thread, space).map_err(start_error)?;
         if thread.is_some() {
             // The owner can sleep in the main ring when the kernel thread posts a completion.
             ring.register_eventfd(wake.as_raw_fd()).map_err(Error::System)?;
         }
-        let probe = Ring::polled(1, 1, Entries::Narrow, None).map_err(Error::System)?;
+        let probe = Ring::polled(1, 1, Entries::Narrow, None, space).map_err(Error::System)?;
         try_box(Self { ring, probe }).map(Some).map_err(refused)
     }
 

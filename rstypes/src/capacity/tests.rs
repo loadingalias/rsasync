@@ -239,3 +239,24 @@ fn a_bound_above_the_largest_one_counts_as_the_largest_one() {
     drop(all);
     assert_eq!(budget.available(), largest);
 }
+
+/// A runtime charges its budget at its start, before it knows the memory limit of its container. The limit then
+/// holds, and the last unit still frees the budget.
+#[test]
+fn a_lowered_bound_holds_and_the_last_unit_still_frees_the_budget() {
+    let before = held();
+    let budget = Budget::new(NonZeroU64::MAX);
+    let charge = budget.reserve(60).unwrap();
+    let lower = |bound| budget.lower(NonZeroU64::new(bound).unwrap());
+
+    assert!(lower(59).is_err());
+    assert_eq!(budget.bound(), (1 << 61) - 1);
+    lower(100).unwrap();
+    lower(200).unwrap();
+    assert_eq!((budget.bound(), budget.available()), (100, 40));
+
+    drop(budget);
+    assert!(held() > before);
+    drop(charge);
+    assert_eq!(held(), before);
+}

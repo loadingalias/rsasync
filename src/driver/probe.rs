@@ -59,6 +59,7 @@ use std::os::fd::AsRawFd as _;
 
 use super::sys;
 use crate::clock::NativeClock;
+use crate::memory::Space;
 use crate::time::{Instant, Suspend};
 use crate::uring::{Entries, Ring, SetupError, Sqe};
 
@@ -84,7 +85,9 @@ pub(super) fn defect() -> bool {
     if let Some(defect) = DEFECT.get() {
         return *defect;
     }
-    let probed = Ring::new(4, 8, crate::driver::Issuers::Owner, Entries::Narrow)
+    let probed = Space::new()
+        .map_err(|_| SetupError::Failed(io::ErrorKind::OutOfMemory.into()))
+        .and_then(|mut space| Ring::new(4, 8, crate::driver::Issuers::Owner, Entries::Narrow, &mut space))
         .map_err(|error| match error {
             SetupError::Refused(error) | SetupError::Failed(error) => error,
         })

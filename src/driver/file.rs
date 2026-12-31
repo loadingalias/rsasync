@@ -66,7 +66,7 @@ use crate::blocking::Reservation;
 use crate::blocking::{Job, Submitter};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, PoolError, WriteLoan};
 use crate::capacity::Budget;
-use crate::memory::{self, put};
+use crate::memory::{self, List, put};
 use crate::sync::Arc;
 use crate::uring::Sqe;
 use crate::uring::sys::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, IORING_FSYNC_DATASYNC, ORDERED, RWF_DSYNC};
@@ -942,7 +942,7 @@ pub(super) fn finish(held: &mut Held, op: Op, result: i32, abandoned: bool, reso
 
 /// A file operation reached its terminal event: the driver and its file, `resource`, count one
 /// running operation less, and the close of the file goes on when no other runs.
-pub(super) fn ended(resources: &mut Resources, pending: &mut Vec<Resource>, resource: Option<Resource>) {
+pub(super) fn ended(resources: &mut Resources, pending: &mut List<Resource>, resource: Option<Resource>) {
     // Each start of an operation counted it, and this is its one terminal event.
     resources.file_operations -= 1;
     if let Some(resource) = resource

@@ -95,6 +95,10 @@ The default driver tries io_uring. If ring creation returns `EPERM` or `ENOSYS`,
 Set `Config::new().backend(Backend::IoUring)` to make startup fail instead.
 With `kernel.io_uring_disabled=2`, both architectures and both C libraries passed these checks on Linux `7.0.0-1021-aws`.
 
+Linux ends a ring some milliseconds after its driver, and then it interrupts one blocking call of each thread that made
+the ring or used it: the caller of `build()`, and the caller of a `block_on` with I/O. A call with a timeout, such as a
+socket read, then gives `ErrorKind::Interrupted`. Make the call again.
+
 [Zero-copy sends on epoll](epoll.md#zero-copy-sends) remain experimental.
 Use copy sends for adopted TCP sockets. No measurement establishes a size threshold for epoll.
 

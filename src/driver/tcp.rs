@@ -41,7 +41,7 @@ use super::{
 };
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
-use crate::memory::{put, try_box};
+use crate::memory::{List, put, try_box};
 #[cfg(local_io)]
 use crate::sync::Arc;
 #[cfg(linux_kernel)]
@@ -2408,7 +2408,7 @@ pub(super) fn taken(resources: &mut Resources, tag: Tag, id: OpId) {
 
 /// An operation of `resource` ended: the resource needs the home when an operation or a close waits
 /// there.
-pub(super) fn after(resources: &mut Resources, pending: &mut Vec<Resource>, resource: Option<Resource>) {
+pub(super) fn after(resources: &mut Resources, pending: &mut List<Resource>, resource: Option<Resource>) {
     if let Some(resource) = resource
         && let Some(owned) = resources.get(resource)
         && owned.directions.needs_home()

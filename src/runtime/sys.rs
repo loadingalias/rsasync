@@ -96,6 +96,33 @@ pub(super) fn affinity() -> io::Result<CpuSet> {
     Ok(set)
 }
 
+/// `struct sysinfo` of `linux/sysinfo.h`, on a target of 64 bits.
+#[cfg(linux_kernel)]
+#[repr(C)]
+#[derive(Default)]
+struct Memory {
+    _uptime_and_loads: [u64; 4],
+    /// The physical memory that the kernel can use, in units of `unit` bytes.
+    total: u64,
+    _other: [u64; 8],
+    unit: u32,
+    _end: u32,
+}
+
+/// The number of the system call `sysinfo`.
+#[cfg(linux_kernel)]
+const SYSINFO: core::ffi::c_long = crate::kernel::number(99, 179, 116, 116);
+
+/// The physical memory, in bytes: `MemTotal` of `/proc/meminfo`, whose read takes 10 µs.
+#[cfg(linux_kernel)]
+#[expect(unsafe_code, reason = "the kernel writes one `struct sysinfo`")]
+pub(super) fn memory() -> Option<u64> {
+    let mut memory = Memory::default();
+    // SAFETY: the pointer names one `struct sysinfo`.
+    let done = unsafe { syscall(SYSINFO, &raw mut memory) } == 0;
+    memory.total.checked_mul(memory.unit.into()).filter(|_| done)
+}
+
 /// Binds the calling thread to `set`.
 #[cfg(linux_kernel)]
 #[expect(unsafe_code, reason = "the kernel reads at most the mask that the call names")]

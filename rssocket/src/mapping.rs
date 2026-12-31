@@ -9,8 +9,12 @@ use std::os::fd::{AsFd, AsRawFd as _};
 const PROT_READ: c_int = 0x1;
 const PROT_WRITE: c_int = 0x2;
 const MAP_SHARED: c_int = 0x01;
+const MAP_PRIVATE: c_int = 0x02;
 const MAP_ANONYMOUS: c_int = 0x20;
 const MAP_POPULATE: c_int = 0x00_8000;
+
+/// `AT_PAGESZ` of `include/uapi/linux/auxvec.h`.
+const AT_PAGESZ: usize = 6;
 
 #[expect(unsafe_code, reason = "the C library of each Linux target gives these functions")]
 unsafe extern "C" {
@@ -19,6 +23,14 @@ unsafe extern "C" {
     fn mmap(addr: *mut c_void, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     /// `int munmap(void *addr, size_t length)`.
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    /// `unsigned long getauxval(unsigned long type)`.
+    safe fn getauxval(name: usize) -> usize;
+}
+
+/// The bytes of a page of the system.
+#[must_use]
+pub fn page_size() -> usize {
+    getauxval(AT_PAGESZ)
 }
 
 /// Memory that the process shares with the kernel, such as the rings of an `AF_XDP` socket or of
@@ -43,7 +55,7 @@ impl Mapping {
     ///
     /// The error of `mmap`.
     pub fn new(fd: impl AsFd, len: usize, offset: i64) -> io::Result<Self> {
-        Self::map(len, MAP_POPULATE, fd.as_fd().as_raw_fd(), offset)
+        Self::map(len, MAP_SHARED | MAP_POPULATE, fd.as_fd().as_raw_fd(), offset)
     }
 
     /// New zero memory of `len` bytes that starts at a page boundary. A child process shares it, so
@@ -53,7 +65,17 @@ impl Mapping {
     ///
     /// The error of `mmap`.
     pub fn anonymous(len: usize) -> io::Result<Self> {
-        Self::map(len, MAP_ANONYMOUS, -1, 0)
+        Self::map(len, MAP_SHARED | MAP_ANONYMOUS, -1, 0)
+    }
+
+    /// New zero memory of `len` bytes that starts at a page boundary. A page comes from the system at its first
+    /// use. A child process gets a copy of each page that the kernel uses.
+    ///
+    /// # Errors
+    ///
+    /// The error of `mmap`.
+    pub fn private(len: usize) -> io::Result<Self> {
+        Self::map(len, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     }
 
     /// The address of the first byte.
@@ -73,7 +95,7 @@ impl Mapping {
         let protection = PROT_READ | PROT_WRITE;
         // SAFETY: with no requested address, the kernel puts the mapping in unused address space, so
         // the call changes no memory that Rust code uses.
-        let base = unsafe { mmap(ptr::null_mut(), len, protection, MAP_SHARED | flags, fd, offset) };
+        let base = unsafe { mmap(ptr::null_mut(), len, protection, flags, fd, offset) };
         // `MAP_FAILED` is the address `-1`.
         if base.addr() == usize::MAX {
             return Err(io::Error::last_os_error());

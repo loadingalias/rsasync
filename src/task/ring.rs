@@ -123,7 +123,7 @@ impl RingOwner {
     /// # Errors
     ///
     /// As for [`RingOwner::block_on`].
-    pub(crate) fn serve(self, active: Active<'_>, root: impl Future<Output = ()>) -> Result<Ended, Failure> {
+    pub(crate) fn serve(self, active: Active, root: impl Future<Output = ()>) -> Result<Ended, Failure> {
         let lifecycle = self.local.lifecycle.get_or_init(|| active.lifecycle());
         // On failure, hand off movable work after local cleanup and before releasing this owner.
         #[cfg(feature = "movable")]
@@ -224,11 +224,12 @@ impl RingOwner {
         let unused = !started
             && Rc::strong_count(&self.local) == 1
             && (self.local.engine.borrow().timers.as_ref()).is_none_or(|(timers, _)| timers.is_unused());
-        unused.then_some(Resting(self))
+        unused.then(|| Resting::new(self))
     }
 }
 
-/// An owner between two calls of `block_on` on one thread.
+/// An owner that no thread runs: between two calls of `block_on` on one thread, or before the thread of a worker
+/// starts.
 pub(crate) struct Resting(RingOwner);
 
 #[expect(
@@ -236,10 +237,25 @@ pub(crate) struct Resting(RingOwner);
     clippy::non_send_fields_in_send_ty,
     reason = "a resting owner has one pointer"
 )]
-// SAFETY: nothing else points to the owner ([`RingOwner::rest`]), so it moves whole. Another thread can only drop it.
+// SAFETY: this is the one pointer to the owner ([`Resting::new`]), so it moves whole. The pool of a worker also points to
+// its engine, which a gate gives to one thread at a time.
 unsafe impl Send for Resting {}
 
 impl Resting {
+    pub(crate) fn new(owner: RingOwner) -> Self {
+        assert!(Rc::strong_count(&owner.local) == 1, "no task holds an owner that rests");
+        Self(owner)
+    }
+
+    /// The owner of a worker, on its thread. Its home has its ring from the start, so only the buffers of its driver
+    /// know the thread that made it.
+    pub(crate) fn start(self) -> RingOwner {
+        if let Some(driver) = &mut self.0.local.engine.borrow_mut().driver {
+            driver.arrive();
+        }
+        self.0
+    }
+
     /// The owner, on the thread that made it.
     pub(crate) fn resume(self) -> Option<RingOwner> {
         self.0.local.shared().home.is_here().then_some(self.0)

@@ -1,11 +1,10 @@
 //! The home of a task owner on a driver, and the closes that the drops of local resources record there. Only the
 //! owners of `rsasync::task` and the types of `rsasync::local` (the `local` feature) use them.
 
-use alloc::vec::Vec;
 use core::alloc::AllocError;
 
 use super::{Consumer, Driver, Resource, Shared};
-use crate::memory::{reach, room};
+use crate::memory::{List, Space, reach};
 use crate::sync::Arc;
 use crate::table::OpId;
 
@@ -70,21 +69,21 @@ impl Waiter {
     }
 }
 
-/// The consumers of the home operations of a driver: a waiter for each operation slot, which the
-/// driver makes at its start, so a wake needs no allocation.
+/// The consumers of the home operations of a driver: a waiter for each operation slot, whose room the
+/// driver takes at its start, so a wake needs no allocation.
 pub(super) struct Consumers {
     /// The consumer of each operation that starts now: at the home while a local type calls the
     /// driver.
     pub(super) consumer: Consumer,
-    waiters: Vec<Waiter>,
+    waiters: List<Waiter>,
 }
 
 impl Consumers {
     /// No waiter, for `operations` operation slots.
-    pub(super) fn new(operations: u32) -> Result<Self, AllocError> {
+    pub(super) fn new(operations: usize, space: &mut Space) -> Result<Self, AllocError> {
         Ok(Self {
             consumer: Consumer::Any,
-            waiters: room(operations as usize)?,
+            waiters: space.room(operations)?,
         })
     }
 

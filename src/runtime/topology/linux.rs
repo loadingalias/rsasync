@@ -21,6 +21,9 @@ use crate::memory::items;
 /// in its longest form is about 20 KiB.
 const READ_LIMIT: u64 = 64 << 10;
 
+/// The most bytes that one read of such a file gives: the smallest page of Linux.
+const PAGE: usize = 4096;
+
 /// The most cache indexes of one CPU that the discovery reads.
 const CACHE_INDEXES: u32 = 16;
 
@@ -38,9 +41,9 @@ const INTERFACES: u32 = 4096;
 /// one PCI function.
 const VECTORS: u32 = 2048;
 
-/// Reads the facts of this host that a plan with `placement` uses, or each fact with no placement. Gives
-/// `AllocError` when the allocator refuses their memory.
-pub(in crate::runtime) fn discover(placement: Option<&Placement>, quota: Quota) -> Result<Host, AllocError> {
+/// Reads the facts of this host that a plan with `placement` uses, or each fact with no placement, but not the
+/// quota, which [`limits`] gives. Gives `AllocError` when the allocator refuses their memory.
+pub(in crate::runtime) fn discover(placement: Option<&Placement>) -> Result<Host, AllocError> {
     let mut buffer = Vec::new();
     let allowed = sys::affinity().ok();
     let cpus = allowed.clone().unwrap_or_default();
@@ -80,7 +83,7 @@ pub(in crate::runtime) fn discover(placement: Option<&Placement>, quota: Quota) 
         core,
         domain,
         node,
-        quota,
+        quota: Quota::Unknown,
         network_interrupts: None,
     };
     if matches!(placement, None | Some(Placement::Dedicated)) {
@@ -110,15 +113,20 @@ fn label(labels: &mut [Option<u32>], set: Option<CpuSet>) {
 
 /// The CPUs that share the last cache of `cpu`: the kernel gives the caches from the first level to the last.
 fn last_level_cache(buffer: &mut Vec<u8>, cpu: u32) -> Result<Option<CpuSet>, AllocError> {
-    let mut last = None;
-    for index in 0..CACHE_INDEXES {
+    // Most CPUs have the indexes 0 to 3, so the search starts at the last of them.
+    const USUAL: u32 = 3;
+    let mut read = |index: u32| {
         let path = format_args!("/sys/devices/system/cpu/cpu{cpu}/cache/index{index}/shared_cpu_list");
-        let Some(list) = read_at(buffer, path)? else {
-            break;
-        };
-        last = cpu_list(list);
+        Ok(read_at(buffer, path)?.map(cpu_list))
+    };
+    let mut last = read(USUAL)?;
+    let mut index = if last.is_some() { USUAL + 1 } else { 0 };
+    while index < CACHE_INDEXES
+        && let next @ Some(_) = read(index)?
+    {
+        (index, last) = (index + 1, next);
     }
-    Ok(last)
+    Ok(last.flatten())
 }
 
 /// The CPUs of each interrupt of a network device, or `None` if no interrupt gave its CPUs, or a list
@@ -163,15 +171,14 @@ fn fires(buffer: &mut Vec<u8>, irq: u32, cpus: &mut Option<CpuSet>) -> Result<()
     Ok(())
 }
 
-/// The physical memory, and the smallest `memory.max` or `memory.high` and the smallest `cpu.max` on the
-/// cgroup v2 path of the process.
-pub(in crate::runtime) fn limits() -> Result<Limits, AllocError> {
+/// The physical memory, the smallest `memory.max` or `memory.high`, and for a plan of one or more `threads`,
+/// the smallest `cpu.max` on the cgroup v2 path of the process.
+pub(in crate::runtime) fn limits(threads: u32) -> Result<Limits, AllocError> {
     const ROOT: &str = "/sys/fs/cgroup";
     const FILES: [&str; 3] = ["/memory.max", "/memory.high", "/cpu.max"];
+    let files = if threads == 0 { &FILES[..2] } else { &FILES };
     let mut buffer = Vec::new();
-    // The first line is `MemTotal:`, in KiB.
-    let machine = read(&mut buffer, "/proc/meminfo")?
-        .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024));
+    let machine = sys::memory();
     let mut limits = Limits {
         machine,
         group: None,
@@ -190,7 +197,7 @@ pub(in crate::runtime) fn limits() -> Result<Limits, AllocError> {
     directory.push_str(group.trim_end_matches('/'));
     for _ in 0..CGROUP_DEPTH {
         let len = directory.len();
-        for file in FILES {
+        for file in files {
             directory.push_str(file);
             let text = read(&mut buffer, &directory)?;
             directory.truncate(len);
@@ -232,17 +239,15 @@ fn read<'a>(buffer: &'a mut Vec<u8>, path: &str) -> Result<Option<&'a str>, Allo
         return Ok(None);
     };
     let mut len = 0;
-    // Each pass reads at least one byte or ends, and `READ_LIMIT` bounds the bytes.
-    loop {
-        if len == buffer.len() {
-            if len as u64 > READ_LIMIT {
-                return Ok(None);
-            }
-            buffer.try_reserve(len.max(256)).map_err(|_| AllocError)?;
-            buffer.resize(buffer.capacity(), 0);
+    // The kernel gives the text of such a file in full pages, so a shorter read is the last one. `READ_LIMIT` bounds
+    // the bytes.
+    while len == buffer.len() {
+        if len as u64 > READ_LIMIT {
+            return Ok(None);
         }
+        buffer.try_reserve(PAGE).map_err(|_| AllocError)?;
+        buffer.resize(len + PAGE, 0);
         match file.read(&mut buffer[len..]) {
-            Ok(0) => break,
             Ok(read) => len += read,
             Err(_) => return Ok(None),
         }

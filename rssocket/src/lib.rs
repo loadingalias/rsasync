@@ -54,7 +54,7 @@ pub mod xdp;
 #[cfg(socket_io)]
 pub use addr::{AF_INET, AF_INET6, SaFamily, SockAddrIn, SockAddrIn6, SockAddrInet, SockAddrStorage};
 #[cfg(all(feature = "std", linux_kernel))]
-pub use mapping::Mapping;
+pub use mapping::{Mapping, page_size};
 #[cfg(all(feature = "xdp", linux_kernel, target_os = "linux"))]
 pub use rstypes::{buffer, capacity};
 #[cfg(all(socket_io, unix))]

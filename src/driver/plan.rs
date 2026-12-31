@@ -32,23 +32,41 @@ const TICKET: u64 = 160 << 10;
 pub(crate) struct Tickets {
     /// The tickets of the connections that the listeners accept.
     accepts: Budget,
-    /// The memory of the other connections and of larger buffers. `None` when the system bounds the
-    /// memory of its sockets.
+    /// The memory of the other connections and of larger buffers. It keeps [`NO_LIMIT`] when the system bounds
+    /// the memory of its sockets.
     #[cfg(linux_kernel)]
-    rest: Option<Budget>,
+    rest: Budget,
 }
 
+/// The bound of a budget with no limit.
+#[cfg(linux_kernel)]
+const NO_LIMIT: u64 = (1 << 61) - 1;
+
 impl Tickets {
-    /// The tickets of a runtime of `workers` workers with a driver of `config` each. The listeners can use
-    /// three quarters of the resource slots and of the descriptors, and `connections` or three quarters of the
-    /// `memory`. The other connections and larger buffers get the rest of it, a quarter or more.
-    pub(crate) fn new(
+    /// Tickets with no limit. The drivers get them before the start knows the limits of the system.
+    pub(crate) fn new() -> Result<Self, AllocError> {
+        Ok(Self {
+            accepts: Budget::try_new(NonZeroU64::MAX)?,
+            #[cfg(linux_kernel)]
+            rest: Budget::try_new(NonZeroU64::MAX)?,
+        })
+    }
+
+    /// Limits the tickets, before the first connection, for a runtime of `workers` workers with a driver of
+    /// `config` each. The listeners can use three quarters of the resource slots and of the descriptors, and
+    /// `connections` or three quarters of the `memory`. The other connections and larger buffers get the rest of
+    /// it, a quarter or more. Gives the most connections that the listeners accept at one time.
+    pub(crate) fn limit(
+        &self,
         config: &Config,
         workers: u32,
         connections: Option<NonZeroU32>,
         memory: Option<u64>,
-    ) -> Result<Self, AllocError> {
-        let budget = |bytes: u64| Budget::try_new(NonZeroU64::new(bytes.max(TICKET)).unwrap_or(NonZeroU64::MIN));
+    ) -> u64 {
+        let limit = |budget: &Budget, bytes: u64| {
+            let bytes = NonZeroU64::new(bytes.max(TICKET)).unwrap_or(NonZeroU64::MIN);
+            budget.lower(bytes).expect("no connection has a ticket yet");
+        };
         let slots = u64::from(config.resources) * u64::from(workers.max(1));
         let most = match (connections, memory) {
             (Some(connections), _) => u64::from(connections.get()),
@@ -56,24 +74,24 @@ impl Tickets {
             (None, None) => u64::MAX,
         };
         let accepts = most.min(slots.min(descriptors(slots)) * 3 / 4) * TICKET;
-        Ok(Self {
-            accepts: budget(accepts)?,
-            #[cfg(linux_kernel)]
-            rest: memory
-                .map(|memory| budget(memory.saturating_sub(accepts).max(memory / 4)))
-                .transpose()?,
-        })
+        limit(&self.accepts, accepts);
+        #[cfg(linux_kernel)]
+        if let Some(memory) = memory {
+            limit(&self.rest, memory.saturating_sub(accepts).max(memory / 4));
+        }
+        self.accepts.bound() / TICKET
     }
 
-    /// The most connections that the listeners accept at one time.
-    pub(crate) fn accepts(&self) -> u64 {
-        self.accepts.bound() / TICKET
+    /// The memory of the other connections, or `None` when the system bounds the memory of its sockets.
+    #[cfg(linux_kernel)]
+    fn rest(&self) -> Option<&Budget> {
+        (self.rest.bound() < NO_LIMIT).then_some(&self.rest)
     }
 
     /// The first send buffer of a connection, when the tickets pay for it.
     pub(super) fn first_send(&self) -> Option<u32> {
         cfg_select! {
-            linux_kernel => self.rest.as_ref().map(|_| buffers::FIRST[super::Half::Write as usize]),
+            linux_kernel => self.rest().map(|_| buffers::FIRST[super::Half::Write as usize]),
             _ => None,
         }
     }
@@ -90,7 +108,7 @@ impl Tickets {
         memory.map(|memory| Ticket {
             _memory: memory.expect("the accepts have one ticket or more"),
             #[cfg(linux_kernel)]
-            buffers: self.rest.as_ref().and_then(Buffers::new),
+            buffers: self.rest().and_then(Buffers::new),
         })
     }
 
@@ -100,7 +118,7 @@ impl Tickets {
     pub(super) fn own(&self) -> Result<Option<Ticket>, Reason> {
         cfg_select! {
             linux_kernel => {
-                let Some(rest) = &self.rest else {
+                let Some(rest) = self.rest() else {
                     return Ok(None);
                 };
                 let memory = rest.reserve(TICKET).or_else(|_| self.accepts.reserve(TICKET));

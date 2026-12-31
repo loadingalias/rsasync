@@ -40,7 +40,7 @@ pub(crate) use {
 
 #[cfg(all(test, loom, feature = "driver"))]
 pub(crate) use loom::cell::MutPtr;
-#[cfg(all(not(all(test, loom)), feature = "driver"))]
+#[cfg(all(not(all(test, loom)), io_driver))]
 pub(crate) use native::MutPtr;
 
 /// The atomics of loom, each with a condition variable that every access notifies first, so that loom sees
@@ -298,7 +298,7 @@ mod native {
         }
 
         /// A pointer to the value, for exclusive access until the pointer drops.
-        #[cfg(feature = "driver")]
+        #[cfg(io_driver)]
         #[expect(clippy::missing_const_for_fn, reason = "the loom form is not `const`")]
         pub(crate) fn get_mut(&self) -> MutPtr<T> {
             MutPtr(self.0.get())
@@ -306,10 +306,10 @@ mod native {
     }
 
     /// The pointer of [`UnsafeCell::get_mut`].
-    #[cfg(feature = "driver")]
+    #[cfg(io_driver)]
     pub(crate) struct MutPtr<T: ?Sized>(*mut T);
 
-    #[cfg(feature = "driver")]
+    #[cfg(io_driver)]
     impl<T: ?Sized> MutPtr<T> {
         /// The value.
         ///

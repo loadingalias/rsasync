@@ -3,12 +3,16 @@ use core::assert_matches;
 use core::task::{Context, Poll, Waker};
 
 use super::{Entry, Gone};
+use crate::memory::Space;
 use crate::sync::{Arc, thread};
 use crate::table::{OpId, Shape, Table};
 
 /// An operation of a table with one slot.
 fn operation() -> OpId {
-    Table::new(1).unwrap().begin((), Shape::Single).expect("one free slot")
+    Table::new(1, &mut Space::new().unwrap())
+        .unwrap()
+        .begin((), Shape::Single)
+        .expect("one free slot")
 }
 
 /// Unparks a loom thread.

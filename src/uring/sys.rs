@@ -27,6 +27,9 @@ pub(crate) const ENOSYS: i32 = 38;
 pub(super) const ETIME: i32 = 62;
 /// `EAGAIN` (`include/uapi/asm-generic/errno-base.h`): the call would wait.
 pub(super) const EAGAIN: i32 = 11;
+/// The ring is disabled (`errno.h`).
+#[cfg(linux_kernel)]
+pub(super) const EBADFD: i32 = 77;
 
 /// The kernel finds the completions of the ring only when it asks the device, in an enter or in
 /// the thread of the ring.
@@ -42,6 +45,9 @@ pub(super) const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 /// The ring uses the thread of the ring `wq_fd`.
 #[cfg(linux_kernel)]
 pub(super) const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
+/// The ring takes no entry before `IORING_REGISTER_ENABLE_RINGS`, whose thread becomes its one issuer.
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
 pub(super) const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 /// The submission entries have 128 bytes, and the completion entries 32.
 #[cfg(linux_kernel)]
@@ -50,6 +56,12 @@ pub(super) const IORING_SETUP_SQE128: u32 = 1 << 10;
 pub(super) const IORING_SETUP_CQE32: u32 = 1 << 11;
 pub(super) const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 pub(super) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+/// The queues are at `cq_off.user_addr`, and the submission entries at `sq_off.user_addr` (Linux 6.5).
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
+/// The place in the queue is the index of the entry, with no array between them (Linux 6.6).
+#[cfg(linux_kernel)]
+pub(super) const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
 
 pub(super) const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 pub(super) const IORING_FEAT_NODROP: u32 = 1 << 1;
@@ -88,10 +100,15 @@ pub(super) const IORING_RSRC_REGISTER_SPARSE: u32 = 1;
 pub(super) const IORING_REGISTER_EVENTFD: u32 = 4;
 pub(super) const IORING_UNREGISTER_EVENTFD: u32 = 5;
 pub(super) const IORING_REGISTER_PROBE: u32 = 8;
+#[cfg(linux_kernel)]
+pub(super) const IORING_REGISTER_ENABLE_RINGS: u32 = 12;
 pub(super) const IORING_REGISTER_PBUF_RING: u32 = 22;
 /// The clock of the timeouts of the waits of the ring (`struct io_uring_clock_register`), Linux
 /// 6.12.
 pub(super) const IORING_REGISTER_CLOCK: u32 = 29;
+/// Linux 6.13.
+#[cfg(linux_kernel)]
+pub(super) const IORING_REGISTER_MEM_REGION: u32 = 34;
 /// `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` (`include/uapi/linux/time.h`).
 pub(super) const CLOCK_MONOTONIC: u32 = 1;
 pub(super) const CLOCK_BOOTTIME: u32 = 7;
@@ -215,7 +232,7 @@ pub(crate) const FALLOC_FL_PUNCH_HOLE: u32 = 0x2;
 
 /// `struct io_sqring_offsets`. Linux 6.5 renamed `resv2` to `user_addr`.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct SqOffsets {
     pub(super) head: u32,
     pub(super) tail: u32,
@@ -230,7 +247,7 @@ pub(super) struct SqOffsets {
 
 /// `struct io_cqring_offsets`. Linux 6.5 renamed `resv2` to `user_addr`.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct CqOffsets {
     pub(super) head: u32,
     pub(super) tail: u32,
@@ -245,7 +262,7 @@ pub(super) struct CqOffsets {
 
 /// `struct io_uring_params`.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Params {
     pub(super) sq_entries: u32,
     pub(super) cq_entries: u32,

@@ -161,8 +161,9 @@ impl Choice {
 pub(super) struct Idle {
     choice: Choice,
     clock: ThreadClock,
-    /// The CPU time of the thread at the start of the epoch.
-    start: u64,
+    /// The CPU time of the thread at the start of the epoch, or `None` before the first wait: another
+    /// thread can have made the driver.
+    start: Option<u64>,
     completions: u64,
     bytes: u64,
     gathers: u64,
@@ -178,12 +179,11 @@ impl Idle {
     /// thread. A kernel that cannot gather leaves only the look to try.
     pub(super) fn new(ring: &Ring) -> Option<Self> {
         let gather = if ring.gathers() { Wait::Gather } else { Wait::Look };
-        let clock = ThreadClock::new()?;
         Some(Self {
             choice: Choice::new([Wait::Sleep, Wait::Look, gather]),
-            clock,
-            start: clock.now(),
-            completions: 0,
+            clock: ThreadClock::new()?,
+            start: None,
+            completions: EPOCH,
             bytes: 0,
             gathers: 0,
             files: 0,
@@ -222,9 +222,11 @@ impl Idle {
     pub(super) fn wait(&mut self, ring: &mut Ring, running: u32, until: Option<Until>) -> io::Result<u32> {
         if self.completions >= EPOCH {
             let now = self.clock.now();
-            let cpu = now.saturating_sub(self.start);
-            self.choice.end(cpu, self.completions, self.bytes, self.gathers);
-            (self.start, self.completions, self.bytes, self.gathers) = (now, 0, 0, 0);
+            if let Some(start) = self.start {
+                let cpu = now.saturating_sub(start);
+                self.choice.end(cpu, self.completions, self.bytes, self.gathers);
+            }
+            (self.start, self.completions, self.bytes, self.gathers) = (Some(now), 0, 0, 0);
         }
         let (count, gather) = self.gather_until(running);
         let mut wait = self.choice.wait();

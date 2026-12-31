@@ -3,7 +3,6 @@
 //! with pending notices detaches: its close returns, and a reset ends its wait at the drain limit.
 
 use alloc::collections::VecDeque;
-use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -20,6 +19,7 @@ use super::{
 };
 use crate::buffer::{Buffer as _, Lease};
 use crate::clock::NativeClock;
+use crate::memory::List;
 use crate::sync::Arc;
 use crate::table::{Event, OpId, Outcome, Shape, Table};
 use crate::time::{Deadline, Suspend};
@@ -411,7 +411,7 @@ pub(in crate::driver) fn notified(
     shared: &Shared,
     table: &mut Table<Tag>,
     resources: &mut Resources,
-    pending: &mut Vec<Resource>,
+    pending: &mut List<Resource>,
     loan: OpId,
     copied: bool,
 ) {

@@ -92,7 +92,7 @@ fn a_gather_waits_for_an_eighth_of_the_reads_and_not_beside_requests() {
     let mut idle = Idle {
         choice: Choice::new([Wait::Sleep, Wait::Look, Wait::Gather]),
         clock,
-        start: 0,
+        start: Some(0),
         completions: 0,
         bytes: 0,
         gathers: 0,

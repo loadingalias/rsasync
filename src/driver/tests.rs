@@ -55,6 +55,8 @@ use super::{Ended, PipeReader};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
 use crate::capacity::{Budget, Permit};
 #[cfg(linux_kernel)]
+use crate::memory::Space;
+#[cfg(linux_kernel)]
 use crate::uring::Ring;
 
 #[cfg(all(movable_io, linux_kernel))]
@@ -975,7 +977,14 @@ fn the_probe_finds_the_eventfd_defect_on_the_kernels_that_have_it() {
     }
     if expected == Some(true) {
         // A first wait of zero ends before the grace period of the first signal.
-        let mut ring = Ring::new(4, 8, crate::driver::Issuers::Owner, crate::uring::Entries::Narrow).unwrap();
+        let mut ring = Ring::new(
+            4,
+            8,
+            crate::driver::Issuers::Owner,
+            crate::uring::Entries::Narrow,
+            &mut Space::new().unwrap(),
+        )
+        .unwrap();
         let wake = File::from(eventfd().unwrap());
         ring.register_eventfd(wake.as_raw_fd()).unwrap();
         let defect = probe::probe(&mut ring, &wake, core::time::Duration::ZERO).unwrap();

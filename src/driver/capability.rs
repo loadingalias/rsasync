@@ -278,10 +278,9 @@ pub enum Files {
     Plain,
     /// A place of a file table that the ring registers at its start, one for each resource slot:
     /// the kernel takes no reference of the file for an operation. Only io_uring has the table.
-    /// The ring uses it only where a probe at its start finds that the kernel frees the file of a
-    /// place when the place empties, also while other operations of the table run, so that a
-    /// close closes its file at once. Linux 6.1 does not, and the driver then names the plain
-    /// descriptors. File data, sync, space and length changes can use the table. Path operations,
+    /// From Linux 6.13, the kernel frees the file of a place as the place empties, so a close closes
+    /// its file at once. On an earlier kernel, the driver names the plain descriptors.
+    /// File data, sync, space and length changes can use the table. Path operations,
     /// blocking jobs, movable resources and failed registrations keep their plain descriptors.
     Registered,
 }

@@ -16,29 +16,28 @@
 //!   resources stay. At the terminal event, the table gives them back to the driver, which applies
 //!   the abandoned rule.
 //! - Requests from other threads: [`Requests::post`] records a cancel or the end of interest in the
-//!   one request entry of the slot, with no allocation, and the home takes them with
-//!   [`Table::take_requests`]. A cancel result changes nothing: the operation waits for its own
+//!   one request entry of the slot, with no allocation. The home takes them with [`Requests::take`], and
+//!   [`Table::apply`] checks each one. A cancel result changes nothing: the operation waits for its own
 //!   terminal event.
 //!
 //! The backends give each completion to [`Table::complete`] as a backend-neutral [`Event`]. A test
 //! gives the same transitions its own events, in any order, and any cancel result.
 //!
 //! A slot holds `T` inline, in memory that the table allocates once, so `T` keeps its address
-//! while the operation runs. The table makes a slot at its first use, so a large limit costs no
-//! memory before the operations need it.
+//! while the operation runs. The table makes a slot and its request entry at the first use, so a large
+//! limit costs no memory before the operations need it.
 
 #[cfg(all(test, loom))]
 mod explore;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::alloc::AllocError;
+use core::fmt;
 use core::mem::{self, ManuallyDrop};
 use core::num::NonZeroU64;
 
-use crate::memory::{items, room};
+use crate::memory::{Groups, List, Space};
 use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, try_arc};
 
@@ -199,7 +198,7 @@ pub(crate) enum Request {
     EndInterest,
 }
 
-/// What [`Table::take_requests`] gives to the driver.
+/// What [`Table::apply`] gives to the driver.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Taken<T> {
     /// Submit a cancel of the operation for `Cause`, with [`OpId::cancel_user_data`].
@@ -284,7 +283,7 @@ impl<T> Slot<T> {
 /// The operation table of one home driver. It stays on that thread.
 pub(crate) struct Table<T> {
     /// The slots that operations used, with room for `limit`.
-    slots: Vec<Slot<T>>,
+    slots: List<Slot<T>>,
     limit: u32,
     /// The slot that freed last.
     free: u32,
@@ -294,16 +293,15 @@ pub(crate) struct Table<T> {
 }
 
 impl<T> Table<T> {
-    /// A table of `slots` operations. It allocates here, one time, or refuses when the allocator
-    /// refuses.
+    /// A table of `slots` operations in `space`. It refuses when the allocator refuses.
     ///
     /// # Panics
     ///
     /// If `slots` is above [`MAX_SLOTS`].
-    pub(crate) fn new(slots: u32) -> Result<Self, AllocError> {
+    pub(crate) fn new(slots: u32, space: &mut Space) -> Result<Self, AllocError> {
         assert!(slots <= MAX_SLOTS, "an operation table has at most 2^30 slots");
         Ok(Self {
-            slots: room(slots as usize)?,
+            slots: space.room(slots as usize)?,
             limit: slots,
             free: NIL,
             used: 0,
@@ -342,13 +340,8 @@ impl<T> Table<T> {
     /// interest. Refuses when no slot is free.
     #[inline(always)]
     pub(crate) fn begin(&mut self, resources: T, shape: Shape) -> Option<OpId> {
-        if self.free == NIL && !self.is_full() {
-            self.free = self.used;
-            self.slots.push(Slot {
-                generation: 0,
-                next_free: NIL,
-                state: State::Free,
-            });
+        if self.free == NIL {
+            self.make()?;
         }
         let index = self.free;
         let slot = self.slots.get_mut(index as usize)?;
@@ -363,6 +356,23 @@ impl<T> Table<T> {
             phase: Phase::Live { shape, interest: true },
         };
         Some(OpId::new(index, slot.generation))
+    }
+
+    /// Makes the next slot and its request entry. `None` when no slot is left, or when the allocator
+    /// refuses.
+    #[cold]
+    fn make(&mut self) -> Option<()> {
+        if self.is_full() {
+            return None;
+        }
+        self.requests.reach(self.used)?;
+        self.free = self.used;
+        self.slots.push(Slot {
+            generation: 0,
+            next_free: NIL,
+            state: State::Free,
+        });
+        Some(())
     }
 
     /// Takes back the resources of an operation that the backend refused to submit, so that no
@@ -517,27 +527,19 @@ impl<T> Table<T> {
         self.claim(id)
     }
 
-    /// Takes the requests that other threads posted, and applies each one that names a live
-    /// operation. An end of interest applies first. A cancel of a running operation goes to `on`
-    /// for the backend.
-    pub(crate) fn take_requests(&mut self, mut on: impl FnMut(Taken<T>)) {
-        let requests = self.requests.clone();
-        requests.take(|id, request| match request {
-            Request::EndInterest => {
-                if let Some(ended) = self.end_interest(id) {
-                    on(Taken::Abandoned(id, ended));
-                }
-            }
+    /// Applies `request`, which [`Requests::take`] gave for the operation `id`. Gives what the driver
+    /// has to do, or `None` when the operation ended before it, or keeps its resources to its end.
+    pub(crate) fn apply(&mut self, id: OpId, request: Request) -> Option<Taken<T>> {
+        match request {
+            Request::EndInterest => self.end_interest(id).map(|ended| Taken::Abandoned(id, ended)),
             Request::Cancel(cause) => {
                 let live = self.runs(id);
                 // The close of a movable stream names the last release slot of its send queue.
                 #[cfg(linux_kernel)]
                 let live = live || self.releases_at(id);
-                if live {
-                    on(Taken::Cancel(id, cause));
-                }
+                live.then_some(Taken::Cancel(id, cause))
             }
-        });
+        }
     }
 
     /// The resources of the operation `id` while its slot holds them, or `None` for a stale
@@ -635,7 +637,7 @@ struct Entry {
 }
 
 struct Shared {
-    entries: Box<[Entry]>,
+    entries: Groups<Entry>,
     /// The list of the entries that hold requests, linked by `next`.
     head: AtomicU32,
 }
@@ -644,18 +646,29 @@ struct Shared {
 #[derive(Clone)]
 pub(crate) struct Requests(Arc<Shared>);
 
+impl fmt::Debug for Requests {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Requests").finish_non_exhaustive()
+    }
+}
+
 impl Requests {
-    /// A list for the slots `0..slots` of a table. It allocates here, one time, or refuses when
-    /// the allocator refuses.
+    /// A list for the slots `0..slots` of a table, or a refusal of the allocator.
     pub(crate) fn new(slots: u32) -> Result<Self, AllocError> {
-        let entries = items(slots, |_| Entry {
-            word: AtomicU64::new(0),
-            next: AtomicU32::new(NIL),
-        })?;
         Ok(Self(try_arc(Shared {
-            entries,
+            entries: Groups::new(slots)?,
             head: AtomicU32::new(NIL),
         })?))
+    }
+
+    /// Makes the entry of the slot `index` before the slot has an operation, so that no post
+    /// allocates. `None` when the allocator refuses.
+    pub(crate) fn reach(&self, index: u32) -> Option<()> {
+        let entry = |_| Entry {
+            word: AtomicU64::new(0),
+            next: AtomicU32::new(NIL),
+        };
+        self.0.entries.reach(index, entry).map(|_| ())
     }
 
     /// Takes each entry that holds requests, at the home, and gives `on` the identity that it
@@ -680,7 +693,7 @@ impl Requests {
     pub(crate) fn take_bits(&self, mut on: impl FnMut(OpId, u64)) {
         // Acquire: each poster wrote the `next` of its entry before its release of the head.
         let mut index = self.0.head.swap(NIL, Ordering::Acquire);
-        while let Some(entry) = self.0.entries.get(index as usize) {
+        while let Some(entry) = self.0.entries.get(index) {
             // Read before the take of the word: after it, a poster can link the entry again.
             let next = entry.next.load(Ordering::Relaxed);
             // AcqRel: a poster that sees the entry empty after this swap links it again, and the
@@ -714,11 +727,11 @@ impl Requests {
     /// Combine requests for the same operation. Ignore a request for an older generation. `bits` is
     /// below [`QUEUED`].
     pub(crate) fn post_bits(&self, id: OpId, bits: u64) {
-        let Some(entry) = self.0.entries.get(id.index() as usize) else {
+        let Some(entry) = self.0.entries.get(id.index()) else {
             return;
         };
         let own = u64::from(id.generation()) << 32 | QUEUED;
-        // AcqRel: see `Table::take_requests`.
+        // AcqRel: see `Requests::take_bits`.
         let posted = entry.word.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
             let held = (word >> 32) as u32;
             if word == 0 {

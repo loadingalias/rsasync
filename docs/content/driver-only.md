@@ -483,15 +483,12 @@ a file reference for each call. Close empties the place before it closes the des
 - Path operations keep the ordinary descriptor. This includes `statx` with an empty path, which
   reads a file's length. Blocking jobs and movable files always use ordinary descriptors.
 
-A close closes its file at once only when the kernel frees the file of an emptied place at once.
-Linux 6.1 frees it up to one second later. A kernel that frees the files of emptied places in
-their order frees each one only after each earlier operation of the table ends, so one idle
-receive keeps each closed socket open. At its start, the driver probes the release itself: it
-empties one place while an operation runs on another place. Where the probe fails, the driver
-names the plain descriptors. The probe passed on Linux 7.0 and failed on Linux 6.1.
+From Linux 6.13, the kernel frees the file of an emptied place at once, so a close closes its file at
+once. An earlier kernel frees it only after each earlier operation of the table ends, so one idle
+receive would keep each closed socket open. There, each driver names the plain descriptors.
 
-- `Report::files()` gives the table in use. It is `Files::Plain` on epoll, when the kernel refuses
-  the table, and when the probe fails.
+- `Report::files()` gives the table in use. It is `Files::Plain` on epoll, before Linux 6.13, and when the
+  kernel refuses the table.
 - A resource whose registration fails keeps its plain descriptor, and its operations run on it, with
   no refusal. Under controlled delivery, `Control::fail_next_registration()` makes that failure.
 

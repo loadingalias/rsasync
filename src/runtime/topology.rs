@@ -67,7 +67,10 @@ impl Host {
     ///
     /// `AllocError` when the allocator refuses the memory of the facts.
     pub fn read() -> Result<Self, AllocError> {
-        discover(None, limits()?.quota)
+        Ok(Self {
+            quota: limits(1)?.quota,
+            ..discover(None)?
+        })
     }
 
     /// The CPUs that are online, or `None` if the host did not say.
@@ -228,7 +231,7 @@ fn labelled(labels: &[Option<u32>], label: u32) -> CpuSet {
 /// The runtime reads no limit of the process.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[expect(clippy::unnecessary_wraps, reason = "the reader of Linux allocates")]
-pub(super) const fn limits() -> Result<Limits, AllocError> {
+pub(super) const fn limits(_threads: u32) -> Result<Limits, AllocError> {
     Ok(Limits {
         machine: None,
         group: None,
@@ -243,7 +246,7 @@ pub(super) const fn limits() -> Result<Limits, AllocError> {
     clippy::unnecessary_wraps,
     reason = "the discovery of Linux allocates its facts, and the start refuses at its `AllocError`"
 )]
-pub(super) fn discover(_placement: Option<&Placement>, quota: Quota) -> Result<Host, AllocError> {
+pub(super) fn discover(_placement: Option<&Placement>) -> Result<Host, AllocError> {
     let online = std::thread::available_parallelism().ok().map(|count| {
         let mut set = CpuSet::new();
         for cpu in 0..u32::try_from(count.get()).unwrap_or(MAX_CPUS).min(MAX_CPUS) {
@@ -258,7 +261,7 @@ pub(super) fn discover(_placement: Option<&Placement>, quota: Quota) -> Result<H
         core: Box::default(),
         domain: Box::default(),
         node: Box::default(),
-        quota,
+        quota: Quota::Unknown,
         network_interrupts: None,
     })
 }

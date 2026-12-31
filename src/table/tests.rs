@@ -6,6 +6,7 @@ use core::num::NonZeroU64;
 
 use super::{Cause, Event, Outcome, Request, Shape, Table, Taken};
 use crate::capacity::{Budget, Permit};
+use crate::memory::Space;
 
 /// `ENOENT`, `EALREADY`, and `ECANCELED` (`include/uapi/asm-generic/errno-base.h` and `errno.h`).
 pub(crate) const ENOENT: i32 = 2;
@@ -85,9 +86,11 @@ const fn more(result: i32) -> Event {
     Event { result, more: true }
 }
 
-fn taken(table: &mut Table<Recorded>) -> Vec<Taken<Recorded>> {
+fn taken<T>(table: &mut Table<T>) -> Vec<Taken<T>> {
     let mut taken = Vec::new();
-    table.take_requests(|request| taken.push(request));
+    table
+        .requests()
+        .take(|id, request| taken.extend(table.apply(id, request)));
     taken
 }
 
@@ -96,7 +99,7 @@ fn taken(table: &mut Table<Recorded>) -> Vec<Taken<Recorded>> {
 #[test]
 fn interest_that_ends_first_releases_the_buffer_and_charge_at_the_terminal_completion() {
     let (log, budget) = (Log::default(), budget());
-    let mut table = Table::new(4).unwrap();
+    let mut table = Table::new(4, &mut Space::new().unwrap()).unwrap();
     let id = table
         .begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single)
         .unwrap();
@@ -114,7 +117,7 @@ fn interest_that_ends_first_releases_the_buffer_and_charge_at_the_terminal_compl
 #[test]
 fn a_stale_identity_after_slot_reuse_changes_nothing() {
     let (log, budget) = (Log::default(), budget());
-    let mut table = Table::new(1).unwrap();
+    let mut table = Table::new(1, &mut Space::new().unwrap()).unwrap();
     let old = table
         .begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single)
         .unwrap();
@@ -147,7 +150,7 @@ fn a_stale_identity_after_slot_reuse_changes_nothing() {
 #[test]
 fn a_stale_request_cannot_hide_a_cancel_across_generation_rollover() {
     const REUSES: u32 = 4096;
-    let mut table = Table::new(1).unwrap();
+    let mut table = Table::new(1, &mut Space::new().unwrap()).unwrap();
     // Start the free slot one operation before rollover.
     let first = table.begin(0, Shape::Single).unwrap();
     table.withdraw(first);
@@ -164,9 +167,7 @@ fn a_stale_request_cannot_hide_a_cancel_across_generation_rollover() {
         requests.post(old, Request::EndInterest);
         requests.post(id, Request::Cancel(Cause::Consumer));
         requests.post(previous, Request::Cancel(Cause::Close));
-        let mut cancel = None;
-        table.take_requests(|request| assert!(cancel.replace(request).is_none()));
-        assert_eq!(cancel, Some(Taken::Cancel(id, Cause::Consumer)));
+        assert_eq!(taken(&mut table), [Taken::Cancel(id, Cause::Consumer)]);
 
         assert_eq!(table.complete(id.cancel_user_data(), done(0)), Outcome::CancelResult);
         assert_eq!(table.claim(id), None);
@@ -184,7 +185,7 @@ fn each_cancel_result_waits_for_the_completion_of_its_target() {
     for result in [0, -EALREADY, -ENOENT] {
         for result_first in [true, false] {
             let (log, budget) = (Log::default(), budget());
-            let mut table = Table::new(1).unwrap();
+            let mut table = Table::new(1, &mut Space::new().unwrap()).unwrap();
             let id = table
                 .begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single)
                 .unwrap();
@@ -215,7 +216,7 @@ fn each_cancel_result_waits_for_the_completion_of_its_target() {
 #[test]
 fn each_shape_releases_its_resources_once_at_its_terminal_event() {
     let (log, budget) = (Log::default(), budget());
-    let mut table = Table::new(1).unwrap();
+    let mut table = Table::new(1, &mut Space::new().unwrap()).unwrap();
     let begin =
         |table: &mut Table<Recorded>, shape| table.begin(Recorded::new(&log, &budget, Vec::new()), shape).unwrap();
 
@@ -240,7 +241,7 @@ fn each_shape_releases_its_resources_once_at_its_terminal_event() {
 #[cfg(linux_kernel)]
 #[test]
 fn zero_copy_notice_matches_only_its_send_generation_in_either_order() {
-    let mut table = Table::new(2).unwrap();
+    let mut table = Table::new(2, &mut Space::new().unwrap()).unwrap();
     let mut previous = None;
     for claim_first in [true, false, true] {
         let loan = table.begin((), Shape::Notice).unwrap();
@@ -274,7 +275,7 @@ fn zero_copy_notice_matches_only_its_send_generation_in_either_order() {
 #[test]
 fn a_dropped_table_leaks_the_resources_that_the_kernel_can_still_use() {
     let (log, budget) = (Log::default(), budget());
-    let mut table = Table::new(2).unwrap();
+    let mut table = Table::new(2, &mut Space::new().unwrap()).unwrap();
     let mut begin = |shape| table.begin(Recorded::new(&log, &budget, Vec::new()), shape).unwrap();
     let _running = begin(Shape::Single);
     let ended = begin(Shape::Single);
@@ -296,6 +297,7 @@ pub(crate) mod allocations {
     use std::thread;
 
     use super::{Log, Recorded, apply, budget, done, taken};
+    use crate::memory::Space;
     use crate::table::{Cause, Request, Shape, Table, Taken};
 
     /// The allocations of the current thread, and their bytes. It refuses each allocation from
@@ -389,7 +391,7 @@ pub(crate) mod allocations {
     #[test]
     fn posting_a_request_never_allocates() {
         let (log, budget) = (Log::default(), budget());
-        let mut table = Table::new(2).unwrap();
+        let mut table = Table::new(2, &mut Space::new().unwrap()).unwrap();
         let _other = table
             .begin(Recorded::new(&log, &budget, Vec::new()), Shape::Single)
             .unwrap();

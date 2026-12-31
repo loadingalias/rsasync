@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd as _, RawFd};
 use std::vec::Vec;
 
 use super::{Entries, Ring, Sqe};
+use crate::memory::Space;
 use crate::table::tests::{ECANCELED, ENOENT, Log, Recorded, apply, budget};
 use crate::table::{Cause, OpId, Request, Shape, Table, Taken};
 
@@ -24,10 +25,11 @@ struct Driver {
 
 impl Driver {
     fn new(slots: u32) -> Self {
+        let mut space = Space::new().expect("the test host has memory");
         Self {
-            ring: Ring::new(8, 16, crate::driver::Issuers::Owner, Entries::Narrow)
+            ring: Ring::new(8, 16, crate::driver::Issuers::Owner, Entries::Narrow, &mut space)
                 .expect("the test host allows io_uring"),
-            table: Table::new(slots).expect("the allocator gives the table"),
+            table: Table::new(slots, &mut space).expect("the allocator gives the table"),
             log: Log::default(),
         }
     }
@@ -53,20 +55,20 @@ impl Driver {
     /// Takes the posted requests and pushes a cancel for each running target.
     #[expect(unsafe_code, reason = "a cancel names no memory")]
     fn take_requests(&mut self) {
-        let mut cancels = Vec::new();
-        let log = &self.log;
-        self.table.take_requests(|taken| match taken {
-            Taken::Cancel(id, _) => cancels.push(id),
-            Taken::Abandoned(_, ended) => {
-                log.note("abandoned");
-                drop(ended);
-            }
-        });
-        for id in cancels {
-            // SAFETY: a cancel names no memory.
-            unsafe { self.ring.push(Sqe::cancel(id.user_data(), id.cancel_user_data())) }
-                .expect("the test ring has a free entry");
-        }
+        self.table
+            .requests()
+            .take(|id, request| match self.table.apply(id, request) {
+                Some(Taken::Cancel(id, _)) => {
+                    // SAFETY: a cancel names no memory.
+                    unsafe { self.ring.push(Sqe::cancel(id.user_data(), id.cancel_user_data())) }
+                        .expect("the test ring has a free entry");
+                }
+                Some(Taken::Abandoned(_, ended)) => {
+                    self.log.note("abandoned");
+                    drop(ended);
+                }
+                None => {}
+            });
     }
 
     /// Submits, waits for `wait` completions, and applies each one. Gives their results.

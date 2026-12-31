@@ -1,16 +1,17 @@
-//! The io_uring ring of one driver: creation, the shared mappings, submission, harvest, and the
+//! The io_uring ring of one driver: creation, the shared memory, submission, harvest, and the
 //! probes of the later kernel features.
 //!
 //! A ring of a local owner has one issuer and runs deferred task work (`IORING_SETUP_SINGLE_ISSUER`
-//! and `IORING_SETUP_DEFER_TASKRUN`, Linux 6.1). Thus only the thread that creates it can submit to
-//! it or wait on it. The kernel runs the deferred work only when that thread enters with
-//! `IORING_ENTER_GETEVENTS`. `IORING_SETUP_TASKRUN_FLAG` makes the kernel show such work in the ring
+//! and `IORING_SETUP_DEFER_TASKRUN`, Linux 6.1). It starts disabled (`IORING_SETUP_R_DISABLED`), and the
+//! first thread that enters it enables it. From then on, only that thread can submit to it or wait on
+//! it. So another thread can make the ring. The kernel runs the deferred work only when the owner enters
+//! with `IORING_ENTER_GETEVENTS`. `IORING_SETUP_TASKRUN_FLAG` makes the kernel show such work in the ring
 //! flags: see [`Ring::needs_enter`]. A ring of a movable worker has none of these flags
 //! ([`Issuers::Any`]): the kernel posts a completion while the owner runs, and a parked worker can
 //! turn the ring under the gate of the pool while its owner runs a long poll. [`Ring`] is not
 //! `Send`: only that gate gives it to another thread, one at a time.
 //!
-//! The kernel reads and writes the head, tail, and flag words of the mapping while the ring exists.
+//! The kernel reads and writes the head, tail, and flag words of the ring while the ring exists.
 //! These words are hardware atomics in every build, because the other party is the kernel.
 
 mod buffers;
@@ -32,7 +33,7 @@ use alloc::vec::Vec;
 use core::{
     ffi::{c_long, c_void},
     marker::PhantomData,
-    ptr,
+    ptr::{self, NonNull},
     sync::atomic::{AtomicU32, Ordering, fence},
     time::Duration,
 };
@@ -60,7 +61,12 @@ pub(crate) use sys::{Cqe, Sqe};
 
 use crate::table::Event;
 #[cfg(linux_kernel)]
-use {crate::driver::Issuers, rssocket::Mapping};
+use {
+    crate::driver::Issuers,
+    crate::memory::{List, Space},
+    crate::sync::Arc,
+    rssocket::Mapping,
+};
 
 /// The setup flags of a ring of [`Issuers::Owner`]. A ring of [`Issuers::Any`] has only
 /// `IORING_SETUP_CQSIZE`: the kernel refuses `IORING_SETUP_TASKRUN_FLAG` with no deferred or
@@ -69,15 +75,12 @@ use {crate::driver::Issuers, rssocket::Mapping};
 const FLAGS: u32 = sys::IORING_SETUP_SINGLE_ISSUER
     | sys::IORING_SETUP_DEFER_TASKRUN
     | sys::IORING_SETUP_TASKRUN_FLAG
-    | sys::IORING_SETUP_CQSIZE;
+    | sys::IORING_SETUP_CQSIZE
+    | sys::IORING_SETUP_R_DISABLED;
 
 /// The buffer group that the probe of incremental buffer rings registers and removes again.
 #[cfg(linux_kernel)]
 const PROBE_GROUP: u16 = u16::MAX;
-
-/// The user data of the poll that the probe of the file table runs on a place of the table.
-#[cfg(linux_kernel)]
-const PROBE_FILES: u64 = u64::MAX;
 
 /// Why a ring was not created.
 #[derive(Debug)]
@@ -110,6 +113,43 @@ pub(crate) enum Entries {
     Wide,
 }
 
+/// The memory that a ring shares with the kernel.
+#[derive(Debug)]
+#[cfg(linux_kernel)]
+#[expect(dead_code, reason = "a ring keeps its memory, and uses it by its addresses")]
+enum Memory {
+    /// The memory of [`pages`]. The kernel uses it until the last operation of the ring ended, and a space gives no
+    /// memory a second time.
+    Process(List<u8>),
+    /// The memory of the kernel: the queues in one mapping (`IORING_FEAT_SINGLE_MMAP`), and the entries.
+    Kernel([Mapping; 2]),
+}
+
+/// A page of `space` for the queues of a ring, and a page for its entries. A page of the process costs less than a
+/// map of the kernel. `None` when a ring needs more than two pages, which Linux takes only since 6.10, or with no
+/// memory.
+#[cfg(linux_kernel)]
+fn pages(
+    submissions: u32,
+    completions: u32,
+    entries: Entries,
+    space: &mut Space,
+) -> Option<(List<u8>, [NonNull<u8>; 2])> {
+    let page = rssocket::page_size();
+    let fits = |count: u32, size: usize, room: usize| {
+        let count = count.checked_next_power_of_two()? as usize;
+        (count.checked_mul(size << entries as u32)? <= room).then_some(())
+    };
+    fits(submissions, size_of::<Sqe>(), page)?;
+    // The words of the queues are before the entries.
+    fits(completions, size_of::<Cqe>(), page / 2)?;
+    // The first page of the three pays for the alignment, and nothing uses the rest of it.
+    let mut memory = space.room(3 * page).ok()?;
+    let start = NonNull::new(memory.as_mut_ptr())?;
+    let queues = start.map_addr(|at| at.saturating_add(at.get().next_multiple_of(page) - at.get()));
+    Some((memory, [queues, queues.map_addr(|at| at.saturating_add(page))]))
+}
+
 /// The kernel thread of a polled ring ([`Ring::polled`]): it takes the pushed entries, and asks the
 /// devices until each operation ended.
 #[derive(Debug, Clone, Copy)]
@@ -128,7 +168,7 @@ impl Thread {
     /// descriptor and the last of these rings.
     #[cfg(local_io)]
     pub(crate) fn start(self) -> Result<OwnedFd, SetupError> {
-        Ok(setup(1, &mut self.params(1))?)
+        Ok(setup(1, &mut self.params(1), None)?)
     }
 
     fn params(self, completions: u32) -> sys::Params {
@@ -729,15 +769,15 @@ impl Drop for Mapping {
 #[derive(Debug)]
 #[cfg(linux_kernel)]
 pub(crate) struct Ring {
-    /// The submission and completion rings, in one mapping (`IORING_FEAT_SINGLE_MMAP`).
-    rings: Mapping,
-    /// The submission entries.
-    sqes: Mapping,
+    /// The queues, and the submission entries, in `_memory`.
+    rings: NonNull<u8>,
+    sqes: NonNull<Sqe>,
+    _memory: Memory,
     fd: OwnedFd,
     entries: Entries,
     /// The pools that the kernel pins, at their places in its buffer table: empty before the first pool.
     /// They drop after the descriptor.
-    pools: Vec<Option<crate::sync::Arc<fixed::Pages>>>,
+    pools: Vec<Option<Arc<fixed::Pages>>>,
     /// `IORING_FEAT_*` of the kernel.
     features: u32,
     sq_mask: u32,
@@ -764,19 +804,21 @@ pub(crate) struct Ring {
     clock: Option<crate::time::Suspend>,
     /// A kernel thread takes the entries of this polled ring, and asks the devices.
     thread: bool,
-    /// Only the thread that made the ring submits to it.
+    /// Only the owner of the ring submits to it.
     _home: PhantomData<*const ()>,
 }
 
 #[cfg(linux_kernel)]
 impl Ring {
     /// Creates a ring with `submissions` submission entries and `completions` completion entries of
-    /// the size `entries`, for `issuers`. The kernel rounds each number up to a power of two.
+    /// the size `entries`, for `issuers`. The kernel rounds each number up to a power of two. A small ring has its
+    /// memory in `space`.
     pub(crate) fn new(
         submissions: u32,
         completions: u32,
         issuers: Issuers,
         entries: Entries,
+        space: &mut Space,
     ) -> Result<Self, SetupError> {
         let params = sys::Params {
             cq_entries: completions,
@@ -787,7 +829,7 @@ impl Ring {
             },
             ..sys::Params::default()
         };
-        Ok(Self::start(submissions, params, entries)?)
+        Ok(Self::start(submissions, params, entries, space)?)
     }
 
     /// Creates a ring for the direct reads and writes and the NVMe commands of devices with a poll
@@ -798,6 +840,7 @@ impl Ring {
         completions: u32,
         entries: Entries,
         thread: Option<Thread>,
+        space: &mut Space,
     ) -> io::Result<Self> {
         let params = match thread {
             Some(thread) => thread.params(completions),
@@ -807,15 +850,16 @@ impl Ring {
                 ..sys::Params::default()
             },
         };
-        Self::start(submissions, params, entries)
+        Self::start(submissions, params, entries, space)
     }
 
-    fn start(submissions: u32, mut params: sys::Params, entries: Entries) -> io::Result<Self> {
+    fn start(submissions: u32, mut params: sys::Params, entries: Entries, space: &mut Space) -> io::Result<Self> {
         params.flags |= match entries {
             Entries::Narrow => 0,
             Entries::Wide => sys::IORING_SETUP_SQE128 | sys::IORING_SETUP_CQE32,
         };
-        let fd = setup(submissions, &mut params)?;
+        let pages = pages(submissions, params.cq_entries, entries, space);
+        let fd = setup(submissions, &mut params, pages.as_ref().map(|(_, places)| places))?;
         // The mapping below needs both rings in one mapping, and each operation needs its
         // completion. Each kernel that accepts `IORING_SETUP_CQSIZE` (5.5) gives both.
         let needed = sys::IORING_FEAT_SINGLE_MMAP | sys::IORING_FEAT_NODROP;
@@ -824,7 +868,7 @@ impl Ring {
         }
         let (sq, cq) = (&params.sq_off, &params.cq_off);
         let word = size_of::<u32>();
-        // The mapping covers each word and array that the ring uses.
+        // The memory covers each word and array that the ring uses.
         let len = [
             span(sq.head, 1, word),
             span(sq.tail, 1, word),
@@ -836,12 +880,28 @@ impl Ring {
         ]
         .into_iter()
         .fold(0, usize::max);
-        let rings = Mapping::new(&fd, len, sys::IORING_OFF_SQ_RING)?;
-        let sqes = span(0, params.sq_entries, size_of::<Sqe>() << entries as u32);
-        let sqes = Mapping::new(&fd, sqes, sys::IORING_OFF_SQES)?;
+        let (memory, [rings, sqes]) = match pages {
+            Some((memory, places)) if params.flags & sys::IORING_SETUP_NO_MMAP != 0 => {
+                assert!(
+                    len <= rssocket::page_size(),
+                    "a page has room for the words of the queues"
+                );
+                (Memory::Process(memory), places)
+            }
+            _ => {
+                let sqes = span(0, params.sq_entries, size_of::<Sqe>() << entries as u32);
+                let maps = [
+                    Mapping::new(&fd, len, sys::IORING_OFF_SQ_RING)?,
+                    Mapping::new(&fd, sqes, sys::IORING_OFF_SQES)?,
+                ];
+                let places = maps.each_ref().map(Mapping::base);
+                (Memory::Kernel(maps), places)
+            }
+        };
         let ring = Self {
             rings,
-            sqes,
+            sqes: sqes.cast(),
+            _memory: memory,
             fd,
             entries,
             pools: Vec::new(),
@@ -864,9 +924,11 @@ impl Ring {
             _home: PhantomData,
         };
         // Queue position `i` names entry `i` for the life of the ring, so a push only moves the
-        // tail. The kernel reads the array only at a submit.
-        for index in 0..params.sq_entries {
-            ring.word(span(sq.array, index, word)).store(index, Ordering::Relaxed);
+        // tail. A kernel with the array reads it only at a submit.
+        if params.flags & sys::IORING_SETUP_NO_SQARRAY == 0 {
+            for index in 0..params.sq_entries {
+                ring.word(span(sq.array, index, word)).store(index, Ordering::Relaxed);
+            }
         }
         Ok(ring)
     }
@@ -901,13 +963,7 @@ impl Ring {
         // SAFETY: `index` is less than the number of entries in `sqes`. The entry is free: the
         // kernel copied each entry before `sq_taken` before it released that head, and it reads no
         // entry after the published tail.
-        unsafe {
-            self.sqes
-                .base()
-                .cast::<Sqe>()
-                .add(index << self.entries as u32)
-                .write(entry)
-        };
+        unsafe { self.sqes.add(index << self.entries as u32).write(entry) };
         self.sq_pushed = self.sq_pushed.wrapping_add(1);
         Ok(())
     }
@@ -945,8 +1001,6 @@ impl Ring {
         // before the next submit. It has room for the command at this aligned offset.
         unsafe {
             self.sqes
-                .base()
-                .cast::<Sqe>()
                 .add(index)
                 .byte_add(sys::NVME_COMMAND_AT)
                 .cast()
@@ -1014,13 +1068,27 @@ impl Ring {
     /// Shows the kernel each pushed entry and each free completion entry, calls `enter` with the
     /// ring and the number of the entries to take, and reads which entries the kernel took.
     #[inline(always)]
-    fn enter(&mut self, enter: impl FnOnce(&Self, u32) -> io::Result<u32>) -> io::Result<u32> {
+    fn enter(&mut self, enter: impl Fn(&Self, u32) -> io::Result<u32>) -> io::Result<u32> {
         self.word(self.sq_tail).store(self.sq_pushed, Ordering::Release);
         self.free_given();
-        let entered = enter(self, self.unsubmitted());
+        let entered = match enter(self, self.unsubmitted()) {
+            Err(error) if error.raw_os_error() == Some(sys::EBADFD) => {
+                self.enable().and_then(|()| enter(self, self.unsubmitted()))
+            }
+            entered => entered,
+        };
         // The acquire keeps the copy of an entry by the kernel before its next write.
         self.sq_taken = self.word(self.sq_head).load(Ordering::Acquire);
         entered
+    }
+
+    /// Makes this thread the one issuer of a ring that no thread entered yet. The kernel refuses each entry
+    /// before that.
+    #[cold]
+    #[expect(unsafe_code, reason = "the call reads no argument")]
+    fn enable(&self) -> io::Result<()> {
+        // SAFETY: the operation reads no argument, and `nr_args` is 0.
+        unsafe { register(self.fd(), sys::IORING_REGISTER_ENABLE_RINGS, ptr::null_mut(), 0) }.map(drop)
     }
 
     /// Gives the kernel the completion entries that [`Completions`] read. The release keeps the read
@@ -1153,55 +1221,30 @@ impl Ring {
         unsafe { register(self.fd(), sys::IORING_REGISTER_EVENTFD, (&raw mut fd).cast(), 1) }.map(drop)
     }
 
-    /// Registers a file table of `places` empty places, and at least 2, when the kernel frees the
-    /// file of a place at its removal ([`frees_at_removal`](Self::frees_at_removal)). Else the ring
-    /// keeps no table, and the error is `Unsupported`. [`update_file`] fills a place. Call it on a
-    /// ring with no entry or completion.
-    pub(crate) fn register_files(&mut self, places: u32) -> io::Result<()> {
-        self.register_table(sys::IORING_REGISTER_FILES2, places.max(2))?;
-        let probed = self.frees_at_removal();
-        if !matches!(probed, Ok(true)) {
-            // No operation runs on the table, so its end waits for none.
-            drop(self.unregister_files());
-        }
-        probed?.then_some(()).ok_or_else(|| io::ErrorKind::Unsupported.into())
-    }
-
-    /// Whether the kernel frees the file of a place when the place empties, also while an operation
-    /// on another place runs. Linux 6.1 frees it up to a second later. A kernel that frees the
-    /// files of removed places in their order frees it only after each operation that started
-    /// before the removal ends, so one idle receive keeps each closed socket open.
+    /// Registers a file table of `places` empty places, when the kernel frees the file of a place as the
+    /// place empties. Else the error is `Unsupported`. [`update_file`] fills a place.
     ///
-    /// A socket of a pair takes place 1, and a poll of its peer runs on place 0. Place 1 empties,
-    /// and the descriptor of the socket closes: the peer then reads the end of the stream at once
-    /// only when the kernel freed the file. The shutdown of the peer then ends the poll on each
-    /// kernel, also when the probe fails after the poll starts, and both places end empty.
-    #[expect(unsafe_code, reason = "the kernel runs the poll on a place of the table")]
-    fn frees_at_removal(&mut self) -> io::Result<bool> {
-        use std::io::Read as _;
-        use std::os::unix::net::UnixStream;
-
-        let (removed, peer) = UnixStream::pair()?;
-        peer.set_nonblocking(true)?;
-        update_file(self.fd(), 0, peer.as_raw_fd())?;
-        update_file(self.fd(), 1, removed.as_raw_fd())?;
-        let poll = Sqe::poll_readable(peer.as_raw_fd())
-            .fixed_file(peer.as_raw_fd(), 0)
-            .with_user_data(PROBE_FILES);
-        // SAFETY: the poll names no memory, and place 0 holds the file of `peer` until the poll
-        // ends below.
-        unsafe { self.push(poll) }.map_err(|Full| io::Error::from(io::ErrorKind::Other))?;
-        self.submit_all(0)?;
-        let emptied = update_file(self.fd(), 1, -1);
-        drop(removed);
-        let freed = emptied.is_ok() && matches!((&peer).read(&mut [0]), Ok(0));
-        peer.shutdown(std::net::Shutdown::Both)?;
-        self.submit_all(1)?;
-        if self.completions().filter(|cqe| cqe.user_data == PROBE_FILES).count() != 1 {
-            return Err(io::ErrorKind::Other.into());
+    /// Linux 6.13 gives each file of a table its own count. An earlier kernel frees them in their order, after
+    /// each operation that started before, so one idle receive keeps each closed socket open. The call for a
+    /// memory region came with the same release. It cannot read its argument here, and an earlier kernel
+    /// does not know it.
+    #[expect(unsafe_code, reason = "the kernel finds no argument at the address")]
+    pub(crate) fn register_files(&self, places: u32) -> io::Result<()> {
+        const EFAULT: i32 = 14;
+        // SAFETY: no page is at the address, so the call fails before it has an effect.
+        let region = unsafe {
+            register(
+                self.fd(),
+                sys::IORING_REGISTER_MEM_REGION,
+                ptr::without_provenance_mut(1),
+                1,
+            )
+        };
+        if region.is_err_and(|error| error.raw_os_error() == Some(EFAULT)) {
+            self.register_table(sys::IORING_REGISTER_FILES2, places)
+        } else {
+            Err(io::ErrorKind::Unsupported.into())
         }
-        update_file(self.fd(), 0, -1)?;
-        Ok(freed)
     }
 
     /// Registers a table of `places` empty places for the files or the buffers of `opcode`
@@ -1242,14 +1285,14 @@ impl Ring {
         Completions(self)
     }
 
-    /// Gives each later feature. Call it once, on a new ring with no entry, completion, or buffer
-    /// group. The kernel keeps its features, so only the first ring of the process probes them.
-    pub(crate) fn probe(&mut self, wake: &std::fs::File) -> io::Result<Features> {
+    /// Gives each later feature. Call it once, on a new ring with no buffer group. The kernel keeps its
+    /// features, so only the first ring of the process probes them.
+    pub(crate) fn probe(&mut self) -> io::Result<Features> {
         static KERNEL: std::sync::Mutex<Option<Features>> = std::sync::Mutex::new(None);
         let mut kernel = KERNEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let features = match *kernel {
             Some(features) => features,
-            None => *kernel.insert(self.probe_kernel(wake)?),
+            None => *kernel.insert(self.probe_kernel()?),
         };
         drop(kernel);
         Ok(Features {
@@ -1259,9 +1302,22 @@ impl Ring {
         })
     }
 
-    /// Probes the features of the kernel. It registers a buffer group and posts a completion, and it
-    /// removes both before it returns.
-    fn probe_kernel(&mut self, wake: &std::fs::File) -> io::Result<Features> {
+    /// Probes the features of the kernel. It registers a buffer group, and removes it before it returns.
+    fn probe_kernel(&self) -> io::Result<Features> {
+        // Each of these features is older than the minimum time of a wait (Linux 6.12), which the setup tells.
+        if self.features & sys::IORING_FEAT_MIN_TIMEOUT != 0 {
+            return Ok(Features {
+                child_wait: true,
+                truncate: true,
+                bind: true,
+                listen: true,
+                incremental_buffer_rings: true,
+                zero_copy_send: true,
+                pipe_nowait: true,
+                absolute_timer: false,
+                nvme_commands: false,
+            });
+        }
         let opcodes = self.opcodes()?;
         Ok(Features {
             child_wait: opcodes.supports(sys::IORING_OP_WAITID),
@@ -1269,36 +1325,12 @@ impl Ring {
             bind: opcodes.supports(sys::IORING_OP_BIND),
             listen: opcodes.supports(sys::IORING_OP_LISTEN),
             incremental_buffer_rings: self.probe_incremental_buffer_ring(),
-            zero_copy_send: opcodes.supports(sys::IORING_OP_SEND_ZC)
-                && opcodes.supports(sys::IORING_OP_SENDMSG_ZC)
-                && self.probe_send_zc(wake)?,
+            // Linux 6.1 has this send, and each build from 6.1.2 has its copy report.
+            zero_copy_send: opcodes.supports(sys::IORING_OP_SENDMSG_ZC),
             pipe_nowait: probe_pipe_nowait()?,
             absolute_timer: false,
             nvme_commands: false,
         })
-    }
-
-    /// Upstream v6.1 lists both opcodes but refuses REPORT_USAGE before it arms a notice.
-    /// With the flag, a send on the wake descriptor fails after preparation.
-    #[expect(
-        unsafe_code,
-        reason = "the empty send names no memory and the wake descriptor stays open"
-    )]
-    fn probe_send_zc(&mut self, wake: &std::fs::File) -> io::Result<bool> {
-        const ENOTSOCK: i32 = 88;
-        let entry = Sqe::send_zc(wake.as_raw_fd(), ptr::null(), 0);
-        // SAFETY: the ring is empty and this send has no payload.
-        unsafe { self.push(entry) }.map_err(|_| io::ErrorKind::WouldBlock)?;
-        self.submit_all(1)?;
-        let result = self.completions().next().ok_or(io::ErrorKind::UnexpectedEof)?;
-        if !result.event().more {
-            return Ok(false);
-        }
-        if self.ready_len() == 0 {
-            self.submit_all(1)?;
-        }
-        let notice = self.completions().next().ok_or(io::ErrorKind::UnexpectedEof)?;
-        Ok(result.res == -ENOTSOCK && notice.copied().is_some())
     }
 
     /// The opcode table of the kernel (`IORING_REGISTER_PROBE`).
@@ -1341,37 +1373,26 @@ impl Ring {
         unsafe { register(self.fd(), sys::IORING_UNREGISTER_PBUF_RING, (&raw mut group).cast(), 1) }.is_ok()
     }
 
-    /// [`submit`](Self::submit), again after each interrupt of the wait by a signal.
-    fn submit_all(&mut self, wait: u32) -> io::Result<u32> {
-        loop {
-            match self.submit(wait) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                result => return result,
-            }
-        }
-    }
-
     /// The shared word at byte `offset` of the ring mapping.
     #[expect(unsafe_code, reason = "the kernel shares the words of the ring mapping")]
     fn word(&self, offset: usize) -> &AtomicU32 {
-        // SAFETY: `new` made the mapping cover each offset that it gives, and the kernel puts each
+        // SAFETY: `start` made the memory cover each offset that it gives, and the kernel puts each
         // word of `struct io_rings` and each array entry at a multiple of 4 from the page-aligned
-        // base. The mapping lives as long as `self`, and the kernel accesses the words only with
+        // base. The memory lives as long as `self`, and the kernel accesses the words only with
         // atomic operations.
-        unsafe { AtomicU32::from_ptr(self.rings.base().as_ptr().add(offset).cast()) }
+        unsafe { AtomicU32::from_ptr(self.rings.as_ptr().add(offset).cast()) }
     }
 
     /// The completion entry at the queue position `at`, which the kernel has published.
     #[expect(unsafe_code, reason = "the kernel writes the completion entries")]
     fn cqe(&self, at: u32) -> Cqe {
         let index = (at & self.cq_mask) as usize;
-        // SAFETY: `index` is less than the number of completion entries, which the mapping covers
+        // SAFETY: `index` is less than the number of completion entries, which the memory covers
         // from the 8-aligned offset `cqes`. The kernel wrote the entry before it released the tail
         // that `Completions` acquired, and it does not write the entry again before the head
         // passes it.
         unsafe {
             self.rings
-                .base()
                 .add(self.cqes)
                 .cast::<Cqe>()
                 .add(index << self.entries as u32)
@@ -1471,10 +1492,30 @@ fn result(value: c_long) -> io::Result<u32> {
     u32::try_from(value).map_err(|_| io::Error::last_os_error())
 }
 
-/// `io_uring_setup(entries, params)`.
+/// `io_uring_setup(entries, params)` in `pages`. A kernel before Linux 6.6 refuses a ring with no array of the
+/// indexes of its entries, and then the ring has one, in the memory of the kernel. On a later kernel, the first
+/// ring with an array changes the code of the kernel on each CPU, which took 100 µs.
+#[cfg(linux_kernel)]
+fn setup(entries: u32, params: &mut sys::Params, pages: Option<&[NonNull<u8>; 2]>) -> io::Result<OwnedFd> {
+    let old = *params;
+    params.flags |= sys::IORING_SETUP_NO_SQARRAY;
+    if let Some(pages) = pages {
+        params.flags |= sys::IORING_SETUP_NO_MMAP;
+        let [queues, entries] = pages.map(|page| page.as_ptr().expose_provenance() as u64);
+        (params.cq_off.user_addr, params.sq_off.user_addr) = (queues, entries);
+    }
+    match try_setup(entries, params) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            *params = old;
+            try_setup(entries, params)
+        }
+        fd => fd,
+    }
+}
+
 #[expect(unsafe_code, reason = "the kernel returns a new descriptor")]
 #[cfg(linux_kernel)]
-fn setup(entries: u32, params: &mut sys::Params) -> io::Result<OwnedFd> {
+fn try_setup(entries: u32, params: &mut sys::Params) -> io::Result<OwnedFd> {
     // SAFETY: `params` is a valid `io_uring_params` for reads and writes during the call.
     let fd = result(unsafe { sys::syscall(sys::SYS_IO_URING_SETUP, c_long::from(entries), ptr::from_mut(params)) })?;
     // SAFETY: the kernel returned a new descriptor that nothing else owns.

@@ -88,24 +88,25 @@ The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Ra
 
 `build()` does these steps, in this order:
 
-1. It validates the settings, and it reads the CPU and memory limits of the cgroup, the CPU set of the process,
-   and the [facts of the host](#read-the-facts-of-the-host) that the placement uses. It raises the soft limit of
-   open files for its resource slots.
+1. It validates the settings, and it reads the CPU set of the process and the
+   [facts of the host](#read-the-facts-of-the-host) that the placement uses.
 2. It resolves the placement of each worker. A strict placement that falls back refuses here.
 3. It reads the seed from the kernel with `getrandom(2)`, unless `seed` or `generator` gives one.
 4. It makes the blocking service, unless `blocking(None)` turns it off, and starts the threads of
    its `blocking::Config::started`, none by default. A failure gives `Cause::Blocking` with the
-   `blocking::Error`, and no worker starts.
+   `blocking::Error`.
 5. With movable workers, it makes the movable pool. With two or more, it also starts the thread of
-   the [pool monitor](#the-pool-monitor). A failure gives `Cause::Pool` or `Cause::Monitor`, and no
-   worker starts.
-6. It starts the workers at the same time, and it waits until each one is ready. Each worker binds its
-   thread, then makes its driver, its task tables, and its timers on that thread.
+   the [pool monitor](#the-pool-monitor). A failure gives `Cause::Pool` or `Cause::Monitor`.
+6. It starts the workers at the same time, each with its driver, its task tables, and its timers. A worker
+   with CPUs of its own binds its thread, then makes them on that thread.
+7. It reads the CPU and memory limits of the cgroup, before the workers when you set `connections`. It raises
+   the soft limit of open files for its resource slots. When the plan fits these limits, the workers begin to
+   serve.
 
 ## A failed start
 
-When a worker fails, the start stops and joins each worker. Then `build()` gives a `StartError`. No
-thread of the failed start remains, and nothing of it can be used again.
+When a worker fails or the plan does not fit the limits, the start stops and joins each worker that started.
+Then `build()` gives a `StartError`. No thread of the failed start remains, and nothing of it can be used again.
 
 - `cause()` gives the failure that ended the start. If more than one worker fails, it gives the
   failure of the lowest index.
@@ -118,7 +119,7 @@ its four workers. The tests of the runtime check this case on Linux and macOS:
 | Part | Value |
 | --- | --- |
 | `cause()` | `Cause::Worker { index, error: WorkerError::Driver(_) }`, with the `io::Error` of `EMFILE` as its source. Any worker can get too few descriptors |
-| `cleanup()` | `Outcome::Joined` for each of the four workers |
+| `cleanup()` | `Outcome::Joined` for each worker that started, also for the one that failed |
 
 ```rust
 use rsasync::runtime::{Cause, Outcome, Runtime};
@@ -142,14 +143,15 @@ fn main() {
 
 | `Cause` | When | Recovery |
 | --- | --- | --- |
-| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, the workers and compute threads outnumber the CPUs, the budget and the socket memory are above the memory limit (`BudgetAboveMemory`), or the process cannot have the connections (`TooManyConnections`). No worker started | Correct the setting. See [Placement](#placement), [Share CPUs](#share-cpus), [Stay below the memory limit](#stay-below-the-memory-limit) and [Limit the connections](#limit-the-connections) |
-| `Seed(io::Error)` | The kernel gave no seed. No worker started | Give a seed with `seed`, or start again |
-| `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers. No worker started | Start fewer workers, or start again when memory is free |
-| `Pool(task::Error)` | The budget (`Error::Budget`) or the allocator (`Error::Allocation`) refused the tables of the movable pool. No worker started | Give a larger budget, or fewer movable workers or task slots |
-| `Monitor(io::Error)` | The system did not start the thread of the [pool monitor](#the-pool-monitor). No worker started | Raise the thread limit of the process, or start again |
-| `Blocking(blocking::Error)` | The blocking service did not start: a limit of its `Config` is 0 or too large, the budget refused it, or the system did not start a thread of `Config::started`. No worker started | Correct the `Config`, give a larger budget, or start fewer threads |
-| `Compute(blocking::Error)` | The compute service did not start, for the same reasons. No worker started | As for `Blocking` |
-| `Clock(clock::Unsupported)` | The target has no native clock that pauses while the system is suspended, which measures the grace period. No worker started | Use a target of [Native clock of each target](clocks.md#native-clock-of-each-target) |
+| `Plan(PlanError)` | The task slots are not from 1 to 2^16 (`TaskSlots`), the workers are more than `MAX_WORKERS` (`TooManyWorkers`), a strict placement falls back, the workers and compute threads outnumber the CPUs, the budget and the socket memory are above the memory limit (`BudgetAboveMemory`), or the process cannot have the connections (`TooManyConnections`) | Correct the setting. See [Placement](#placement), [Share CPUs](#share-cpus), [Stay below the memory limit](#stay-below-the-memory-limit) and [Limit the connections](#limit-the-connections) |
+| `Seed(io::Error)` | The kernel gave no seed | Give a seed with `seed`, or start again |
+| `Allocation` | The allocator did not give the memory of the start: the default budget, the facts of the host, the plans, or the tables of the workers | Start fewer workers, or start again when memory is free |
+| `Pool(task::Error)` | The budget (`Error::Budget`) or the allocator (`Error::Allocation`) refused the tables of the movable pool | Give a larger budget, or fewer movable workers or task slots |
+| `Budget(Exhausted)` | The services and the workers take more than the default budget of this system | Give fewer slots or workers, or a budget of your own |
+| `Monitor(io::Error)` | The system did not start the thread of the [pool monitor](#the-pool-monitor) | Raise the thread limit of the process, or start again |
+| `Blocking(blocking::Error)` | The blocking service did not start: a limit of its `Config` is 0 or too large, the budget refused it, or the system did not start a thread of `Config::started` | Correct the `Config`, give a larger budget, or start fewer threads |
+| `Compute(blocking::Error)` | The compute service did not start, for the same reasons | As for `Blocking` |
+| `Clock(clock::Unsupported)` | The target has no native clock that pauses while the system is suspended, which measures the grace period | Use a target of [Native clock of each target](clocks.md#native-clock-of-each-target) |
 | `Worker { index, error }` | Worker `index` did not start | See `WorkerError` below |
 
 | `WorkerError` | When | Recovery |

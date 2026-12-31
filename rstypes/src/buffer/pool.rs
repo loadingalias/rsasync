@@ -930,6 +930,19 @@ impl LocalPool {
         self.home().disarm();
     }
 
+    /// Makes this thread the home of the pool. Unsafe code that moved the pool here must call it before
+    /// another thread gets a slot, as a runtime does for a worker that it made on the thread of the start.
+    #[doc(hidden)]
+    #[expect(unsafe_code, reason = "the slots of a pool also point to its shared state")]
+    pub fn settle(&mut self) {
+        let (home, here) = (self.pool.shared().home, crate::sync::thread());
+        if home != MOVES && home != here {
+            // SAFETY: safe code never gets here: its pool is at its home. No other thread has a slot, so
+            // none reads the home.
+            unsafe { (*self.pool.shared.as_ptr()).home = here };
+        }
+    }
+
     /// The pool, at its home. A use on another thread races with a return on the home thread.
     #[inline(always)]
     fn home(&mut self) -> &mut Pool {

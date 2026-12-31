@@ -3,20 +3,19 @@
 //! covers each write that ended before it started, and the count of flushes is at most the count
 //! of batches.
 
-use alloc::vec::Vec;
 use core::alloc::AllocError;
 
 use super::{Op, Target};
 use crate::driver::{Completion, Driver, ECANCELED, OpId, Refused};
-use crate::memory::room;
+use crate::memory::{List, Space};
 
 /// The flushes that run, and the syncs that wait for one: at most one entry for each operation.
 #[derive(Debug)]
 pub(crate) struct Group {
     /// Each flush that runs, with its file.
-    flushes: Vec<(Target, OpId)>,
+    flushes: List<(Target, OpId)>,
     /// Each sync that waits, with its file and the flags of its entry.
-    riders: Vec<(Target, OpId, u32, Ride)>,
+    riders: List<(Target, OpId, u32, Ride)>,
 }
 
 /// Where a sync that waits is.
@@ -32,10 +31,10 @@ enum Ride {
 
 impl Group {
     /// The group of a driver with room for `operations` operations.
-    pub(crate) fn new(operations: u32) -> Result<Self, AllocError> {
+    pub(crate) fn new(operations: usize, space: &mut Space) -> Result<Self, AllocError> {
         Ok(Self {
-            flushes: room(operations as usize)?,
-            riders: room(operations as usize)?,
+            flushes: space.room(operations)?,
+            riders: space.room(operations)?,
         })
     }
 

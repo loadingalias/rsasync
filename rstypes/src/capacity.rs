@@ -183,7 +183,7 @@ struct State {
     /// The handles: each [`Budget`], also those in the credits and the acquirers. A count of 64 bits
     /// cannot overflow: one clone each nanosecond takes 584 years.
     handles: AtomicU64,
-    bound: u64,
+    bound: AtomicU64,
     /// The acquirers that wait. Only the holder of the lock uses it.
     order: UnsafeCell<Order>,
 }
@@ -284,7 +284,7 @@ impl Budget {
         let state = try_box(State {
             word: AtomicU64::new(bound),
             handles: AtomicU64::new(1),
-            bound,
+            bound: AtomicU64::new(bound),
             order: UnsafeCell::new(Order::new()),
         })?;
         Ok(Self { state: Shared(state) })
@@ -299,7 +299,27 @@ impl Budget {
 
     /// The number of units in the budget.
     pub fn bound(&self) -> u64 {
-        self.state().bound
+        // Ordering: `Relaxed`: the word orders the units.
+        self.state().bound.load(Ordering::Relaxed)
+    }
+
+    /// Lowers the bound to `bound` units, for an owner that learns it after the first charges. A bound that is not
+    /// lower changes nothing. Call it before the first wait: a wait for more than the new bound never ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Exhausted`], with the units that the owners hold, when they are more than `bound`. The bound then stays.
+    #[doc(hidden)]
+    pub fn lower(&self, bound: NonZeroU64) -> Result<(), Exhausted> {
+        let less = self.bound().saturating_sub(bound.get());
+        let mut gone = self.reserve(less).map_err(|refused| Exhausted {
+            requested: self.bound().saturating_sub(refused.available),
+            available: bound.get(),
+        })?;
+        // The bound loses exactly the units that this call took, also while another call lowers it.
+        self.state().bound.fetch_sub(less, Ordering::Relaxed);
+        gone.amount = 0;
+        Ok(())
     }
 
     /// The number of free units now. Other owners can change it at any time.
@@ -444,8 +464,8 @@ impl Drop for Budget {
         // publishes their uses too.
         fence(Ordering::Acquire);
         // SAFETY: the word of a budget is below `LAST` until the change below, so the state is alive.
-        let (word, bound) = unsafe { (&(*state.as_ptr()).word, (*state.as_ptr()).bound) };
-        let rest = LAST - bound;
+        let (word, bound) = unsafe { (&(*state.as_ptr()).word, &(*state.as_ptr()).bound) };
+        let rest = LAST - bound.load(Ordering::Relaxed);
         if word.fetch_add(rest, Ordering::Release) + rest == LAST {
             // SAFETY: this change gave `LAST`.
             unsafe { State::end(state) }

@@ -3,12 +3,12 @@
 //! ([`spawn_movable`](crate::task::spawn_movable)), and [`Runtime::block_on`], which makes the
 //! calling thread a local owner for the call.
 //!
-//! [`Builder::build`] validates the plan, places the workers, and starts them at the same time. Each
-//! worker binds its thread, then makes its driver, its tables, and its timers on that thread, so
-//! their memory is local to its node, and then reports that it is ready. The runtime is ready only
-//! after each worker is. A failure of one worker stops and joins each other one, and the
-//! [`StartError`] gives the cause and the cleanup outcome of each worker that started. No thread
-//! of a failed start remains, and a failed start leaves nothing to reuse.
+//! [`Builder::build`] validates the plan, places the workers, and starts them at the same time. The
+//! calling thread makes the driver, the tables, and the timers of each worker while its thread starts.
+//! With a placement that binds, the worker makes them on its bound thread, so their memory is local to
+//! its node. No worker runs a task before each one is ready. A failure stops and joins each worker that
+//! started, and the [`StartError`] gives the cause and the cleanup outcome of each one. No thread of a
+//! failed start remains, and a failed start leaves nothing to reuse.
 //!
 //! ```no_run
 //! use std::rc::Rc;
@@ -89,14 +89,14 @@ pub use topology::{Host, Quota};
 
 use crate::blocking::{self, Service, Submitter};
 use crate::buffer::{LocalPool, PoolError};
-use crate::capacity::Budget;
+use crate::capacity::{Budget, Exhausted};
 use crate::channel;
 use crate::clock::{self, NativeClock, Until};
 #[cfg(all(feature = "movable", linux_kernel))]
 use crate::driver::ReadyQueue;
 use crate::driver::plan::Tickets;
 use crate::driver::{self, Config, WakeHandle};
-use crate::memory::room;
+use crate::memory::{Space, room};
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::thread::{self, JoinHandle as Thread};
 use crate::sync::{self, Arc, try_arc};
@@ -145,7 +145,7 @@ pub const MAX_WORKERS: u32 = placement::MAX_CPUS;
 /// charges: the heap of the application, the buffers of the kernel and the touched stacks.
 #[must_use]
 pub fn memory_limit() -> Option<u64> {
-    topology::limits().ok().and_then(memory)
+    topology::limits(0).ok().and_then(memory)
 }
 
 /// The smaller of the memory of the machine and the limit of the group.
@@ -452,10 +452,12 @@ impl Builder {
     }
 
     /// Validates the plan, places the workers, and starts them at the same time. The runtime is
-    /// ready after each worker made its driver and its tables and applied its placement.
+    /// ready after each worker has its driver, its tables, and its placement.
     ///
     /// The plan reads the CPU set of the process and the facts of the host that its placement uses,
     /// and the seed of the generator from the operating system, unless [`Builder::seed`] gives one.
+    /// The start reads the limits of the system while it makes the workers, and no worker serves
+    /// before the plan fits them.
     ///
     /// # Errors
     ///
@@ -484,29 +486,11 @@ impl Builder {
             self.task_slots = self.task_slots.max(slots.min(task::MAX_SLOTS));
             self.timers.0 = self.timers.0.max(NonZeroU32::new(slots).unwrap_or(NonZeroU32::MIN));
         }
-        let limits = topology::limits().map_err(|_| fail(Cause::Allocation))?;
-        let budget = match self.budget {
-            Some(budget) => budget,
-            None => {
-                let half = limits.machine.map_or(DEFAULT_BUDGET, |machine| machine / 2);
-                Budget::try_new(
-                    NonZeroU64::new(limits.group.map_or(half, |limit| limit / 4)).unwrap_or(NonZeroU64::MIN),
-                )
-                .map_err(|_| fail(Cause::Allocation))?
-            }
+        // The budget and the tickets get the limits of this system from `limit`, before a worker serves.
+        let budget = match &self.budget {
+            Some(budget) => budget.clone(),
+            None => Budget::try_new(NonZeroU64::MAX).map_err(|_| fail(Cause::Allocation))?,
         };
-        let bound = budget.bound();
-        let sockets = self.socket_memory.map(NonZeroU64::get);
-        let sockets = sockets.or_else(|| limits.group.map(|limit| limit.saturating_sub(bound).min(limit / 4)));
-        if let Some(memory) = memory(limits)
-            && bound.saturating_add(sockets.unwrap_or(0)) > memory
-        {
-            return Err(fail(Cause::Plan(PlanError::BudgetAboveMemory {
-                budget: bound,
-                sockets: sockets.unwrap_or(0),
-                memory,
-            })));
-        }
         // The clock of the timers, of the pool, and of the grace period of the shutdown.
         let clock = NativeClock::new(Suspend::Pauses).map_err(|error| fail(Cause::Clock(error)))?;
         // The drain limit of a stream that closes with a pending zero-copy release is the grace
@@ -517,15 +501,9 @@ impl Builder {
         let drivers = self.driver;
         // The tickets depend on the limits of this system, and a replay runs on each one.
         let tickets = (!sync::replaying())
-            .then(|| Tickets::new(&drivers, workers, self.connections, sockets))
+            .then(Tickets::new)
             .transpose()
             .map_err(|_| fail(Cause::Allocation))?;
-        let most = tickets.as_ref().map_or(u64::MAX, Tickets::accepts);
-        if let Some(connections) = self.connections.map(NonZeroU32::get)
-            && u64::from(connections) > most
-        {
-            return Err(fail(Cause::Plan(PlanError::TooManyConnections { connections, most })));
-        }
         // One kernel thread polls for the drivers of all workers.
         #[cfg(linux_kernel)]
         let poll_thread = drivers.start_poll_thread().map_err(|error| {
@@ -546,13 +524,14 @@ impl Builder {
         } else {
             &self.placement
         };
-        let mut host = topology::discover(Some(placement), limits.quota).map_err(|_| fail(Cause::Allocation))?;
+        let mut host = topology::discover(Some(placement)).map_err(|_| fail(Cause::Allocation))?;
         // The compute threads run their jobs on the CPUs of the workers.
         let compute_threads = self.compute.map_or(0, blocking::Config::thread_count);
         let threads = workers
             .saturating_add(compute_threads)
             .saturating_add(u32::from(polled.is_some()));
-        placement::check(threads, &host, self.oversubscription).map_err(|error| fail(Cause::Plan(error)))?;
+        let fits = |host: &Host| placement::check(threads, host, self.oversubscription).map_err(Cause::Plan);
+        fits(&host).map_err(fail)?;
         // The plan binds no worker to the CPU that polls.
         let allowed = host.allowed.clone();
         if let (Some(allowed), Some(cpu)) = (&mut host.allowed, polled) {
@@ -561,6 +540,44 @@ impl Builder {
         let plans = placement::resolve(placement, self.selection, workers, &host).map_err(fail)?;
         host.allowed = allowed;
         let shared = placement::shared(&plans, &host, compute_threads, polled).map_err(|_| fail(Cause::Allocation))?;
+        // The thread of the first worker reads the limits of this system while this one makes the workers: that
+        // takes it 40 to 80 µs.
+        let limits = try_arc(OnceLock::new()).map_err(|_| fail(Cause::Allocation))?;
+        let limit = |host: &mut Host| {
+            let limits = limits
+                .get_or_init(|| topology::limits(threads))
+                .map_err(|_| Cause::Allocation)?;
+            if self.budget.is_none() {
+                let half = limits.machine.map_or(DEFAULT_BUDGET, |machine| machine / 2);
+                let bound = NonZeroU64::new(limits.group.map_or(half, |limit| limit / 4));
+                budget.lower(bound.unwrap_or(NonZeroU64::MIN)).map_err(Cause::Budget)?;
+            }
+            let bound = budget.bound();
+            let sockets = self.socket_memory.map(NonZeroU64::get);
+            let sockets = sockets.or_else(|| limits.group.map(|limit| limit.saturating_sub(bound).min(limit / 4)));
+            if let Some(memory) = memory(limits)
+                && bound.saturating_add(sockets.unwrap_or(0)) > memory
+            {
+                return Err(Cause::Plan(PlanError::BudgetAboveMemory {
+                    budget: bound,
+                    sockets: sockets.unwrap_or(0),
+                    memory,
+                }));
+            }
+            host.quota = limits.quota;
+            fits(host)?;
+            let most = tickets.as_ref().map_or(u64::MAX, |tickets| {
+                tickets.limit(&drivers, workers, self.connections, sockets)
+            });
+            match self.connections.map(NonZeroU32::get) {
+                Some(connections) if u64::from(connections) > most => {
+                    Err(Cause::Plan(PlanError::TooManyConnections { connections, most }))
+                }
+                _ => Ok(most),
+            }
+        };
+        // A driver can also refuse the slots of too many connections, so this check comes before it.
+        let known = (self.connections.map(|_| limit(&mut host)).transpose()).map_err(fail)?;
         let generator = match self.generator {
             Some(generator) => generator,
             None => entropy::generator().map_err(|error| fail(Cause::Seed(error)))?,
@@ -631,6 +648,12 @@ impl Builder {
             Some(pool) if pool.lanes() > 1 => Some(Monitor::start(pool).map_err(fail)?),
             _ => None,
         };
+        // This thread makes the workers, with their tables in one space. When one has CPUs, each thread makes its own
+        // worker, so the reports stay in the order of the indexes.
+        let mut space = (workers > 0 && plans.iter().all(|plan| plan.target.is_none()))
+            .then(Space::new)
+            .transpose()
+            .map_err(|_| fail(Cause::Allocation))?;
         let refused = (0..).zip(plans).zip(shared).try_for_each(|((index, plan), shared)| {
             let start = worker::Start {
                 index,
@@ -647,29 +670,40 @@ impl Builder {
                 tickets: tickets.clone(),
                 shared,
             };
-            started.spawn(start, self.local_workers, Arc::clone(&lifecycle))
+            let reader = (index == 0 && space.is_some()).then(|| Arc::clone(&limits));
+            started.spawn(start, self.local_workers, &lifecycle, space.as_mut(), move || {
+                reader.map(|limits| limits.get_or_init(|| topology::limits(threads)).is_ok());
+            })
         });
         // The worker that the system did not start comes after each one that it started.
-        if let Err(cause) = started.wait(self.local_workers).and(refused) {
+        let most =
+            (started.wait(self.local_workers).and(refused)).and_then(|()| known.map_or_else(|| limit(&mut host), Ok));
+        if most.is_err() {
             lifecycle.close(Drain::Now);
-            let cleanup = started.stop();
-            // No thread of the start remains, also no thread of a service. The return drops the
-            // monitor, which joins its thread.
-            for service in [compute, service].into_iter().flatten() {
-                let _teardown = service.teardown();
-            }
-            return Err(StartError { cause, cleanup });
         }
-        let Started {
-            threads,
-            wakes,
-            mut workers,
-            routes,
-            reports,
-            ..
-        } = started;
-        workers.extend((threads.into_iter().zip(wakes)).map(|((thread, _), wake)| Worker { thread, wake, mark: 0 }));
-        assert!(lifecycle.routes.set(routes.into_boxed_slice()).is_ok());
+        // Each worker waits for the routes before it serves.
+        assert!(lifecycle.routes.set(started.routes.into_boxed_slice()).is_ok());
+        let most = match most {
+            Ok(most) => most,
+            Err(cause) => {
+                stop(lifecycle.routes());
+                started
+                    .cleanup
+                    .extend((0..).zip(started.threads).map(|(index, thread)| join(index, thread)));
+                // No thread of the start remains, also no thread of a service. The return drops the
+                // monitor, which joins its thread.
+                for service in [compute, service].into_iter().flatten() {
+                    let _teardown = service.teardown();
+                }
+                return Err(StartError {
+                    cause,
+                    cleanup: started.cleanup,
+                });
+            }
+        };
+        let mut workers = started.workers;
+        let threads = started.threads.into_iter().zip(started.wakes);
+        workers.extend(threads.map(|(thread, wake)| Worker { thread, wake, mark: 0 }));
         hook!(emit(crate::hook::Event::Started));
         Ok(Runtime {
             workers: workers.into_boxed_slice(),
@@ -687,7 +721,7 @@ impl Builder {
             calls: Cell::new(0),
             resting: Cell::new(None),
             report: Startup {
-                workers: reports.into_boxed_slice(),
+                workers: started.reports.into_boxed_slice(),
                 connections: most,
                 compute_threads,
                 #[cfg(linux_kernel)]
@@ -787,23 +821,23 @@ impl Lifecycle {
     }
 }
 
-/// Register before the ready report. Failure and unwind release the same place after
-/// the owner drops its tasks. A worker that never starts has no place to release.
-pub(crate) struct Active<'a>(&'a Arc<Lifecycle>);
+/// The place of a worker in the count. The start takes it before the thread of the worker starts. The worker releases it
+/// after the owner drops its tasks, also on failure and unwind.
+pub(crate) struct Active(Arc<Lifecycle>);
 
-impl<'a> Active<'a> {
-    fn new(lifecycle: &'a Arc<Lifecycle>) -> Self {
-        // The ready report orders this count before close. MAX_WORKERS bounds it.
+impl Active {
+    fn new(lifecycle: &Arc<Lifecycle>) -> Self {
+        // The thread of the start also closes the runtime. MAX_WORKERS bounds the count.
         lifecycle.active.fetch_add(1, Ordering::Relaxed);
-        Self(lifecycle)
+        Self(Arc::clone(lifecycle))
     }
 
     pub(crate) fn lifecycle(&self) -> Arc<Lifecycle> {
-        Arc::clone(self.0)
+        Arc::clone(&self.0)
     }
 }
 
-impl Drop for Active<'_> {
+impl Drop for Active {
     fn drop(&mut self) {
         self.0.leave();
     }
@@ -819,8 +853,9 @@ struct Worker {
 
 /// The workers of a start, by index. Startup reserves each table before it creates any thread.
 struct Started {
-    /// Each thread, and the way of its ready report.
-    threads: Vec<(Thread<io::Result<Ended>>, channel::oneshot::Receiver<worker::Ready>)>,
+    threads: Vec<Thread<io::Result<Ended>>>,
+    /// The ways of the reports of the workers that their own threads make.
+    ready: Vec<(u32, channel::oneshot::Receiver<worker::Ready>)>,
     wakes: Vec<WakeHandle>,
     workers: Vec<Worker>,
     routes: Vec<Route>,
@@ -832,6 +867,7 @@ impl Started {
     fn new(workers: usize, locals: usize) -> Result<Self, core::alloc::AllocError> {
         Ok(Self {
             threads: room(workers)?,
+            ready: room(workers)?,
             wakes: room(workers)?,
             workers: room(workers)?,
             routes: room(locals)?,
@@ -840,8 +876,17 @@ impl Started {
         })
     }
 
-    /// Starts the thread of the worker of `start`.
-    fn spawn(&mut self, start: worker::Start, locals: u32, lifecycle: Arc<Lifecycle>) -> Result<(), Cause> {
+    /// Starts the thread of the worker of `start`, and gives it the worker, which this thread makes with its tables in
+    /// `space` while the new one starts: that takes 40 to 100 µs, and a worker takes 20 to 30 µs. With no `space`, the new
+    /// thread makes its worker. It calls `first` before it takes its job.
+    fn spawn(
+        &mut self,
+        start: worker::Start,
+        locals: u32,
+        lifecycle: &Arc<Lifecycle>,
+        space: Option<&mut Space>,
+        first: impl FnOnce() + Send + 'static,
+    ) -> Result<(), Cause> {
         let index = start.index;
         let failed = |error| Cause::Worker { index, error };
         let (role, name) = match index.checked_sub(locals) {
@@ -849,40 +894,49 @@ impl Started {
             Some(lane) => (Role::Movable(lane), alloc::format!("rsasync-movable-{lane}")),
             _ => (Role::Local, alloc::format!("rsasync-local-{index}")),
         };
-        let (ready, report) =
+        let (seat, job) =
             channel::oneshot::channel(&start.budget).map_err(|refused| failed(WorkerError::Channel(refused)))?;
         let builder = thread::Builder::new().name(name);
-        let thread = sync::spawn(builder, move || worker::run(start, lifecycle, role, ready))
-            .map_err(|error| failed(WorkerError::Thread(error)))?;
-        self.threads.push((thread, report));
+        let body = move || {
+            first();
+            worker::run(job)
+        };
+        let thread = sync::spawn(builder, body).map_err(|error| failed(WorkerError::Thread(error)))?;
+        self.threads.push(thread);
+        let active = Active::new(lifecycle);
+        let job = if space.is_some() {
+            let (worker, report) = worker::Worker::new(start, role, active, space).map_err(failed)?;
+            self.keep(index < locals, report);
+            worker::Job::Run(worker)
+        } else {
+            let (ready, report) =
+                channel::oneshot::channel(&start.budget).map_err(|refused| failed(WorkerError::Channel(refused)))?;
+            self.ready.push((index, report));
+            worker::Job::Make(start, role, active, ready)
+        };
+        let _sent = seat.send(job);
         Ok(())
     }
 
-    /// Waits until each thread is ready or ended. Gives the first failure by index.
+    fn keep(&mut self, local: bool, (report, route, wake): worker::Report) {
+        self.wakes.push(wake);
+        self.reports.push(report);
+        if local {
+            self.routes.push(route);
+        }
+    }
+
+    /// Waits for each worker that its own thread makes. Gives the first failure by index.
     fn wait(&mut self, locals: u32) -> Result<(), Cause> {
         let mut result = Ok(());
-        for (index, (_, report)) in (0..).zip(&mut self.threads) {
+        for (index, mut report) in core::mem::take(&mut self.ready) {
             // A thread that ends with no report panicked.
             match report.recv_blocking().unwrap_or(Err(WorkerError::Ended)) {
-                Ok((report, route, wake)) => {
-                    self.wakes.push(wake);
-                    self.reports.push(report);
-                    if index < locals {
-                        self.routes.push(route);
-                    }
-                }
+                Ok(report) => self.keep(index < locals, report),
                 Err(error) => result = result.and(Err(Cause::Worker { index, error })),
             }
         }
         result
-    }
-
-    /// Stops each worker that is ready, and joins each thread. Gives the outcome of each.
-    fn stop(mut self) -> Vec<Cleanup> {
-        stop(&self.routes);
-        self.cleanup
-            .extend((0..).zip(self.threads).map(|(index, (thread, _))| join(index, thread)));
-        self.cleanup
     }
 }
 
@@ -1503,15 +1557,15 @@ impl core::error::Error for StartError {
     }
 }
 
-/// Why a start failed.
+/// Why a start failed. No thread of the start remains.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Cause {
-    /// The plan is invalid, or a strict placement fell back. No worker started.
+    /// The plan is invalid or does not fit this system, or a strict placement fell back.
     Plan(PlanError),
-    /// The operating system gave no seed. No worker started.
+    /// The operating system gave no seed.
     Seed(io::Error),
-    /// The allocator did not give the tables of the start. No worker started.
+    /// The allocator did not give the tables of the start.
     Allocation,
     /// A worker did not start.
     Worker {
@@ -1520,18 +1574,19 @@ pub enum Cause {
         /// Its failure.
         error: WorkerError,
     },
-    /// The blocking service did not start ([`Builder::blocking`]). No worker started.
+    /// The blocking service did not start ([`Builder::blocking`]).
     Blocking(blocking::Error),
-    /// The compute service did not start ([`Builder::compute`]). No worker started.
+    /// The compute service did not start ([`Builder::compute`]).
     Compute(blocking::Error),
     /// The system has no native clock that pauses while it is suspended, which measures the grace
-    /// period. No worker started.
+    /// period.
     Clock(clock::Unsupported),
-    /// The movable pool did not start: the budget or the allocator refused its tables. No worker
-    /// started.
+    /// The movable pool did not start: the budget or the allocator refused its tables.
     Pool(task::Error),
-    /// The system did not start the monitor thread of the movable pool ([`Startup::monitor`]). No
-    /// worker started.
+    /// The services and the workers take more than the default budget of this system. Give the runtime fewer slots, or a
+    /// budget of its own ([`Builder::budget`]).
+    Budget(Exhausted),
+    /// The system did not start the monitor thread of the movable pool ([`Startup::monitor`]).
     Monitor(io::Error),
 }
 
@@ -1546,6 +1601,11 @@ impl fmt::Display for Cause {
             Self::Compute(error) => write!(f, "the compute service did not start: {error}"),
             Self::Clock(error) => write!(f, "no native clock: {error}"),
             Self::Pool(refused) => write!(f, "the movable pool did not start: {refused}"),
+            Self::Budget(refused) => write!(
+                f,
+                "the services and the workers take {} bytes, and the default budget of this system has {}",
+                refused.requested, refused.available
+            ),
             Self::Monitor(error) => write!(f, "the monitor of the movable pool did not start: {error}"),
         }
     }
@@ -1561,6 +1621,7 @@ impl core::error::Error for Cause {
             Self::Blocking(error) | Self::Compute(error) => Some(error),
             Self::Clock(error) => Some(error),
             Self::Pool(refused) => Some(refused),
+            Self::Budget(refused) => Some(refused),
         }
     }
 }

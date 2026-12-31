@@ -4,9 +4,9 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::alloc::AllocError;
-use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::alloc::{AllocError, Allocator, Layout};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 pub(crate) use rstypes::memory::*;
 
@@ -17,12 +17,118 @@ pub(crate) fn room<T>(count: usize) -> Result<Vec<T>, AllocError> {
     Ok(items)
 }
 
+/// The memory of the tables of one or more drivers: a large part of the address space, from which each table takes
+/// its room at the start. The system gives a page at its first use, and it gets the memory back after the last table
+/// ended. So a start and a stop make one call of the system for many tables, and no memory has a second use.
+#[derive(Clone)]
+pub(crate) struct Space(Arc<Part>);
+
+/// A list in a [`Space`], whose room never changes.
+pub(crate) type List<T> = Vec<T, Space>;
+
+/// The least bytes of a part: the tables of three default drivers.
+const PART: usize = 16 << 20;
+
+/// No two tables share a line, or the pair of lines that a CPU loads at once.
+const LINES: usize = 128;
+
+/// The owner of the memory of a part.
+#[cfg(all(io_driver, linux_kernel))]
+type Owned = rssocket::Mapping;
+#[cfg(not(all(io_driver, linux_kernel)))]
+type Owned = Vec<core::mem::MaybeUninit<u8>>;
+
+struct Part {
+    memory: NonNull<[u8]>,
+    _owned: Owned,
+    /// The bytes that the tables have.
+    used: AtomicUsize,
+}
+
+#[expect(unsafe_code, reason = "a part gives each byte one time")]
+// SAFETY: the part owns its memory, and only its tables use it.
+unsafe impl Send for Part {}
+#[expect(unsafe_code, reason = "a part gives each byte one time")]
+// SAFETY: as for `Send`. The count is atomic.
+unsafe impl Sync for Part {}
+
+impl Space {
+    /// A space for the tables of a driver.
+    #[cfg_attr(
+        not(any(io_driver, test)),
+        expect(dead_code, reason = "only a driver has a space, and this target has no driver")
+    )]
+    pub(crate) fn new() -> Result<Self, AllocError> {
+        Self::with(PART)
+    }
+
+    fn with(bytes: usize) -> Result<Self, AllocError> {
+        // On Linux, `malloc` of some systems asks for huge pages here, and the first use of a table then clears 2 MiB.
+        #[cfg(all(io_driver, linux_kernel))]
+        let (memory, owned) = {
+            let owned = Owned::private(bytes).map_err(|_| AllocError)?;
+            (owned.memory(), owned)
+        };
+        #[cfg(not(all(io_driver, linux_kernel)))]
+        let (memory, owned) = {
+            let mut owned: Owned = room(bytes)?;
+            let start = NonNull::new(owned.as_mut_ptr().cast()).ok_or(AllocError)?;
+            (NonNull::slice_from_raw_parts(start, bytes), owned)
+        };
+        Ok(Self(Arc::try_new(Part {
+            memory,
+            _owned: owned,
+            used: AtomicUsize::new(0),
+        })?))
+    }
+
+    /// An empty list with room for exactly `count` items. When this part of the space is full, the list and the next
+    /// ones get a new part.
+    pub(crate) fn room<T>(&mut self, count: usize) -> Result<List<T>, AllocError> {
+        let mut items = Vec::new_in(self.clone());
+        if items.try_reserve_exact(count).is_err() {
+            let bytes = size_of::<T>().checked_mul(count).ok_or(AllocError)?;
+            *self = Self::with(PART.max(bytes.checked_add(LINES).ok_or(AllocError)?))?;
+            items = Vec::new_in(self.clone());
+            items.try_reserve_exact(count).map_err(|_| AllocError)?;
+        }
+        Ok(items)
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "a block is memory of the part, which each clone of the space keeps"
+)]
+// SAFETY: `allocate` gives each byte of the part at most one time. The part, and so each block, lives until the last
+// clone drops.
+unsafe impl Allocator for Space {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let Part { memory, used, .. } = &*self.0;
+        let (base, len) = (memory.cast::<u8>(), memory.len());
+        let place = |used: usize| {
+            let at = base.addr().get().checked_add(used)?;
+            let start = at.checked_next_multiple_of(layout.align().max(LINES))? - base.addr().get();
+            let end = start.checked_add(layout.size())?;
+            (end <= len).then_some((start, end))
+        };
+        // Ordering: `Relaxed`: the count only divides the memory, whose tables go to other threads by their own ways.
+        let used = used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| Some(place(used)?.1));
+        let (start, _) = used.ok().and_then(place).ok_or(AllocError)?;
+        let block = base.map_addr(|base| base.saturating_add(start));
+        Ok(NonNull::slice_from_raw_parts(block, layout.size()))
+    }
+
+    /// Nothing: the memory goes back with the part.
+    unsafe fn deallocate(&self, _block: NonNull<u8>, _layout: Layout) {}
+}
+
 /// The item of `index` of `items`, which got `room` for it. The items before it that nothing used yet
 /// start as `make` gives them, so a table takes memory from the system only up to its last used
 /// index. `None` outside that room.
 #[cfg(io_driver)]
 #[inline]
-pub(crate) fn reach<T>(items: &mut Vec<T>, index: u32, make: impl FnMut() -> T) -> Option<&mut T> {
+pub(crate) fn reach<T, A: Allocator>(items: &mut Vec<T, A>, index: u32, make: impl FnMut() -> T) -> Option<&mut T> {
     let index = index as usize;
     if index >= items.len() && index < items.capacity() {
         items.resize_with(index + 1, make);
