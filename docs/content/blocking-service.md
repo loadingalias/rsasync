@@ -36,6 +36,10 @@ that submits no job starts no thread. `Service::submitter` gives a `Submitter`, 
 can clone and keep. `Submitter::submit` never waits: it admits the job and gives its `Waiter`, or
 it refuses and gives the job back. `Service::teardown` joins each thread.
 
+By default, each thread has the Rust name `rsasync-blocking`.
+To keep the name that your trace uses, call `Service::named(&budget, config, "file-worker")`.
+This name also applies to threads that start later. The operating system can shorten it in its tools.
+
 ```rust
 use core::num::NonZeroU64;
 use std::net::ToSocketAddrs as _;
@@ -70,11 +74,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `Config::jobs` | 64 | 1 to 2^27 | The jobs that the service admits at one time, in its queue and on its threads together |
 | `Config::stack` | 2 MiB | Not 0 | The bytes of stack of each thread |
 
-`Service::new` gives one of these errors. An error keeps no charge, and no thread of it remains:
+`Service::new` and `Service::named` can return these errors. An error keeps no charge, and no thread of the service remains.
 
 | Error | Cause |
 | --- | --- |
 | `Error::Config` | A limit is 0 or too large, or `started` is above `threads` |
+| `Error::Name` | The name supplied to `Service::named` contains a zero byte |
 | `Error::Budget` | The budget has fewer free units than the service, its queue, and its stacks |
 | `Error::Allocation` | The allocator did not give the memory of the service or of its queue |
 | `Error::Thread` | The system did not start a thread of `Config::started`. The service joins the threads that started before it returns |

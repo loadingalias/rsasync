@@ -1,9 +1,28 @@
 use alloc::string::String;
+use core::assert_matches;
 use core::num::NonZeroU64;
 
 use super::{Config, Reason, Service};
 use crate::capacity::Budget;
 use crate::table::tests::allocations::each_refusal;
+
+/// A trace identifies file work by its worker name. A bad name must fail before the first submission.
+#[test]
+fn a_service_keeps_its_worker_name_even_when_the_first_job_starts_the_thread() {
+    let budget = Budget::new(NonZeroU64::new(1 << 22).unwrap());
+    for started in [0, 1] {
+        let config = Config::new().threads(1).started(started);
+        let before = budget.available();
+        assert_matches!(Service::named(&budget, config, "file\0worker"), Err(super::Error::Name));
+        assert_eq!(budget.available(), before);
+        let service = Service::named(&budget, config, "file-worker").unwrap();
+        let mut result = service.submitter().submit(std::thread::current).unwrap();
+        assert_eq!(result.wait_blocking().unwrap().name(), Some("file-worker"));
+        drop(result);
+        service.teardown();
+        assert_eq!(budget.available(), before);
+    }
+}
 
 /// Each refusal of the allocator gives `Allocation` with the job, and keeps no charge and no
 /// memory. A submission that boxes the job after the job moves aborts the process, and fails.

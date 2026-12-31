@@ -239,6 +239,8 @@ impl Default for Config {
 pub enum Error {
     /// A limit of [`Config`] is 0 or too large.
     Config,
+    /// The thread name contains a zero byte.
+    Name,
     /// The budget has fewer free units than the service, its queue, and its stacks.
     Budget(Exhausted),
     /// The allocator did not give the memory of the queue.
@@ -251,6 +253,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config => f.write_str("a limit of the blocking service is 0 or too large"),
+            Self::Name => f.write_str("the blocking thread name contains a zero byte"),
             Self::Budget(refused) => write!(f, "the budget cannot charge the blocking service: {refused}"),
             Self::Allocation => f.write_str("the allocator did not give the memory of the blocking service"),
             Self::Thread(error) => write!(f, "a thread of the blocking service did not start: {error}"),
@@ -263,7 +266,7 @@ impl core::error::Error for Error {
         match self {
             Self::Thread(error) => Some(error),
             Self::Budget(refused) => Some(refused),
-            Self::Config | Self::Allocation => None,
+            Self::Config | Self::Name | Self::Allocation => None,
         }
     }
 }
@@ -542,9 +545,17 @@ impl Service {
         Self::named(budget, config, "rsasync-blocking")
     }
 
-    /// Makes a service as [`Service::new`] does, whose threads have the name `name`: the compute
-    /// service of a runtime is a service of its own.
-    pub(crate) fn named(budget: &Budget, config: Config, name: &'static str) -> Result<Self, Error> {
+    /// Makes a service as [`Service::new`] does. Each worker reports `name` through
+    /// [`std::thread::Thread::name`], including workers that start on demand.
+    /// The operating system can shorten the name in its own tools.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Name`] if `name` contains a zero byte. Otherwise, the errors of [`Service::new`].
+    pub fn named(budget: &Budget, config: Config, name: &'static str) -> Result<Self, Error> {
+        if name.as_bytes().contains(&0) {
+            return Err(Error::Name);
+        }
         let Config {
             threads,
             started,
