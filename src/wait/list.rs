@@ -19,6 +19,7 @@
 //! [`List::wait`] states the first two rules as its safety contract.
 
 use core::marker::PhantomPinned;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::task::{Context, Poll, Waker};
 
@@ -39,8 +40,9 @@ pub(crate) struct Node<T> {
 struct Place<T> {
     prev: Option<NonNull<Node<T>>>,
     next: Option<NonNull<Node<T>>>,
-    /// The waker of the latest poll, exactly while the node is in a list.
-    waker: Option<Waker>,
+    /// The waker of the latest poll, exactly while the node is in a list. So a node that drops has none, and its drop
+    /// does not look for one.
+    waker: ManuallyDrop<Option<Waker>>,
     carried: T,
 }
 
@@ -64,7 +66,7 @@ impl<T> Node<T> {
             place: UnsafeCell::new(Place {
                 prev: None,
                 next: None,
-                waker: None,
+                waker: ManuallyDrop::new(None),
                 carried,
             }),
             _pinned: PhantomPinned,

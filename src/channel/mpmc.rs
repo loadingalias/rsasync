@@ -98,8 +98,8 @@
 //! the system stops a thread that holds the lock or moves a value, the other endpoints wait until that
 //! thread runs again. They spin for some microseconds, and then sleep for a short time between two looks.
 //!
-//! A send into the last quarter of the channel spends more of the poll budget of its task. So a task that
-//! sends faster than the receivers take yields its worker before the channel is full.
+//! A send that finds less than a quarter of the channel free spends more of the poll budget of its task. So a
+//! task that sends faster than the receivers take yields its worker before the channel is full.
 
 use core::fmt;
 use core::future::Future;
@@ -112,7 +112,7 @@ use super::ring::{Miss, Ring};
 use super::{Closed, Error, ReserveError, SendError, TryRecvError, TrySendError};
 use crate::capacity::{Budget, Permit};
 use crate::coop::{self, Pace};
-use crate::sync::{Arc, Guard, Mutex, arc_size, spin, try_arc};
+use crate::sync::{Arc, Guard, Mutex, PARK_US, arc_size, spin, try_arc};
 #[cfg(feature = "std")]
 use crate::wait::block;
 use crate::wait::list::{Join, List, Node, serve};
@@ -206,11 +206,15 @@ impl<T> Shared<T> {
         {
             return Some(waker);
         }
-        if self.room(state)
+        if !state.sends.is_empty()
+            && self.room(state)
             && let Some((value, waker)) = state.sends.end(Option::take)
         {
             self.push(state, value);
             return Some(waker);
+        }
+        if state.receives.is_empty() {
+            return None;
         }
         // A receiver with little work takes some values in one poll, before the next one would run.
         let each = if coop::pace() == Pace::Brief { EXTRA } else { 1 };
@@ -352,7 +356,10 @@ impl<T> Sender<T> {
     #[cfg(feature = "std")]
     pub fn send_blocking(&self, value: T) -> Result<(), SendError<T>> {
         let mut send = pin!(self.send(value));
-        block(|waker| send.as_mut().step(waker.cloned()))
+        block(|waker| match waker {
+            None => send.as_mut().look(),
+            waker => send.as_mut().step(waker.cloned()),
+        })
     }
 
     /// Reserves `slots` free slots, for sends that never wait and that a drain does not refuse. It
@@ -481,42 +488,41 @@ impl<T> SendFuture<'_, T> {
             let state = &mut *guard;
             // The wait can have ended since the look above.
             let ended = node.take_end() || state.closed;
-            let done = node.carried(|value| ended || shared.add(state, value)) == Some(true);
-            // The drop of a waker comes after the end of the lock.
-            let _old = if done {
-                None
-            } else if let Some(waker) = waker {
-                // SAFETY: only this channel has a list for the node. The future is pinned, and its drop calls `leave`.
-                unsafe { state.sends.wait(node, Join::Last, waker) }
-            } else {
-                // A look that finds no room changes nothing that ends a wait.
-                return Poll::Pending;
-            };
-            shared.settle(guard);
-            if !done {
+            if node.carried(|value| ended || shared.add(state, value)) != Some(true) {
+                // The start of this wait ends no other one, and a look changes nothing.
+                let _old = waker.map(|waker| {
+                    state.quiet = 0;
+                    // SAFETY: only this channel has a list for the node. The future is pinned, and its drop calls `leave`.
+                    unsafe { state.sends.wait(node, Join::Last, waker) }
+                });
+                // The drop of the old waker comes after the end of the lock.
+                drop(guard);
                 return Poll::Pending;
             }
+            shared.settle(guard);
         }
         // The channel took the value, or it closed.
         let left = node.carried(Option::take).flatten();
         Poll::Ready(left.map_or(Ok(()), |value| Err(SendError(value))))
     }
 
+    /// As [`SendFuture::step`] with no waker, for one look of many: it takes no lock while the ring is full.
+    fn look(self: Pin<&mut Self>) -> Poll<Result<(), SendError<T>>> {
+        if self.node.idle() && self.shared.ring.is_full() {
+            Poll::Pending
+        } else {
+            self.step(None)
+        }
+    }
+
     /// Joins the waiting sends. A task that works for some microseconds with a value first looks for a place for as long. It
     /// looks in this poll: with no place in the list between two polls, a later send could pass it.
     #[inline(never)]
     fn wait(mut self: Pin<&mut Self>, cx: &Context<'_>) -> Poll<Result<(), SendError<T>>> {
-        let ring = &self.shared.ring;
-        if ring.capacity() <= SMALL
+        if self.shared.ring.capacity() <= SMALL
             && self.node.idle()
             && coop::look(u8::MAX)
-            && let ready @ Poll::Ready(_) = spin(|| {
-                if ring.has(ring.capacity()) {
-                    Poll::Pending
-                } else {
-                    self.as_mut().step(None)
-                }
-            })
+            && let ready @ Poll::Ready(_) = spin::<PARK_US, _>(|| self.as_mut().look())
         {
             return ready;
         }
@@ -625,7 +631,10 @@ impl<T> Receiver<T> {
     #[cfg(feature = "std")]
     pub fn recv_blocking(&self) -> Result<T, Closed> {
         let mut receive = pin!(self.recv());
-        block(|waker| receive.as_mut().step(waker.cloned()))
+        block(|waker| match waker {
+            None => receive.as_mut().look(),
+            waker => receive.as_mut().step(waker.cloned()),
+        })
     }
 
     /// The drain: later sends and reservations fail, and each waiting send ends with its value. The
@@ -702,6 +711,17 @@ impl<T> RecvFuture<'_, T> {
         shared.settle(guard);
         if ready {
             Poll::Ready(value.ok_or(Closed))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// As [`RecvFuture::step`] with no waker, for one look of many: while no value is there, it takes no lock, and it does
+    /// not read the word of the sends, which changes for each value.
+    #[cfg(feature = "std")]
+    fn look(self: Pin<&mut Self>) -> Poll<Result<T, Closed>> {
+        if self.shared.ring.is_ready() {
+            self.step(None)
         } else {
             Poll::Pending
         }

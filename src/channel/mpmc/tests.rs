@@ -179,6 +179,27 @@ fn a_channel_that_joins_first_wakes_the_receiver_that_waited_last() {
     assert_eq!((old.0.get(), new.0.get()), (1, 1));
 }
 
+/// With no receiver that waits, a channel takes values up to its capacity and no more: for each number of free slots,
+/// and in each lap.
+#[test]
+fn a_channel_is_full_at_its_capacity() {
+    for capacity in [1, 3, 20] {
+        let (sender, receiver) = channel(&budget(), capacity).unwrap();
+        let (mut sent, mut taken) = (0, 0);
+        for round in 0..200 {
+            while sender.try_send(sent).is_ok() {
+                sent += 1;
+                assert!(sent - taken <= capacity);
+            }
+            assert_eq!(sent - taken, capacity);
+            for _ in 0..=round % capacity {
+                assert_eq!(receiver.try_recv(), Ok(taken));
+                taken += 1;
+            }
+        }
+    }
+}
+
 /// Each value above the capacity is for a receiver that waits, and their number has a bound, also with
 /// more receivers. The channel has no memory for one more.
 #[test]

@@ -263,8 +263,8 @@ future of rsasync that waits for the runtime:
 - a wait for a permit of `rsasync::capacity`;
 - a timer of `rsasync::timer`.
 
-Each leaf that becomes ready in the poll spends one unit. A send into the last quarter of an MPMC channel
-spends 32, so its task yields before the channel is full. A leaf that gives `Pending` spends
+Each leaf that becomes ready in the poll spends one unit. A send that finds less than a quarter of an MPMC
+channel free spends 32, so its task yields before the channel is full. A leaf that gives `Pending` spends
 nothing. When no unit is left, the next leaf wakes its task and gives `Pending` one time, with no
 change of its state. The owner then polls the other ready tasks before that task, and the next
 poll has a full budget again. Thus a task that loops on operations that are always ready, for

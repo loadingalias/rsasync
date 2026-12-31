@@ -132,20 +132,24 @@ pub(crate) fn park_for(waker: Option<&Waker>) {
     park(waker.is_none().then_some(Duration::from_millis(1)));
 }
 
-/// Runs `look` until it is ready, for at most about the time that a park and its wake take. So a short
-/// wait makes no call of the system. It looks one time in a model and with no `std`, which have no clock, and in
-/// a replay, where no other thread runs.
-pub(crate) fn spin<R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
+/// How long a wait looks before it parks, in microseconds: about the time of a park and its wake. So a short wait makes
+/// no call of the system.
+pub(crate) const PARK_US: u64 = 5;
+
+/// Runs `look` until it is ready, for about `MICROS` microseconds at most. It looks one time in a model and with no
+/// `std`, which have no clock, and in a replay, where no other thread runs.
+pub(crate) fn spin<const MICROS: u64, R>(mut look: impl FnMut() -> Poll<R>) -> Poll<R> {
     #[cfg(all(feature = "std", not(all(test, loom))))]
     if !replaying() {
-        const LONGEST: Duration = Duration::from_micros(5);
         /// 80 to 360 ns. More looks take the cache lines from the thread that the wait is for, and fewer looks
         /// see its change later.
         const HINTS: u32 = 8;
         let mut start = None;
         loop {
             let result = look();
-            if result.is_ready() || start.get_or_insert_with(std::time::Instant::now).elapsed() > LONGEST {
+            if result.is_ready()
+                || start.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_micros(MICROS)
+            {
                 return result;
             }
             for _ in 0..HINTS {

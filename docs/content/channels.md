@@ -11,9 +11,9 @@ threads. Select the topology from the transfer that you have:
 | One value, such as a reply (see [One-shot](#one-shot)) | `rsasync::channel::oneshot` | `oneshot::channel(&budget)` |
 
 Start with MPMC. Its endpoints are `Clone`, so one channel serves many senders to one owner, one
-sender to many workers, or both. Use SPSC for a long stream of values from one sender to one
-receiver: each value costs less, above all between two threads, and one publication sends a batch.
-Give it room for a batch: between two tasks, MPMC is faster with fewer than 8 slots.
+sender to many workers, or both. Use SPSC when one sender gives batches to one receiver: one
+publication sends the whole batch. For single values, MPMC is at least as fast between two threads, and
+also between two tasks with fewer than 8 slots.
 
 To wake waiting tasks with no value, use an event (see [Events](#events)). To make a value one time for
 each task that needs it, use a once-cell (see [Once-cells](#once-cells)).

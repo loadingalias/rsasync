@@ -52,13 +52,13 @@
 
 use core::task::{Context, Poll, Waker};
 
+#[cfg(feature = "std")]
+use crate::sync::{PARK_US, park_for, spin, thread_waker};
 use crate::sync::{
     UnsafeCell,
     atomic::{AtomicUsize, Ordering},
     hint,
 };
-#[cfg(feature = "std")]
-use crate::sync::{park_for, spin, thread_waker};
 
 /// The owner changes the cell.
 const REGISTERING: usize = 0b01;
@@ -205,16 +205,22 @@ unsafe impl Send for Waiter {}
 // SAFETY: as for `Send`: a shared `Waiter` gives access to the cell only through the state word.
 unsafe impl Sync for Waiter {}
 
-/// Waits on this thread until `step` is ready: it spins for some microseconds, and then parks. A step with
-/// no waker only looks, and it can miss a change. A step with a waker registers it before it gives `Pending`.
+/// Waits on this thread until `step` is ready: it looks for [`PARK_US`], and then parks. A step with no waker only
+/// looks, and it can miss a change. A step with a waker registers it before it gives `Pending`.
+///
+/// The last of these microseconds comes after the registration, when the other side knows of the wait. It often ends the
+/// wait in that time, and then no thread parks.
 #[cfg(feature = "std")]
 pub(crate) fn block<R>(mut step: impl FnMut(Option<&Waker>) -> Poll<R>) -> R {
-    if let Poll::Ready(result) = spin(|| step(None)) {
+    if let Poll::Ready(result) = spin::<{ PARK_US - 1 }, _>(|| step(None)) {
         return result;
     }
     let waker = thread_waker();
     loop {
         if let Poll::Ready(result) = step(Some(waker.as_ref().unwrap_or(Waker::noop()))) {
+            return result;
+        }
+        if let Poll::Ready(result) = spin::<1, _>(|| step(None)) {
             return result;
         }
         // A wake can come before the park: the park then returns at once.

@@ -1,11 +1,10 @@
 //! Bounded channels, which move values from producers to consumers with no scheduler or driver.
 //!
 //! [`mpmc`] has any number of senders and receivers. [`spsc`] has one sender and one receiver, and
-//! moves a long stream of values faster. [`oneshot`] moves one value, such as a reply or a startup
-//! outcome. Each send, receive, and
-//! reservation has a nonblocking form, which is the kernel. The asynchronous waits, and with the
-//! `std` feature the blocking waits, use the same publication and close rules. The outcome types in
-//! this module state who owns the value after each result.
+//! moves batches of values. [`oneshot`] moves one value, such as a reply or a startup outcome. Each
+//! send, receive, and reservation has a nonblocking form, which is the kernel. The asynchronous waits,
+//! and with the `std` feature the blocking waits, use the same publication and close rules. The outcome
+//! types in this module state who owns the value after each result.
 //!
 //! A channel charges its slots and its shared state to a [`Budget`](crate::capacity::Budget)
 //! before it allocates. A value that holds memory of its own carries its own charge, for example
