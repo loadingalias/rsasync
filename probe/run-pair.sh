@@ -57,6 +57,8 @@ cases="${PROBE_CASES:-movable:1000:100000 tokio-mt:1000:100000 movable:10000:450
 warmup="${PROBE_WARMUP:-1}"
 window="${PROBE_WINDOW:-4}"
 bytes="${PROBE_BYTES:-}"
+request_bytes="${bytes:-1024}"
+[ -z "${PROBE_BURST:-}" ] || request_bytes=16
 server_cpus="0-$((${PROBE_CPUS:-4} - 1))"
 slices=
 [[ "$cases" != *mixed:* ]] || slices='--slice 20'
@@ -113,15 +115,18 @@ edition = "2024"
 libc = "=0.2.191"
 tokio = { version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread"] }
 EOF
+on "$server" 'cat > ~/tokio-echo/src/handler.rs' < probe/src/server/handler.rs
 on "$server" 'cat > ~/tokio-echo/src/main.rs' <<'EOF'
 //! A Tokio echo server with one task for each connection: one `current_thread` runtime on each of
 //! the first `workers` CPUs, each with its own reuse-port listener, or with a third argument one
 //! work-stealing runtime of `workers` threads. That argument gives the time of its handler in µs.
-use std::time::{Duration, Instant};
+mod handler;
+use handler::Stall;
+use std::num::NonZeroU32;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Builder;
 
-async fn serve(port: u16, handler: Duration) {
+async fn serve(port: u16, handler: Option<Stall>) {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_reuseaddr(true).unwrap();
     socket.set_reuseport(true).unwrap();
@@ -132,17 +137,15 @@ async fn serve(port: u16, handler: Duration) {
         let (mut stream, _) = listener.accept().await.unwrap();
         stream.set_nodelay(true).unwrap();
         tokio::spawn(async move {
+            let mut handler = handler.map(|stall| stall.start(0));
             let mut buffer = vec![0_u8; 16 << 10];
             loop {
                 let count = match stream.read(&mut buffer).await {
                     Ok(0) | Err(_) => return,
                     Ok(count) => count,
                 };
-                if !handler.is_zero() {
-                    let end = Instant::now() + handler;
-                    while Instant::now() < end {
-                        std::hint::spin_loop();
-                    }
+                if let Some(stall) = &mut handler {
+                    stall.handle(count);
                 }
                 if stream.write_all(&buffer[..count]).await.is_err() {
                     return;
@@ -158,7 +161,10 @@ fn main() {
     let port: u16 = arguments.next().unwrap().parse().unwrap();
     if let Some(handler) = arguments.next() {
         let runtime = Builder::new_multi_thread().worker_threads(workers).enable_io().build().unwrap();
-        return runtime.block_on(serve(port, Duration::from_micros(handler.parse().unwrap())));
+        let micros = handler.parse().unwrap();
+        let bytes = arguments.next().unwrap().parse().unwrap();
+        let stall = (micros != 0).then(|| Stall::new(micros, NonZeroU32::MIN, bytes).unwrap());
+        return runtime.block_on(serve(port, stall));
     }
     let threads: Vec<_> = (0..workers)
         .map(|cpu| {
@@ -170,7 +176,7 @@ fn main() {
                     assert_eq!(libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set), 0);
                 }
                 let runtime = Builder::new_current_thread().enable_io().build().unwrap();
-                runtime.block_on(serve(port, Duration::ZERO));
+                runtime.block_on(serve(port, None));
             })
         })
         .collect();
@@ -192,8 +198,9 @@ start_server() {
     case "$1" in
         rsasync) command="taskset -c $server_cpus $probe server --workers $((${server_cpus#0-} + 1)) --port $port --completions 64 --receives multi" ;;
         tokio) command="taskset -c $server_cpus $tokio $((${server_cpus#0-} + 1)) $port" ;;
-        movable) command="$probe server --workers 0 --movable $cpus --echo movable --port $port --completions 64${2:+ --stall $2:1}" ;;
-        tokio-mt) command="$tokio $cpus $port ${2:-0}" ;;
+        movable) command="$probe server --workers 0 --movable $cpus --echo movable --port $port --completions 64"
+            if [ "${2:-0}" != 0 ]; then command+=" --stall $2:1 --bytes $request_bytes"; fi ;;
+        tokio-mt) command="$tokio $cpus $port ${2:-0} $request_bytes" ;;
         mixed) command="taskset -c 0-7 $probe server --workers 1 --movable 7 --bursts $2 --port $port --completions 64 --receives multi" ;;
         *) command="taskset -c 0-7 rivals/target/release/rivals $1 $2 $port" ;;
     esac

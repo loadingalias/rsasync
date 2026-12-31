@@ -28,8 +28,10 @@
 //! placement, because a rival pins no thread. `--echo plain` serves it from
 //! local tasks on the local workers with the stream type of a movable task, which joins no driver:
 //! the path of a movable operation with no pool (R538). `--stall MICROS:EVERY` holds
-//! the worker of an echo task for `MICROS` microseconds before every `EVERY`-th response of the
-//! task, with no yield, so the other tasks that wait for that worker show what the hold costs them.
+//! the worker for `MICROS` microseconds per `EVERY` complete requests. Use `--bytes N` for a
+//! request size other than 1,024 bytes. A TCP read can contain part of a request or several requests.
+
+mod handler;
 
 use core::cell::RefCell;
 use core::future::poll_fn;
@@ -51,6 +53,7 @@ use rsasync::runtime::WorkerId;
 use rsasync::runtime::{Handle, Host, Placement, ReceiveBuffers, Runtime, Selection};
 use rsasync::task;
 
+use self::handler::Stall;
 use crate::client::send_all;
 use crate::value;
 
@@ -103,13 +106,6 @@ enum Echo {
     Movable,
     /// Local tasks with movable streams.
     Plain,
-}
-
-/// A hold of the worker of a movable echo task, with no yield, before every `every`-th response.
-#[derive(Clone, Copy)]
-struct Stall {
-    time: Duration,
-    every: NonZeroU32,
 }
 
 /// The settings of a server.
@@ -196,10 +192,12 @@ impl Plan {
             let (micros, every) = stall.split_once(':').ok_or("--stall: the form is MICROS:EVERY")?;
             let micros = micros.parse().map_err(|error| format!("--stall: {error}"))?;
             let every = every.parse().map_err(|error| format!("--stall: {error}"))?;
-            Some(Stall {
-                time: Duration::from_micros(micros),
-                every,
-            })
+            let bytes = if given("--bytes") {
+                value(arguments, "bytes")?
+            } else {
+                1024
+            };
+            Some(Stall::new(micros, every, bytes)?)
         } else {
             None
         };
@@ -728,9 +726,9 @@ async fn serve_movable(
 }
 
 /// Sends back each byte that `stream` receives, until the end of its stream, with each buffer from
-/// `pool`. Before every `every`-th response of `stall`, from `offset`, it holds its worker.
+/// `pool`. The optional handler counts complete requests from `offset`.
 async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Option<Stall>, offset: u32) {
-    let mut responses = offset;
+    let mut handler = stall.map(|stall| stall.start(offset));
     'echo: loop {
         // The send of the last response gave its buffer back. A slow give-back gets one allocation.
         let buffer = pool
@@ -741,14 +739,8 @@ async fn echo_movable(mut stream: movable::TcpStream, mut pool: Pool, stall: Opt
         if count == 0 {
             break;
         }
-        if let Some(stall) = stall {
-            responses = responses.wrapping_add(1);
-            if responses % stall.every == 0 {
-                let end = Instant::now() + stall.time;
-                while Instant::now() < end {
-                    core::hint::spin_loop();
-                }
-            }
+        if let Some(stall) = &mut handler {
+            stall.handle(count);
         }
         // Only a short send needs another one, for the rest.
         let mut lease = Lease::from(buffer);
