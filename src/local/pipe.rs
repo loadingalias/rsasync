@@ -11,7 +11,7 @@ use std::os::fd::OwnedFd as End;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::OwnedHandle as End;
 
-use super::{Homed, Operation, submit};
+use super::{Calls, Homed, Operation, receive, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{self, Cleanup, Closed, Driver, Reason, Refused, Regions, Resource};
 
@@ -53,8 +53,7 @@ impl PipeReader {
     /// A refusal, with the buffer, when the driver has no room for the operation, when no driver
     /// runs on this thread, or with `Reason::Resource` when the pipe end has another home.
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let reader = &mut self.inner.resource;
-        submit(buffer, |driver, buffer| driver.recv(reader, buffer)).map(Operation::home)
+        receive(self.inner.resource.as_mut(), &self.inner.cleanup, buffer, &PIPE)
     }
 
     /// Closes the read end, as [`Driver::close_reader`] does.
@@ -67,6 +66,12 @@ impl PipeReader {
         self.inner.close(Driver::close_reader)
     }
 }
+
+/// The receive of a pipe.
+const PIPE: Calls<driver::ReceivedBytes> = Calls {
+    start: Driver::recv,
+    receives: driver::PIPE,
+};
 
 /// The write end of a pipe, whose home is the driver of the owner of this thread.
 ///

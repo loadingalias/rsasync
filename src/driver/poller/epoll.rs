@@ -2,7 +2,7 @@
 //! edge-triggered registration for reads and writes, a descriptor that is no resource has a
 //! one-shot registration for the entries that wait on it ([`OneShots`]), and the wake descriptor
 //! has a level-triggered one. The readiness queue of a movable pool (`driver::ready`) is an epoll
-//! descriptor too, and it uses the calls of this module.
+//! descriptor too ([`Shared`]).
 //!
 //! The declarations agree with `sys/epoll.h` of glibc and musl and with
 //! `include/uapi/linux/eventpoll.h` of Linux 6.1 and 7.0. The structure `epoll_event` is packed on
@@ -10,25 +10,35 @@
 //! `poll` bits that the poller reads.
 
 use core::ffi::c_int;
+#[cfg(movable_io)]
+use core::ffi::c_long;
 use core::mem::{offset_of, size_of};
+#[cfg(movable_io)]
+use core::ptr;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
-use super::{DEADLINE, ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, WAKE};
+use super::{DEADLINE, ONE_SHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, WAKE};
 use crate::blocking::alarm::Alarm;
+#[cfg(movable_io)]
+use crate::clock::Until;
 use crate::driver::out_of_memory;
+#[cfg(movable_io)]
+use crate::driver::sys::syscall;
 use crate::memory::Rc;
 use crate::time::Suspend;
+#[cfg(movable_io)]
+use crate::uring::sys::KernelTimespec;
 use crate::uring::{Sqe, sys::IORING_OP_POLL_ADD};
 
 /// `EBUSY` (`include/uapi/asm-generic/errno-base.h`).
 const EBUSY: i32 = 16;
 
-/// The events of a resource: each edge of its reads and its writes, and the end of the read side
-/// of its peer.
-const RESOURCE_EVENTS: u32 = POLLIN | POLLOUT | POLLRDHUP | EPOLLET;
+/// The events of a resource: each edge of its reads and its writes, its urgent data, and the end of the
+/// read side of its peer.
+const RESOURCE_EVENTS: u32 = POLLIN | POLLPRI | POLLOUT | POLLRDHUP | EPOLLET;
 
 /// The epoll descriptor of a poller. A clone refers to the same descriptor.
 #[derive(Debug, Clone)]
@@ -111,7 +121,7 @@ impl Selector {
 ///
 /// The error of `epoll_create1`.
 #[expect(unsafe_code, reason = "the C library returns a new descriptor")]
-pub(in crate::driver) fn create() -> io::Result<OwnedFd> {
+fn create() -> io::Result<OwnedFd> {
     // SAFETY: the call takes no pointer.
     let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
     if fd < 0 {
@@ -127,19 +137,108 @@ pub(in crate::driver) fn create() -> io::Result<OwnedFd> {
 ///
 /// The error of the call.
 #[expect(unsafe_code, reason = "the call reads one event that lives during the call")]
-pub(in crate::driver) fn control(
-    epoll: BorrowedFd<'_>,
-    op: c_int,
-    fd: RawFd,
-    events: u32,
-    data: u64,
-) -> io::Result<()> {
+fn control(epoll: BorrowedFd<'_>, op: c_int, fd: RawFd, events: u32, data: u64) -> io::Result<()> {
     let mut event = Event { events, data };
     // SAFETY: `event` is valid for reads during the call.
     if unsafe { epoll_ctl(epoll.as_raw_fd(), op, fd, &raw mut event) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// `__NR_epoll_pwait2` (Linux 5.11), one number on each processor.
+#[cfg(movable_io)]
+const SYS_EPOLL_PWAIT2: c_long = 441;
+
+/// The events of the reads of a socket: each edge of its data, its urgent data, and the end of the write
+/// side of its peer.
+#[cfg(movable_io)]
+const READS: u32 = POLLIN | POLLPRI | POLLRDHUP | EPOLLET;
+
+/// The selector that the workers of a movable pool share (`driver::ready`).
+#[cfg(movable_io)]
+pub(in crate::driver) struct Shared(OwnedFd);
+
+#[cfg(movable_io)]
+impl Shared {
+    /// # Errors
+    ///
+    /// The error of `epoll_create1`.
+    pub(in crate::driver) fn new() -> io::Result<Self> {
+        create().map(Self)
+    }
+
+    /// Adds the socket `fd`: each edge of its reads gives an event with `data`.
+    pub(in crate::driver) fn add(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        control(self.0.as_fd(), EPOLL_CTL_ADD, fd, READS, data)
+    }
+
+    /// Removes the socket `fd`, which another descriptor can keep open after its close.
+    pub(in crate::driver) fn remove(&self, fd: RawFd) {
+        // A failure leaves nothing to remove.
+        drop(control(self.0.as_fd(), EPOLL_CTL_DEL, fd, 0, 0));
+    }
+
+    /// Adds the ring or the selector `fd` of a worker, disarmed: it gives no event.
+    pub(in crate::driver) fn join(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        control(self.0.as_fd(), EPOLL_CTL_ADD, fd, EPOLLONESHOT, data)
+    }
+
+    /// The ring or the selector `fd` of a worker gives no event until its next arm.
+    pub(in crate::driver) fn disarm(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        control(self.0.as_fd(), EPOLL_CTL_MOD, fd, EPOLLONESHOT, data)
+    }
+
+    /// Takes the events that wait, or waits for them until `until`, at most for `most`. Gives their number. First, it
+    /// arms the ring or the selector of a worker, with its data: it gives one event, which disarms it, while it
+    /// holds an event or a completion.
+    ///
+    /// # Errors
+    ///
+    /// The error of a call, such as `Interrupted`.
+    #[expect(unsafe_code, reason = "the kernel writes the event array")]
+    pub(in crate::driver) fn wait(
+        &self,
+        arm: Option<(RawFd, u64)>,
+        until: Option<Until>,
+        most: Option<Duration>,
+        events: &mut [Event],
+    ) -> io::Result<u32> {
+        if let Some((fd, data)) = arm {
+            control(self.0.as_fd(), EPOLL_CTL_MOD, fd, POLLIN | EPOLLONESHOT, data)?;
+        }
+        let left = until.map(|until| span(until.remaining()));
+        let timeout = left.into_iter().chain(most).min().map(KernelTimespec::from);
+        let timeout = timeout.as_ref().map_or(ptr::null(), ptr::from_ref);
+        let capacity = c_int::try_from(events.len()).unwrap_or(c_int::MAX);
+        let (list, no_mask) = (events.as_mut_ptr(), ptr::null::<u64>());
+        // SAFETY: the array has `capacity` events, and the kernel writes at most that many. The timeout
+        // is null or lives during the call, and the call names no signal mask.
+        let count = unsafe {
+            syscall(
+                SYS_EPOLL_PWAIT2,
+                self.0.as_raw_fd(),
+                list,
+                capacity,
+                timeout,
+                no_mask,
+                0_usize,
+            )
+        };
+        u32::try_from(count).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+/// The time of one wait of at most `left`. The kernel can end a wait of more than 50 ms up to 0.5%
+/// after its time (`select_estimate_accuracy`), so the first wait of a long time ends before it, and
+/// the worker waits again.
+#[cfg(movable_io)]
+fn span(left: Duration) -> Duration {
+    if left > Duration::from_millis(50) {
+        left.saturating_sub(left / 200)
+    } else {
+        left
+    }
 }
 
 /// The timer, its clock and its absolute deadline in nanoseconds. The timer uses `CLOCK_BOOTTIME`
@@ -302,8 +401,16 @@ unsafe extern "C" {
 #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
 #[derive(Debug, Clone, Copy, Default)]
 pub(in crate::driver) struct Event {
-    pub(in crate::driver) events: u32,
-    pub(in crate::driver) data: u64,
+    events: u32,
+    data: u64,
+}
+
+#[cfg(movable_io)]
+impl Event {
+    /// The data of its registration, and its `poll` bits.
+    pub(in crate::driver) const fn parts(self) -> (u64, u32) {
+        (self.data, self.events)
+    }
 }
 
 const _: () = {
@@ -314,8 +421,8 @@ const _: () = {
 
 /// `EPOLL_CLOEXEC` is `O_CLOEXEC`.
 const EPOLL_CLOEXEC: c_int = 0o2_000_000;
-pub(in crate::driver) const EPOLL_CTL_ADD: c_int = 1;
-pub(in crate::driver) const EPOLL_CTL_DEL: c_int = 2;
-pub(in crate::driver) const EPOLL_CTL_MOD: c_int = 3;
-pub(in crate::driver) const EPOLLONESHOT: u32 = 1 << 30;
-pub(in crate::driver) const EPOLLET: u32 = 1 << 31;
+const EPOLL_CTL_ADD: c_int = 1;
+const EPOLL_CTL_DEL: c_int = 2;
+const EPOLL_CTL_MOD: c_int = 3;
+const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLLET: u32 = 1 << 31;

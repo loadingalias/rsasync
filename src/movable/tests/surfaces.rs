@@ -130,11 +130,6 @@ macro_rules! surfaces {
                 Stay
             }
 
-            /// The identity of `operation`, for the control of its driver.
-            fn operation_id<T>(operation: &crate::local::Operation<'_, T>) -> OperationId {
-                operation.id()
-            }
-
             /// Runs the future of `make` in the root of `block_on` of a runtime of `config`.
             fn run<F: Future>(config: Config, make: impl FnOnce() -> F) -> F::Output {
                 run_on(Runtime::builder().driver(config).build().unwrap(), make)
@@ -170,11 +165,6 @@ macro_rules! surfaces {
             /// the result drops: the operations that the task started there wait at their home.
             async fn away() -> super::super::Blocked {
                 super::super::leave().await
-            }
-
-            /// The identity of `operation`, which runs, for the control of its driver.
-            fn operation_id<T>(operation: &crate::movable::Operation<'_, T>) -> OperationId {
-                operation.id().unwrap()
             }
 
             /// A runtime of `config` with two movable workers.
@@ -313,7 +303,7 @@ surfaces! {
             let (mut listener, _stream, _peer) = connected().await;
             let address = listener.local_addr();
             let accept = listener.accept().unwrap();
-            let id = operation_id(&accept);
+            let id = accept.id().unwrap();
             control(|c| c.hold(id)).unwrap();
             let mut client = net::TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -336,7 +326,7 @@ surfaces! {
             let (mut listener, mut stream, mut peer) = connected().await;
             peer.write_all(b"unread").unwrap();
             let receive = stream.recv(recorded(&log, 64)).unwrap();
-            let id = operation_id(&receive);
+            let id = receive.id().unwrap();
             control(|c| c.hold(id)).unwrap();
             let received = deliver(id, None).await;
             drop(receive);
@@ -345,7 +335,7 @@ surfaces! {
 
             let address = listener.local_addr();
             let accept = listener.accept().unwrap();
-            let id = operation_id(&accept);
+            let id = accept.id().unwrap();
             control(|c| c.hold(id)).unwrap();
             let client = net::TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -718,13 +708,13 @@ surfaces! {
     }
 
     /// A caller that needs a part of the bytes, such as the rest of a record, gets no byte after them.
-    /// A poll that waits takes its buffer, and the bytes that come go to the next receive.
+    /// The bytes that come while a poll waits go to the next receive.
     fn a_polled_receive_takes_the_bytes_of_its_buffer_and_loses_none_to_another_receive(backend: Backend) {
         run(Config::new().backend(backend), || async {
             let (_listener, mut stream, mut peer) = connected().await;
             let mut spare = Some(buffer(4));
             let waits = poll_fn(|cx| Poll::Ready(stream.poll_recv(cx, &mut spare))).await;
-            assert!(waits.is_pending() && spare.is_none());
+            assert!(waits.is_pending());
             peer.write_all(b"headbody").unwrap();
             let (received, head) = poll_fn(|cx| stream.poll_recv(cx, &mut spare)).await.unwrap();
             assert_eq!((received.unwrap(), head.bytes()), (4, &b"head"[..]));
@@ -791,10 +781,10 @@ surfaces! {
                 streams.push((listener, stream, peer));
             }
             let (holders, waiting) = streams.split_at_mut(4);
+            let rest = budget.reserve(budget.available()).unwrap();
             for (_, stream, _) in holders {
                 held.push(stream.recv_selected().unwrap().await.unwrap().unwrap());
             }
-            let rest = budget.reserve(budget.available()).unwrap();
             let returned: [Box<dyn Send>; 2] = [Box::new(held.pop().unwrap()), Box::new(rest)];
             for ((_, stream, _), returned) in waiting.iter_mut().zip(returned) {
                 let mut receive = stream.recv_selected().unwrap();

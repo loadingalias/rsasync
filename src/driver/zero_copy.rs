@@ -761,7 +761,7 @@ impl Driver {
             let Some((resource, owned)) = self.resources.at(index) else {
                 continue;
             };
-            if owned.medium != Medium::Stream || owned.running == 0 || !owned.used() {
+            if !owned.medium.is_stream() || owned.running == 0 || !owned.used() {
                 continue;
             }
             if owned.directions.detach() {

@@ -58,6 +58,8 @@ See [TCP from a movable task](tcp.md#use-tcp-from-a-movable-task).
 | Spawn of a child | A job of your blocking service, as on io_uring |
 | [Signals](signals.md) | The same streams as on io_uring. The handler writes the wake descriptor that epoll watches |
 
+A local receive of a stream, a pipe, or one datagram is no operation. The poll of its future makes the call, the future
+keeps the buffer while it waits, and `Operation::id()` gives `None`.
 An ordinary nonblocking call releases its buffer on return. A zero-copy send that transfers data waits for a release notice.
 Cancellation ends a call that still waits for readiness with `ECANCELED`.
 A file job runs to completion and releases its buffer on return.

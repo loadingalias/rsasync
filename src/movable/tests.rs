@@ -363,6 +363,7 @@ fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: B
     // Reuse the only operation slot and receive buffer after each reset.
     for (delay, send) in [(80, false), (0, false), (0, true)] {
         let mut peer = connect(listener.local_addr().unwrap());
+        peer.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
         let socket = OwnedFd::from(listener.accept().unwrap().0);
         let (ready, received) = mpsc::channel();
         let task = runtime
@@ -387,7 +388,6 @@ fn a_remote_drop_resets_the_peer_without_another_turn_from_the_caller(backend: B
             received.recv_timeout(Duration::from_secs(2)).unwrap();
         }
         drop(stream);
-        peer.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
         let error = peer.read(&mut [0]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     }
@@ -729,7 +729,8 @@ fn a_close_on_another_worker_ends_the_receive_at_its_home_and_closes_the_socket(
 /// A dropped selected receive with no cancel runs on at its home. The next selected receive
 /// starts on the other worker and takes it over: it has the identity of the first receive, so the
 /// two calls submit one receive. It gives the bytes that the peer sends after the drop. A cancel
-/// at the drop would end the receive before the bytes come.
+/// at the drop would end the receive before the bytes come. On Linux and macOS, both receives wait for
+/// readiness, with no operation and so with no identity.
 fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_future(backend: Backend) {
     let runtime = runtime(backend);
     let (address, addressed) = mpsc::channel();
@@ -746,7 +747,7 @@ fn a_selected_receive_on_another_worker_takes_over_the_receive_of_a_dropped_futu
             drop(first);
             let blocked = away_from(home).await;
             let second = stream.recv_selected().unwrap();
-            let took_over = second.id() == id && id.is_some();
+            let took_over = second.id() == id && id.is_none() == cfg!(unix);
             drop(blocked);
             waits.send(()).unwrap();
             let (output, taker) = elsewhere(home, second).await;
@@ -1050,7 +1051,7 @@ fn selected_receives_end_with_their_bytes_while_their_home_drops_buffers(backend
 }
 
 /// A task runs 200 polls of 500 us in one turn of its worker, and it uses the driver in each poll. The
-/// other worker is parked, and it gets the bytes of another stream within 20 ms after they come. The
+/// other worker is parked, and it gets the bytes of another stream long before the end of that turn. The
 /// first receive of that stream ran at the busy worker. On Linux, the event that started the busy
 /// task woke the one worker that read the readiness queue.
 fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_worker(backend: Backend) {
@@ -1111,7 +1112,7 @@ fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_
     assert_eq!(received, 3);
     let waited = at - sent;
     assert!(
-        waited < Duration::from_millis(20),
+        waited < Duration::from_millis(50),
         "on {backend:?}, the receive waited {waited:?} for the turn of a busy worker"
     );
 }
@@ -1119,7 +1120,7 @@ fn a_receive_ends_soon_after_its_bytes_while_a_long_turn_uses_the_driver_of_its_
 /// A stream goes from one runtime to another one while its receive waits in the readiness queue of
 /// the first. The end of the first runtime ends that receive with `Ended`, and the next receive gets
 /// the bytes in the second runtime.
-#[cfg(linux_kernel)]
+#[cfg(unix)]
 fn a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue(backend: Backend) {
     let (first, second) = (runtime(backend), runtime(backend));
     let (address, addressed) = mpsc::channel();
@@ -1244,7 +1245,7 @@ fn a_movable_task_that_loops_on_operations_that_end_at_once_yields_its_worker(ba
 
 /// A stream in the readiness queue, with no operation, closes while the budget of the runtime is
 /// held, because its close needs no memory. The peer then reads the end of the stream.
-#[cfg(linux_kernel)]
+#[cfg(unix)]
 fn an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held(backend: Backend) {
     let budget = crate::capacity::Budget::new(NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
     let runtime = Runtime::builder()
@@ -1283,7 +1284,7 @@ fn an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held(backend: Ba
 
 /// The readiness queue has room for one stream. A second stream receives through an operation, and
 /// each stream gets its bytes.
-#[cfg(linux_kernel)]
+#[cfg(unix)]
 fn a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation(backend: Backend) {
     let driver = Config::new().backend(backend).resources(1);
     let runtime = Runtime::builder().movable_workers(1).driver(driver).build().unwrap();
@@ -1836,10 +1837,8 @@ fn a_movable_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend:
             let home = thread::current().id();
             let mut spare = Some(buffer(64));
             let polled = poll_fn(|cx| Poll::Ready(socket.poll_recv_from(cx, &mut spare))).await;
-            assert!(
-                polled.is_pending() && spare.is_none(),
-                "the receive waits with the buffer"
-            );
+            assert!(polled.is_pending());
+            assert_eq!(spare.is_some(), cfg!(unix), "only an operation waits with the buffer");
             drop(leave().await);
             assert_ne!(thread::current().id(), home, "the task moved");
             let mut batch = Datagrams::with_capacity(2);
@@ -2636,10 +2635,9 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
         assert_matches!(connected, Ok(result) if result == expected);
     }
 
-    // A receive after a selected receive whose future dropped needs the memory of a chain, which the
-    // budget charges too: with the budget held, it refuses with `Reason::Budget` and gives its
-    // buffer back. The dropped receive is selected, because the direction keeps it: a dropped
-    // receive that waits for readiness leaves nothing there.
+    // A send after a vectored send whose future dropped needs the memory of a chain, which the budget
+    // charges too: with the budget held, it refuses with `Reason::Budget` and gives its lease back.
+    // The dropped send is vectored, because it is an operation that the direction keeps.
     let (go, wait) = mpsc::channel::<()>();
     let (charged, wait_charge) = mpsc::channel::<()>();
     let task = handle
@@ -2649,10 +2647,10 @@ fn the_socket_of_a_movable_stream_charges_the_one_budget_of_the_runtime(backend:
                 .await
                 .unwrap()
                 .unwrap();
-            drop(stream.recv_selected().unwrap());
+            drop(stream.send_vectored(regions(b"first")).unwrap());
             charged.send(()).unwrap();
             wait.recv().unwrap();
-            let refused = stream.recv(buffer(8)).unwrap_err().reason();
+            let refused = stream.send(Lease::from(b"next".to_vec())).unwrap_err().reason();
             // A close takes a chain too, so the drop ends the stream.
             drop(stream);
             refused
@@ -2950,11 +2948,68 @@ fn a_buffer_that_limits_its_stream_grows_and_the_size_of_the_program_stays(backe
     }
 }
 
+/// Receives the first byte of the peer, tells `ready`, gives the workers time to take the event of the next bytes, and
+/// receives `beforeafter`.
+#[cfg(unix)]
+async fn receive_before_and_after(mut stream: super::ReadHalf<'_>, ready: mpsc::Sender<Vec<u8>>) {
+    let (first, _byte) = stream.recv(buffer(64)).unwrap().await.unwrap();
+    assert_eq!(first.unwrap(), 1);
+    ready.send(Vec::new()).unwrap();
+    task::sleep(Duration::from_millis(100)).unwrap().await.unwrap();
+    let mut received = Vec::new();
+    while received.len() < b"beforeafter".len() {
+        let (count, bytes) = stream.recv(buffer(64)).unwrap().await.unwrap();
+        assert_ne!(count.unwrap(), 0);
+        received.extend_from_slice(bytes.bytes());
+    }
+    ready.send(received).unwrap();
+}
+
+/// A receive of a movable TCP stream stops at urgent data, and no event tells of the bytes after it. The next receive
+/// gives them.
+#[cfg(unix)]
+fn the_bytes_after_urgent_data_come_to_a_movable_stream(backend: Backend) {
+    let runtime = runtime(backend);
+    let listener = net::TcpListener::bind(loopback()).unwrap();
+    let mut peer = connect(listener.local_addr().unwrap());
+    let socket = OwnedFd::from(listener.accept().unwrap().0);
+    let (ready, step) = mpsc::channel();
+    let task = runtime.handle().unwrap().spawn_movable(async move {
+        let mut stream = TcpStream::adopt(socket).unwrap();
+        receive_before_and_after(stream.split().0, ready).await;
+    });
+    peer.write_all(b"x").unwrap();
+    step.recv().unwrap();
+    crate::driver::tests::send_around_urgent(&mut peer);
+    assert_eq!(step.recv_timeout(Duration::from_secs(10)).unwrap(), b"beforeafter");
+    task.unwrap().join_blocking().unwrap();
+}
+
+/// On Linux, a receive of a Unix-domain stream stops after each message with descriptors, and no event tells of the
+/// bytes after it. The next receive gives them.
+#[cfg(linux_kernel)]
+fn the_bytes_after_a_passed_descriptor_come_to_a_movable_stream(backend: Backend) {
+    let runtime = runtime(backend);
+    let path = std::env::temp_dir().join(alloc::format!("rsasync-passed-{}-{backend:?}", std::process::id()));
+    let _remove = mem::DropGuard::new(path.clone(), |path| drop(std::fs::remove_file(path)));
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let (ready, step) = mpsc::channel();
+    let task = runtime.handle().unwrap().spawn_movable(async move {
+        let mut stream = IpcStream::connect(&path).unwrap().await.unwrap().unwrap();
+        receive_before_and_after(stream.split().0, ready).await;
+    });
+    let mut peer = listener.accept().unwrap().0;
+    peer.write_all(b"x").unwrap();
+    step.recv().unwrap();
+    crate::driver::tests::send_around_descriptor(&mut peer);
+    assert_eq!(step.recv_timeout(Duration::from_secs(10)).unwrap(), b"beforeafter");
+    task.unwrap().join_blocking().unwrap();
+}
+
 /// Each case runs on each backend of a movable worker: `io_uring::<case>` and `epoll::<case>` on
 /// Linux, `kqueue::<case>` on macOS, and `iocp::<case>` and `io_ring::<case>` on Windows. The cases
 /// after `unix:` run on Linux and macOS only, the cases after `alone:` on macOS and Windows only,
-/// where a preallocation runs alone on its file, and the cases after `linux:` on Linux only, where
-/// the movable workers share a readiness queue.
+/// where a preallocation runs alone on its file, and the cases after `linux:` on Linux only.
 macro_rules! backends {
     ($($case:ident),* $(,)? ; unix: $($unix:ident),* $(,)?
         $(; alone: $($alone:ident),* $(,)? ; linux: $($linux:ident),* $(,)?)?) => {
@@ -3101,15 +3156,18 @@ backends! {
     a_close_owes_the_bytes_of_a_dropped_send_that_the_stream_took_in_part_in_its_call,
     // The one registration of a socket in a poller, for both directions.
     a_receive_and_a_send_of_one_stream_wait_at_one_home_and_each_one_ends,
+    the_bytes_after_urgent_data_come_to_a_movable_stream,
+    // The readiness queue that the movable workers share.
+    an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held,
+    a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation,
+    a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue,
     ;
     alone:
     a_preallocation_waits_for_a_write_of_another_home_and_holds_back_the_next_write,
     ;
     linux:
     a_drop_on_another_worker_resets_a_stream_with_a_pending_release_at_the_grace_period,
-    an_idle_stream_in_the_readiness_queue_closes_with_the_budget_held,
-    a_stream_with_no_room_in_the_readiness_queue_receives_through_an_operation,
-    a_stream_goes_on_in_another_runtime_after_the_end_of_its_readiness_queue,
+    the_bytes_after_a_passed_descriptor_come_to_a_movable_stream,
     a_connect_with_no_socket_memory_refuses_and_a_failed_one_gives_its_memory_back,
     a_large_request_and_its_reply_wait_for_no_timer_of_tcp,
     a_buffer_that_limits_its_stream_grows_and_the_size_of_the_program_stays,

@@ -170,7 +170,7 @@ impl Watch {
     }
 
     /// Whether nobody holds the watch, so no worker ran when the last one left it.
-    #[cfg(any(linux_kernel, test))]
+    #[cfg(any(unix, test))]
     pub(super) fn is_free(&self) -> bool {
         // Ordering: `Relaxed`: a hint.
         self.holder.load(Ordering::Relaxed) == NOBODY

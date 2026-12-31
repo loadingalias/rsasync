@@ -82,7 +82,7 @@ impl RingOwner {
 
     /// Makes this owner worker `lane` of `pool`: a push to the list of the worker wakes the root
     /// future of this owner, each park of this owner counts the worker parked, and a parked worker
-    /// can harvest its driver while it does not use it. On Linux, its driver joins the readiness
+    /// can harvest its driver while it does not use it. On Linux and macOS, its driver joins the readiness
     /// queue of the pool.
     ///
     /// # Errors
@@ -90,7 +90,7 @@ impl RingOwner {
     /// The kernel refused the registration of the driver in the readiness queue.
     #[cfg(feature = "movable")]
     pub(crate) fn attach(&mut self, pool: &Arc<super::Pool>, lane: u32) -> io::Result<()> {
-        #[cfg(linux_kernel)]
+        #[cfg(unix)]
         if let (Some(queue), Some(driver)) = (pool.ready(), &mut self.local.engine.borrow_mut().driver) {
             driver.join(Arc::clone(queue), lane)?;
         }
@@ -136,7 +136,7 @@ impl RingOwner {
         let mut drive = Drive {
             #[cfg(feature = "movable")]
             worker: self.local.worker.get().map(|(pool, lane)| (&**pool, *lane)),
-            #[cfg(all(feature = "movable", linux_kernel))]
+            #[cfg(all(feature = "movable", unix))]
             events: driver::Events::new(),
             _pool: core::marker::PhantomData,
         };
@@ -198,7 +198,7 @@ impl RingOwner {
             &mut Drive {
                 #[cfg(feature = "movable")]
                 worker: None,
-                #[cfg(all(feature = "movable", linux_kernel))]
+                #[cfg(all(feature = "movable", unix))]
                 events: driver::Events::new(),
                 _pool: core::marker::PhantomData,
             },
@@ -338,7 +338,7 @@ struct Drive<'a> {
     #[cfg(feature = "movable")]
     worker: Option<(&'a super::Pool, u32)>,
     /// The events that this worker took from the readiness queue of its pool.
-    #[cfg(all(feature = "movable", linux_kernel))]
+    #[cfg(all(feature = "movable", unix))]
     events: driver::Events,
     /// The lifetime of the pool, which a build with no pool has too.
     _pool: core::marker::PhantomData<&'a ()>,
@@ -352,9 +352,9 @@ impl Park for Drive<'_> {
             return self.check(local);
         };
         self.harvest_given();
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(feature = "movable", unix))]
         self.look(driver)?;
-        driver.turn().map_err(Failure::Driver)?;
+        driver.turn_busy().map_err(Failure::Driver)?;
         self.end();
         Ok(())
     }
@@ -380,10 +380,10 @@ impl Park for Drive<'_> {
             pool.looks(lane);
         }
         self.harvest_given();
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(feature = "movable", unix))]
         let mut waited = false;
         let turned = driver.turn_around(|driver| {
-            #[cfg(all(feature = "movable", linux_kernel))]
+            #[cfg(all(feature = "movable", unix))]
             {
                 waited = true;
             }
@@ -401,7 +401,7 @@ impl Park for Drive<'_> {
         });
         turned.map_err(Failure::Driver)?;
         // A driver with more work does not wait, and its worker reads the readiness queue here.
-        #[cfg(all(feature = "movable", linux_kernel))]
+        #[cfg(all(feature = "movable", unix))]
         if !waited {
             self.look(driver)?;
         }
@@ -441,20 +441,22 @@ impl Drive<'_> {
         if !pool.park(lane) {
             return Ok(());
         }
-        #[cfg(linux_kernel)]
+        #[cfg(unix)]
         let waited = if driver.reads_queue()
             && let Some(limit) = pool.sit(lane, driver::Events::MOST)
         {
-            let waited = driver.lead(earliest(until, driver.drain_until()), &mut self.events, limit);
+            #[cfg(linux_kernel)]
+            let until = earliest(until, driver.drain_until());
+            let waited = driver.lead(until, &mut self.events, limit);
             pool.rise(lane, self.events.count(), limit);
             waited
         } else {
             wait(driver, until)
         };
-        #[cfg(not(linux_kernel))]
+        #[cfg(not(unix))]
         let waited = wait(driver, until);
         pool.unpark(lane);
-        #[cfg(linux_kernel)]
+        #[cfg(unix)]
         driver.publish(&mut self.events);
         pool.harvest(lane);
         waited
@@ -462,7 +464,7 @@ impl Drive<'_> {
 
     /// A worker with work reads the readiness queue of its pool with no wait, when no other worker
     /// holds the seat.
-    #[cfg(all(feature = "movable", linux_kernel))]
+    #[cfg(all(feature = "movable", unix))]
     #[inline(always)]
     fn look(&mut self, driver: &mut Driver) -> Result<(), Failure> {
         if let Some((pool, lane)) = self.worker

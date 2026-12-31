@@ -6,9 +6,11 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
+use std::time::Instant;
 
 #[cfg(target_os = "windows")]
 use super::iocp::{Port as Soft, Token};
@@ -20,6 +22,10 @@ use crate::memory::room;
 #[cfg(linux_kernel)]
 use crate::uring::Ring;
 use crate::uring::{BufferRing, Cqe, Group, Sqe, sys};
+
+/// How long an owner with ready work runs with no look for events. A look of a poller or a port is a call of the kernel,
+/// and a ring needs none.
+const LOOK: Duration = Duration::from_micros(10);
 
 /// The queues of the backend of a driver.
 #[derive(Debug)]
@@ -45,16 +51,19 @@ pub(super) struct Queues {
     waker: Option<Waker>,
     /// The last wait filled its array of events, so events can remain.
     pub(super) full: bool,
+    /// When the owner first ran with no look for events after the last look.
+    pub(super) ran: Option<Instant>,
 }
 
 impl Queues {
     /// Queues of `entries` entries, rounded up to a power of two as a ring does, with slots for
-    /// `completions` entries in flight and room for `jobs` file jobs.
+    /// `completions` entries in flight, room for `jobs` file jobs, and room for the completions of `events` events
+    /// that have no entry.
     ///
     /// # Errors
     ///
     /// `InvalidInput` for too many entries, or `OutOfMemory`.
-    pub(super) fn new(entries: u32, completions: u32, jobs: u32) -> io::Result<Self> {
+    pub(super) fn new(entries: u32, completions: u32, jobs: u32, events: usize) -> io::Result<Self> {
         let entries = entries.checked_next_power_of_two().ok_or(io::ErrorKind::InvalidInput)?;
         let completions = completions.max(entries);
         let mut free = room(completions as usize).map_err(out_of_memory)?;
@@ -63,11 +72,12 @@ impl Queues {
             pushed: VecDeque::from(room(entries as usize).map_err(out_of_memory)?),
             entries,
             free,
-            completions: VecDeque::from(room((completions + jobs) as usize).map_err(out_of_memory)?),
+            completions: VecDeque::from(room((completions + jobs) as usize + events).map_err(out_of_memory)?),
             group: None,
             jobs: room(jobs as usize).map_err(out_of_memory)?,
             waker: None,
             full: false,
+            ran: None,
         })
     }
 
@@ -83,6 +93,17 @@ impl Queues {
 
     pub(super) fn unsubmitted(&self) -> u32 {
         u32::try_from(self.pushed.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Whether an owner with ready work must look for events now.
+    pub(super) fn due(&mut self) -> bool {
+        // A replay has its own time, and it stands still while work is ready.
+        #[cfg(replay_io)]
+        if crate::replay::now().is_some() {
+            return true;
+        }
+        let now = Instant::now();
+        now.duration_since(*self.ran.get_or_insert(now)) >= LOOK
     }
 
     /// The number of ready completions.
@@ -301,6 +322,27 @@ impl Queue {
         }
     }
 
+    /// The buffers of the selecting receives of a poller. The kernel holds those of a ring.
+    #[cfg(all(local_io, unix))]
+    pub(super) const fn group(&mut self) -> Option<&mut Group> {
+        match self {
+            #[cfg(linux_kernel)]
+            Self::Ring(_) => None,
+            Self::Soft(soft) => soft.queues.group.as_mut(),
+        }
+    }
+
+    /// The readiness of the resource of `token` in a poller.
+    #[cfg(all(local_io, unix))]
+    #[inline]
+    pub(super) fn readiness(&mut self, token: Token) -> Option<&mut super::poller::Readiness> {
+        match self {
+            #[cfg(linux_kernel)]
+            Self::Ring(_) => None,
+            Self::Soft(soft) => Some(soft.readiness(token)),
+        }
+    }
+
     pub(crate) fn completions(&mut self) -> Completions<'_> {
         match self {
             #[cfg(linux_kernel)]
@@ -327,10 +369,11 @@ impl Queue {
     }
 
     /// The number of the descriptor of the backend, which is readable while it holds an event or a
-    /// completion of the kernel: the ring, or the epoll descriptor.
-    #[cfg(all(movable_io, linux_kernel))]
+    /// completion of the kernel: the ring, or the selector.
+    #[cfg(all(movable_io, unix))]
     pub(crate) fn number(&self) -> std::os::fd::RawFd {
         match self {
+            #[cfg(linux_kernel)]
             Self::Ring(ring) => ring.fd(),
             Self::Soft(poller) => std::os::fd::AsRawFd::as_raw_fd(&poller.fd()),
         }

@@ -1556,13 +1556,10 @@ fn a_shutdown_cancels_waiting_receives_and_returns_after_their_terminal_events()
     }
 }
 
-/// A receive whose stream and future a task forgets outlives the task. At the end of the grace
+/// A receive of the driver whose future a task forgets outlives the task. At the end of the grace
 /// period, the worker cancels it, and the shutdown returns only after its terminal event: its
 /// buffer then has its one release. Gives the time of the shutdown and its report.
-#[expect(
-    clippy::mem_forget,
-    reason = "the test forgets a future and its stream, as a caller can"
-)]
+#[expect(clippy::mem_forget, reason = "the test forgets a future, as a caller can")]
 fn shutdown_with_a_forgotten_receive(builder: Builder) -> (Duration, Shutdown) {
     let log = Log::default();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1573,13 +1570,12 @@ fn shutdown_with_a_forgotten_receive(builder: Builder) -> (Duration, Shutdown) {
     let buffer = recorded(&log, 64);
     let task = handle
         .spawn_on(WorkerId::new(0), move || async move {
-            let mut stream = crate::local::TcpStream::connect(address, driver::TcpOptions::default())
-                .unwrap()
-                .await
-                .unwrap()
-                .unwrap();
-            core::mem::forget(stream.recv(buffer).unwrap());
-            core::mem::forget(stream);
+            let stream = std::net::TcpStream::connect(address).unwrap();
+            let forgotten = crate::task::with_driver(buffer, |driver, buffer| {
+                let mut stream = driver.adopt_stream(stream.into()).unwrap();
+                core::mem::forget(driver.recv(&mut stream, buffer).unwrap());
+            });
+            forgotten.unwrap();
             submitted.send(()).unwrap();
         })
         .unwrap();

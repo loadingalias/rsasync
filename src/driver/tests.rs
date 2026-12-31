@@ -35,6 +35,8 @@ use core::net::IpAddr;
 
 use rssocket::udp::{Ecn, Received};
 
+#[cfg(all(movable_io, linux_kernel))]
+pub(crate) use super::ipc::tests::send_around_descriptor;
 #[cfg(all(unix, local_io))]
 pub(crate) use super::process::tests::{State as ChildState, state as child_state};
 // The console and the pipes of the movable tests, and the children of both worker types.
@@ -51,13 +53,15 @@ use super::{
 #[cfg(linux_kernel)]
 use super::{Call, Feature, Features, Files, KEPT_BUFFERS, Route, eventfd, probe, sys};
 #[cfg(unix)]
-use super::{Ended, PipeReader};
+use super::{Ended, PipeReader, ReadHalf};
 use crate::buffer::{Backing, Buffer as _, BufferMut as _, Lease, LocalPool, Release, WriteLoan};
 use crate::capacity::{Budget, Permit};
 #[cfg(linux_kernel)]
 use crate::memory::Space;
 #[cfg(linux_kernel)]
 use crate::uring::Ring;
+#[cfg(unix)]
+use crate::uring::Sqe;
 
 #[cfg(all(movable_io, linux_kernel))]
 pub(in crate::driver) mod lent;
@@ -1246,8 +1250,8 @@ fn incremental_streams_never_overwrite_a_live_view_and_wake_at_its_last_drop() {
     assert!(!facts.truncated);
     assert_eq!(whole.bytes(), &[3; 64]);
     sender.send_to(b"next", socket.local_addr()).unwrap();
-    let datagram = driver.recv_selected_from(&mut socket).unwrap();
-    drive_until_completed(&mut driver);
+    let mut datagram = driver.recv_selected_from(&mut socket).unwrap();
+    waits_for_a_buffer(&mut driver, &mut datagram);
     drop(whole);
     let (_, whole) = drive(&mut driver, datagram).unwrap().unwrap();
     assert_eq!(whole.bytes(), b"next");
@@ -1324,6 +1328,45 @@ pub(super) fn connected(driver: &mut Driver, address: &str) -> (TcpStream, std::
     let close = driver.close_listener(listener).expect("the test driver has room");
     drive(driver, close).expect("the driver runs");
     (stream, peer)
+}
+
+/// Sends `before`, one urgent byte, which no usual receive gives, and `after`.
+#[cfg(unix)]
+pub(crate) fn send_around_urgent(peer: &mut std::net::TcpStream) {
+    const MSG_OOB: u32 = 1;
+    let urgent = b"!";
+    let urgent = Sqe {
+        rw_flags: MSG_OOB,
+        ..Sqe::send(peer.as_raw_fd(), urgent.as_ptr(), 1)
+    };
+    peer.write_all(b"before").unwrap();
+    assert_eq!(super::poller::call(&urgent, None), Ok(1));
+    peer.write_all(b"after").unwrap();
+}
+
+/// Lets the driver take the event of the bytes that `stream` has, and then receives until it has `beforeafter`.
+#[cfg(unix)]
+pub(in crate::driver) fn receive_before_and_after(driver: &mut Driver, stream: &mut impl AsMut<ReadHalf>) {
+    let start = Instant::now();
+    while start.elapsed() < core::time::Duration::from_millis(20) {
+        driver.turn().unwrap();
+    }
+    let mut received = Vec::new();
+    while received.len() < b"beforeafter".len() {
+        let receive = driver.recv(stream, Backing::from(Vec::with_capacity(64))).unwrap();
+        received.extend_from_slice(drive(driver, receive).unwrap().1.bytes());
+    }
+    assert_eq!(received, b"beforeafter");
+}
+
+/// A receive of a TCP stream stops at urgent data, and no event tells of the bytes after it. So the next receive looks
+/// into the socket, and does not wait for an event.
+#[cfg(unix)]
+pub(in crate::driver) fn the_bytes_after_urgent_data_come_with_no_later_event(backend: Backend) {
+    let mut driver = suite::driver(Config::new(), backend);
+    let (mut stream, mut peer) = connected(&mut driver, "127.0.0.1:0");
+    send_around_urgent(&mut peer);
+    receive_before_and_after(&mut driver, &mut stream);
 }
 
 /// The bytes of a stream cross its multishot receive in order and with no gap. The receives
@@ -5114,20 +5157,22 @@ fn dropped_udp_receives_restore_the_batch_prefix_in_order() {
 }
 
 /// A QUIC task keeps a receive pending while it sends. The only slot must reach the
-/// application at its original address, even after exhaustion and a return on another thread.
+/// application at its original address, even after exhaustion and a return on another thread. The budget
+/// has no room, so it pays for no other buffer.
 #[cfg(movable_io)]
 #[test]
 fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
     use core::future::poll_fn;
 
     use crate::runtime::{ReceiveBuffers, Runtime};
-    use crate::task::with_driver;
 
     let slot = Layout::from_size_align(65536 + 192, 64).unwrap();
+    let budget = Budget::new(NonZeroU64::new(1 << 30).unwrap());
     let runtime = Runtime::builder()
         .movable_workers(1)
         .receive_buffers(ReceiveBuffers::new(NonZeroU32::MIN, slot))
         .driver(Config::new().datagram_receives(Shot::Multi))
+        .budget(budget.clone())
         .build()
         .unwrap();
     let options = UdpOptions {
@@ -5136,17 +5181,15 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
         ..UdpOptions::default()
     };
     let address = "127.0.0.1:0".parse().unwrap();
-    // Both task types run the same exchange. Only the local multishot form has an in-slot header.
+    // Both task types run the same exchange.
     macro_rules! exchange {
-        ($mode:ident, $prefix:expr) => {{
+        ($mode:ident) => {{
             let mut socket = crate::$mode::UdpSocket::bind(address, options).unwrap().await.unwrap().unwrap();
             let own = socket.local_addr();
-            let slot = with_driver((), |driver, ()| {
-                driver.resources.shelf.places[0].buffer.as_ref().unwrap().as_ptr().addr()
-            }).unwrap();
             let first = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
             assert!(first.is_pending());
-            let mut held = None;
+            let rest = budget.reserve(budget.available()).unwrap();
+            let (mut held, mut slot) = (None, None);
             for tag in [7, 9] {
                 let bytes = alloc::vec![tag; if cfg!(linux_kernel) { 48_000 } else { 1200 }];
                 let datagram = Datagram {
@@ -5161,7 +5204,8 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
                     thread::spawn(move || drop(last)).join().unwrap();
                 }
                 let (facts, buffer) = poll_fn(|cx| socket.poll_recv_selected_from(cx)).await.unwrap().unwrap();
-                assert_eq!(buffer.as_ptr().addr(), slot + $prefix, "the worker slot must reach the caller");
+                let at = buffer.as_ptr().addr();
+                assert_eq!(at, *slot.get_or_insert(at), "the worker slot must reach the caller");
                 assert_eq!(facts.source, own);
                 assert_eq!(facts.metadata.destination, Some(own.into()));
                 assert_eq!(facts.metadata.ecn, Some(Ecn::Ect0));
@@ -5170,22 +5214,25 @@ fn selected_udp_polls_return_the_worker_slot_and_the_datagram_facts() {
                 assert_eq!(buffer.bytes(), bytes);
                 held = Some(buffer);
             }
-            drop(held);
+            drop((held, rest));
             let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_selected_from(cx))).await;
             assert!(pending.is_pending());
             let mut spare = Some(Backing::from(Vec::with_capacity(16)));
             let pending = poll_fn(|cx| Poll::Ready(socket.poll_recv_from(cx, &mut spare))).await;
-            assert!(pending.is_pending() && spare.is_none(), "a different receive must take the caller's buffer");
+            assert!(pending.is_pending());
+            let last = Datagram::new(Lease::from(b"last".to_vec()), own);
+            socket.send_to(last).unwrap().await.unwrap().0.unwrap();
+            let (facts, buffer) = poll_fn(|cx| socket.poll_recv_from(cx, &mut spare)).await.unwrap();
+            assert_eq!((facts.unwrap().len, buffer.bytes()), (4, &b"last"[..]));
+            assert_eq!(buffer.capacity(), 16, "a different receive must take the caller's buffer");
             socket.close().unwrap().await.unwrap();
         }};
     }
-    runtime
-        .block_on(async { exchange!(local, if cfg!(linux_kernel) { 192 } else { 0 }) })
-        .unwrap();
+    runtime.block_on(async { exchange!(local) }).unwrap();
     let task = runtime
         .handle()
         .unwrap()
-        .spawn_movable(async move { exchange!(movable, 0) })
+        .spawn_movable(async move { exchange!(movable) })
         .unwrap();
     assert!(matches!(task.join_blocking(), Ok(())));
 }

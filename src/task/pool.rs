@@ -94,7 +94,7 @@
 //!
 //! # The readiness queue
 //!
-//! On Linux, the workers share one queue with the readiness events of the movable sockets
+//! On Linux and macOS, the workers share one queue with the readiness events of the movable sockets
 //! (`driver::ReadyQueue`). Only the worker that holds the seat reads it (`Pool::sit`). A worker
 //! with work asks for the seat at each drive and looks with no wait. A worker that parks waits in the
 //! queue when it gets the seat, and else in its own driver. The holder leaves the seat before it wakes
@@ -998,7 +998,7 @@ pub(crate) struct Pool {
     cancelled: AtomicU32,
     budget: Budget,
     /// The readiness queue of the movable sockets, and the workers that no longer read it.
-    #[cfg(all(movable_io, linux_kernel))]
+    #[cfg(all(movable_io, unix))]
     ready: Option<(Arc<crate::driver::ReadyQueue>, AtomicU32)>,
     _charge: Permit,
 }
@@ -1108,21 +1108,21 @@ impl Pool {
             failed: AtomicU32::new(0),
             cancelled: AtomicU32::new(0),
             budget: budget.clone(),
-            #[cfg(all(movable_io, linux_kernel))]
+            #[cfg(all(movable_io, unix))]
             ready: None,
             _charge: charge,
         })
     }
 
     /// Gives the pool the readiness queue of its movable sockets, before its workers start.
-    #[cfg(all(movable_io, linux_kernel))]
+    #[cfg(all(movable_io, unix))]
     pub(crate) fn with_ready(mut self, queue: crate::driver::ReadyQueue) -> Result<Self, AllocError> {
         self.ready = Some((try_arc(queue)?, AtomicU32::new(0)));
         Ok(self)
     }
 
     /// The readiness queue of the pool.
-    #[cfg(all(movable_io, linux_kernel))]
+    #[cfg(all(movable_io, unix))]
     pub(super) fn ready(&self) -> Option<&Arc<crate::driver::ReadyQueue>> {
         self.ready.as_ref().map(|(queue, _)| queue)
     }
@@ -1133,7 +1133,7 @@ impl Pool {
     /// parked in the meantime. Gives `None` when another worker holds the seat. A worker that leaves the seat runs, and
     /// it asks for the seat again before it waits in its own ring. So when each worker waits, one of them holds the
     /// seat.
-    #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+    #[cfg(any(all(movable_io, unix), all(test, loom)))]
     pub(crate) fn sit(&self, lane: u32, most: u32) -> Option<u32> {
         let seat = &self.shared.seat;
         // Ordering: `Relaxed`: the order of the word alone gives the seat to one worker. `Acquire`
@@ -1156,7 +1156,7 @@ impl Pool {
 
     /// Worker `lane`, the holder of the seat, leaves it after a look that took `count` events, with the limit of
     /// [`Pool::sit`]. After a full look, more events can wait, so it wakes a parked worker for them.
-    #[cfg(any(all(movable_io, linux_kernel), all(test, loom)))]
+    #[cfg(any(all(movable_io, unix), all(test, loom)))]
     pub(crate) fn rise(&self, lane: u32, count: u32, limit: u32) {
         let shared = &*self.shared;
         // Ordering: `Relaxed`: only this worker reads it.
@@ -1370,7 +1370,7 @@ impl Pool {
         let mine = &shared.lanes[lane as usize];
         LANE.with(|cell| cell.set((ptr::null(), 0)));
         mine.owner.detach();
-        #[cfg(all(movable_io, linux_kernel))]
+        #[cfg(all(movable_io, unix))]
         if let Some((queue, left)) = &self.ready
             // Ordering: `Relaxed`: the count only finds the last worker.
             && left.fetch_add(1, Ordering::Relaxed) + 1 == self.lanes()

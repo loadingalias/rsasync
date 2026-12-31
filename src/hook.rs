@@ -254,5 +254,7 @@ pub(crate) fn end(task: TaskId, end: Ended) {
     emit(Event::End { task, end });
 }
 
+// Two attributes, so that Clippy sees the test module (`allow-unwrap-in-tests`).
+#[cfg(movable_io)]
 #[cfg(test)]
 mod tests;

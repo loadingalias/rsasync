@@ -92,7 +92,7 @@ use crate::buffer::{LocalPool, PoolError};
 use crate::capacity::{Budget, Exhausted};
 use crate::channel;
 use crate::clock::{self, NativeClock, Until};
-#[cfg(all(feature = "movable", linux_kernel))]
+#[cfg(all(feature = "movable", unix))]
 use crate::driver::ReadyQueue;
 use crate::driver::plan::Tickets;
 use crate::driver::{self, Config, WakeHandle};
@@ -616,7 +616,7 @@ impl Builder {
                 let slots = self.task_slots.saturating_mul(movable);
                 let pool = Pool::new(&budget, slots, &domains).map_err(|error| fail(Cause::Pool(error)))?;
                 // The queue watches sockets of the kernel, and a replay has none.
-                #[cfg(linux_kernel)]
+                #[cfg(unix)]
                 let pool = if sync::replaying() {
                     pool
                 } else {

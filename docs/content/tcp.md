@@ -604,23 +604,24 @@ take the buffers of one multishot receive by default: see
 [Driver-only use](driver-only.md#one-multishot-receive-for-each-stream).
 
 The future of `recv_selected()` is a `rsasync::local::Receive`, with `cancel()` and the output
-`io::Result<Backing>`. With the multishot receive, a `Receive` is no operation of the driver, so it
-holds no operation slot. Its poll takes the next buffer that the multishot receive of the stream
-filled. When no buffer waits, the driver keeps the waker of the poll with the stream:
+`io::Result<Backing>`. With the multishot receive, and on epoll and kqueue, a `Receive` is no operation of the
+driver, so it holds no operation slot. Its poll takes the bytes that came. When none wait, the driver keeps the waker
+of the poll with the stream:
 
-- A drop of the future loses no byte. The next `recv_selected()` takes each buffer that no receive
-  took: also the buffer that woke the future before the drop, for example when a timer wins a race
+- A drop of the future loses no byte. The next `recv_selected()` takes the bytes that no receive
+  took: also those that woke the future before the drop, for example when a timer wins a race
   with the receive.
 - `cancel()` ends the wait. The future then gives a buffer or the end of the stream that came
   before the cancel, or the error `ECANCELED` (`io::Error::raw_os_error`).
-- With `Shot::Single`, or after an earlier receive of the stream that still runs or left a
+- With `Shot::Single` on io_uring, on IOCP, or after an earlier receive of the stream that still runs or left a
   result, the `Receive` is an operation of `Driver::recv_selected`, with the rules of
   [Dropped, forgotten, and cancelled operations](#dropped-forgotten-and-cancelled-operations).
 
 The future of `send(lease)` and of `send_all(lease)` is a `rsasync::local::Transmit`, with `cancel()` and the output
 `(io::Result<usize>, Lease)`. On io_uring, a `Transmit` is no operation of the driver, so it holds
 no operation slot: the driver keeps the lease with the stream until the kernel ends the send, and
-that completion wakes the future. The rules of a send stay the same:
+that completion wakes the future. On epoll and kqueue, the call sends at once, and only bytes that wait for room in
+the socket need an operation. The rules of a send stay the same:
 
 - A drop of the future does not cancel the send, which runs on. The next send of the stream
   starts after it ends. If the dropped send sent only part of its bytes, the write direction fails,
@@ -629,7 +630,7 @@ that completion wakes the future. The rules of a send stay the same:
   bytes that went, or the error `ECANCELED`, and the stream can send again. On IOCP the kernel
   ends a send that runs, and the future gives its count then
   ([IOCP backend](iocp.md#differences-from-linux)).
-- On epoll, after a failed write direction, or while a dropped send still runs, the `Transmit` is
+- On IOCP, after a failed write direction, or while a dropped send still runs, the `Transmit` is
   an operation of `Driver::send`.
 
 ```rust
@@ -753,13 +754,13 @@ These rules apply:
 - On a local stream, poll in a task of the owner of the stream. A poll with no driver on its
   thread, or in a turn of the driver, refuses with `Reason::NoDriver` or `Reason::Resource`, and
   it ends a receive that waits.
-- On a movable stream, the home of the receive is the driver of the worker whose poll started it.
-  A poll on any worker takes its result.
+- On a movable stream, a poll on any worker takes the result.
 - A receive that waits holds no buffer, as each `recv_selected()` does.
 
 `stream.poll_recv(cx, &mut buffer)` is the same form of `recv(backing)`, for a protocol that needs an
-exact count of bytes, such as the rest of a record. The poll that starts the receive takes the
-buffer out of `buffer`. `Ready` gives the count and the buffer.
+exact count of bytes, such as the rest of a record. The receive takes the buffer out of `buffer` at its first poll
+or when its bytes come, by the backend. So leave `buffer` as it is between two polls. `Ready` gives the count and the
+buffer.
 
 ## Give a connection to another worker
 
@@ -815,7 +816,7 @@ only its operations have a home:
 - The next operation goes to the driver of that worker, with no message to another thread.
 - A cancel, a drop, or a close sends a request to the home of each operation that runs. Only that
   home cancels the operation in its ring.
-- On Linux, `recv(backing)` and the `recv(backing)` of a `ReadHalf` on a movable worker start no
+- On Linux and macOS, each form of a receive on a movable worker, also of a `ReadHalf`, starts no
   operation when no earlier operation of the read direction runs or left a result. The first such
   receive adds the stream to the [readiness queue](scheduling.md#the-turn-of-a-movable-worker) that
   the movable workers share. The queue has room for `Config::resources` sockets for each movable
@@ -909,8 +910,8 @@ fn main() -> Result<(), Error> {
 
 The rules of this page apply, with these differences from the local types:
 
-- If you drop a `recv_selected` future without calling `cancel()`, the receive continues at its home.
-  The next `recv_selected` on any worker takes it over without a new submission.
+- If you drop the future of a `recv_selected` that is an operation without calling `cancel()`, the receive
+  continues at its home. The next `recv_selected` on any worker takes it over without a new submission.
   `Operation::id` gives the same identity. The stream also keeps the receive between calls to
   `poll_recv_selected(cx)`. A plain `recv` or a close cancels it.
 - Dropping the stream on another thread wakes the home to cancel a pending receive.

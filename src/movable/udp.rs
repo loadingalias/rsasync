@@ -13,7 +13,7 @@ use core::net::SocketAddr;
 use core::task::{Context, Poll};
 use std::io;
 
-use super::{Operation, Receive, close, poll_kept, receive, submit_any};
+use super::{Calls, Operation, close, poll_kept, poll_receive, poll_selected, receive, submit_any};
 use crate::buffer::Backing;
 use crate::driver::{self, Closed, Datagram, Datagrams, Direction, Kind, PlainFd, Reason, Refused, UdpOptions};
 use crate::udp::Received;
@@ -122,10 +122,9 @@ impl UdpSocket {
     /// [`local::UdpSocket::poll_recv_from`](crate::local::UdpSocket::poll_recv_from) does, with no
     /// future: the socket keeps the receive and its waiter between two polls.
     ///
-    /// The home of the receive is the driver of the worker whose poll started it. A poll on any
-    /// worker takes its result, and the waker of the latest poll wakes when the receive has one.
-    /// [`UdpSocket::recv_from`] ends a receive that waits, and its datagram goes to the next
-    /// receive.
+    /// A poll on any worker takes the result of the receive, and the waker of the latest poll wakes
+    /// when it has one. [`UdpSocket::recv_from`] ends a receive that waits, and its datagram goes to
+    /// the next receive.
     ///
     /// # Errors
     ///
@@ -135,30 +134,18 @@ impl UdpSocket {
         cx: &mut Context<'_>,
         buffer: &mut Option<Backing>,
     ) -> Poll<Result<driver::ReceivedFrom, Refused<()>>> {
-        let socket = &self.socket;
-        poll_kept(&mut self.read, Kind::RecvFrom, cx, driver::received_datagram, |read| {
-            let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
-            submit_any(taken, |driver, taken| read.recv_from(driver, socket, taken))
-                .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
-        })
+        poll_receive(&self.socket, &mut self.read, cx, buffer, &DATAGRAM)
     }
 
-    /// Polls a receive into a buffer of the starting worker, as
+    /// Polls a receive into a buffer of the worker, as
     /// [`local::UdpSocket::poll_recv_selected_from`](crate::local::UdpSocket::poll_recv_selected_from) does.
-    /// The task can move between polls. The operation and its buffer stay at their home.
+    /// The task can move between polls.
     ///
     /// # Errors
     ///
     /// A refusal when the worker has no receive buffers or no room for the operation.
     pub fn poll_recv_selected_from(&mut self, cx: &mut Context<'_>) -> Poll<Result<driver::SelectedFrom, Refused<()>>> {
-        let socket = &self.socket;
-        poll_kept(
-            &mut self.read,
-            Kind::RecvSelectedFrom,
-            cx,
-            driver::selected_datagram,
-            |read| submit_any((), |driver, ()| read.recv_selected_from(driver, socket)),
-        )
+        poll_selected(&self.socket, &mut self.read, cx, &SELECTED)
     }
 
     /// Polls a send of the datagrams of `datagrams` in one operation, as
@@ -254,11 +241,15 @@ impl WriteHalf<'_> {
 }
 
 /// The receive of one datagram.
-const DATAGRAM: Receive<(io::Result<Received>, Backing)> = Receive {
+const DATAGRAM: Calls<driver::ReceivedFrom> = Calls {
     start: Direction::recv_from,
-    output: driver::received_datagram,
-    #[cfg(linux_kernel)]
-    now: driver::recv_from_now,
+    receives: driver::DATAGRAM,
+};
+
+/// The receive of one datagram into a buffer of the worker.
+const SELECTED: Calls<driver::SelectedFrom, ()> = Calls {
+    start: Direction::recv_selected_from,
+    receives: driver::SELECTED_DATAGRAM,
 };
 
 /// Starts a send of `datagram` on `socket` in its direction `write`.

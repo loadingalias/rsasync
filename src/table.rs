@@ -325,7 +325,7 @@ impl<T> Table<T> {
     }
 
     /// The slot that the next [`begin`](Self::begin) takes, or `None` when no slot is free.
-    #[cfg(movable_io)]
+    #[cfg(any(movable_io, all(local_io, unix)))]
     pub(crate) const fn next(&self) -> Option<u32> {
         if self.is_full() {
             None

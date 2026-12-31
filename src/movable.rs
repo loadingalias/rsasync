@@ -30,14 +30,14 @@
 //!   they ended.
 //!
 //! The types run on io_uring and epoll on Linux, on kqueue on macOS, and on IOCP and IoRing on
-//! Windows. On Linux, a receive of a stream or of one datagram on a movable worker is no operation,
-//! and it has no home: it waits in the readiness queue that the workers share, and the worker that
-//! polls its task calls the socket. On Linux and macOS, a send that the socket takes with no wait ends
-//! in its call. An operation that waits on epoll or kqueue waits at its home, in a one-shot
-//! registration of the socket in the poller of that worker, and the home runs its call when the
-//! socket is ready. On Windows, the socket joins the port of the worker of its first operation, and
-//! each operation there completes on that port. An operation on another worker ends at an event of
-//! its home, which a wait completion packet gives to the port of that worker.
+//! Windows. On Linux and macOS, a receive of a stream or of one datagram on a movable worker is no
+//! operation, and it has no home: it waits in the readiness queue that the workers share, and the
+//! worker that polls its task calls the socket. A send that the socket takes with no wait ends in its
+//! call. An operation that waits on epoll or kqueue waits at its home, in a one-shot registration of
+//! the socket in the poller of that worker, and the home runs its call when the socket is ready. On
+//! Windows, the socket joins the port of the worker of its first operation, and each operation there
+//! completes on that port. An operation on another worker ends at an event of its home, which a wait
+//! completion packet gives to the port of that worker.
 //!
 //! ```no_run
 //! use rsasync::buffer::{Backing, Buffer as _, Lease};
@@ -91,14 +91,16 @@ use std::os::windows::io::OwnedSocket as OwnedFd;
 use std::path::Path;
 use std::process::Command;
 
-#[cfg(linux_kernel)]
+#[cfg(unix)]
 use crate::buffer::WriteLoan;
 use crate::buffer::{Backing, Lease};
 #[cfg(unix)]
+use crate::completion::Gone;
+#[cfg(unix)]
 use crate::driver::Signal;
 use crate::driver::{
-    self, Accepted, CloseParts, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Reason, Refused, Regions,
-    SendLimits, TcpOptions,
+    self, Accepted, CloseParts, Closed, Direction, Ended, Held, PlainFd, QueueHandle, Reason, Receives, Refused,
+    Regions, SendLimits, TcpOptions,
 };
 use crate::driver::{ChildOptions, MovableChild, Peer, PipeEnd, Room, SignalChildError, Stale, Wait};
 use crate::driver::{Kind, Single, Want};
@@ -242,10 +244,10 @@ impl TcpStream {
 
     /// Receives into the capacity of `buffer` after its initialized bytes, as
     /// [`local::TcpStream::recv`](crate::local::TcpStream::recv) does. A drop of the future asks
-    /// for a cancel. On Linux, a receive on a movable worker whose direction holds no other operation
-    /// waits for the readiness of the stream, and the worker that polls it calls the socket, with no
-    /// operation: the kernel never holds its buffer, and a drop of its future loses no byte. The
-    /// stream keeps its place in the readiness queue of that runtime. When that runtime ends, a
+    /// for a cancel. On Linux and macOS, a receive on a movable worker whose direction holds no other
+    /// operation waits for the readiness of the stream, and the worker that polls it calls the socket,
+    /// with no operation: the kernel never holds its buffer, and a drop of its future loses no byte.
+    /// The stream keeps its place in the readiness queue of that runtime. When that runtime ends, a
     /// receive that waits gives [`Ended`], and the next one is an operation at its driver.
     ///
     /// # Errors
@@ -260,10 +262,11 @@ impl TcpStream {
     /// Receives into a buffer that the kernel selects from the provided buffers of the driver of
     /// this thread when the bytes come, as
     /// [`local::TcpStream::recv_selected`](crate::local::TcpStream::recv_selected) does: a receive
-    /// that waits holds no buffer. A drop of the future with no [`Operation::cancel`] does not
-    /// cancel the receive: it runs on at its home, and the next `recv_selected` of the stream, on
-    /// any worker, takes it over with no submission and gives its bytes. A plain receive or the
-    /// close cancels it.
+    /// that waits holds no buffer. On Linux and macOS, it waits with no operation, as
+    /// [`TcpStream::recv`] does, and the worker that polls it gives the buffer. A receive that is an
+    /// operation runs on after a drop of the future with no [`Operation::cancel`]: the next
+    /// `recv_selected` of the stream, on any worker, takes it over with no submission and gives its
+    /// bytes. A plain receive or the close cancels it.
     ///
     /// # Errors
     ///
@@ -280,22 +283,17 @@ impl TcpStream {
     /// call. One task waits for bytes, and the others send with [`TcpStream::admit`] while it
     /// waits.
     ///
-    /// The home of the receive is the driver of the worker whose poll started it. A poll on any
-    /// worker takes its result, and the waker of the latest poll wakes when the receive has one.
-    /// `Ready` ends the receive, and the next poll starts a new one. [`TcpStream::recv_selected`]
-    /// takes over a receive that waits, and [`TcpStream::recv`] cancels it, so no byte is lost.
+    /// A poll on any worker takes the result of the receive, and the waker of the latest poll wakes
+    /// when it has one. `Ready` ends the receive, and the next poll starts a new one.
+    /// [`TcpStream::recv_selected`] takes over a receive that waits, and [`TcpStream::recv`] ends it,
+    /// so no byte is lost.
     ///
     /// # Errors
     ///
     /// A refusal as for [`TcpStream::recv_selected`], at each poll that starts the receive.
-    /// `Reason::Resource` says that the driver of the receive ended before it gave its result.
+    /// `Reason::Resource` says that the runtime of the receive ended before it gave its result.
     pub fn poll_recv_selected(&mut self, cx: &mut Context<'_>) -> Poll<Result<io::Result<Backing>, Refused<()>>> {
-        // The drop of the future with no cancel leaves the receive, and its waiter, with the
-        // direction, and the next poll takes it over.
-        let mut receive = recv_selected(&self.socket, &mut self.read)?;
-        Pin::new(&mut receive)
-            .poll(cx)
-            .map_err(|Ended| Refused::new(Reason::Resource, ()))
+        poll_selected(&self.socket, &mut self.read, cx, &SELECTED)
     }
 
     /// Polls a receive into the capacity of `buffer`, as
@@ -311,12 +309,7 @@ impl TcpStream {
         cx: &mut Context<'_>,
         buffer: &mut Option<Backing>,
     ) -> Poll<Result<driver::ReceivedBytes, Refused<()>>> {
-        let socket = &self.socket;
-        poll_kept(&mut self.read, Kind::Recv, cx, driver::received, |read| {
-            let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
-            submit_any(taken, |driver, taken| read.recv(driver, socket, taken))
-                .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
-        })
+        poll_receive(&self.socket, &mut self.read, cx, buffer, &STREAM)
     }
 
     /// Sends the bytes of `lease`, as [`local::TcpStream::send`](crate::local::TcpStream::send)
@@ -836,7 +829,7 @@ impl PipeReader {
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
         let Self { pipe, read } = self;
         submit_any(buffer, |driver, buffer| read.recv(driver, pipe, buffer))?;
-        Ok(Operation::borrowed(read, driver::received))
+        Ok(Operation::borrowed(read, driver::PIPE.output))
     }
 
     /// Closes the reader: the close cancels the receive that runs, waits until it ends, releases
@@ -1300,16 +1293,86 @@ impl WriteHalf<'_> {
     }
 }
 
-/// Starts a receive into a selected buffer on `socket` in its direction `read`.
+/// Starts a receive into a buffer of the worker on `socket` in its direction `read`: an operation, or a receive
+/// that waits for readiness.
 fn recv_selected<'a>(
-    socket: &PlainFd,
+    socket: &'a PlainFd,
     read: &'a mut Direction,
 ) -> Result<Operation<'a, io::Result<Backing>>, Refused<()>> {
     // A receive that the direction kept needs no driver.
-    if !read.resume_kept(Kind::Selected) {
-        submit_any((), |driver, ()| read.recv_selected(driver, socket))?;
+    if read.resume_kept(Kind::Selected) {
+        return Ok(Operation::borrowed(read, SELECTED.receives.output));
     }
-    Ok(Operation::borrowed(read, driver::received_selected))
+    #[cfg(unix)]
+    let mut waits = false;
+    submit_any((), |driver, ()| {
+        #[cfg(unix)]
+        if driver.provides() && read.waits_ready(driver, socket) {
+            waits = true;
+            return Ok(());
+        }
+        (SELECTED.start)(read, driver, socket, ())
+    })?;
+    #[cfg(unix)]
+    if waits {
+        let ready = Ready {
+            socket,
+            loan: None,
+            receives: &SELECTED.receives,
+            start: Some(SELECTED.start),
+        };
+        return Ok(Operation::ready(read, ready, SELECTED.receives.output));
+    }
+    Ok(Operation::borrowed(read, SELECTED.receives.output))
+}
+
+/// Polls a receive into the buffer of the caller for a poll form, which leaves no future: one that waits for
+/// readiness, which leaves `buffer` to the caller, or the operation that `read` keeps.
+fn poll_receive<T>(
+    socket: &PlainFd,
+    read: &mut Direction,
+    cx: &mut Context<'_>,
+    buffer: &mut Option<Backing>,
+    calls: &Calls<T>,
+) -> Poll<Result<T, Refused<()>>> {
+    #[cfg(unix)]
+    if buffer.is_some() && read.polls_ready(socket) {
+        let call = || {
+            let mut loan = buffer.take().map(WriteLoan::new);
+            let received = socket.receive_now(&mut loan, &calls.receives);
+            *buffer = loan.map(WriteLoan::into_inner);
+            received
+        };
+        let received = ready!(crate::coop::poll(cx, |cx| poll_ready(socket, cx, call)));
+        return Poll::Ready(received.map_err(|_gone| Refused::new(Reason::Resource, ())));
+    }
+    poll_kept(read, calls.receives.kind, cx, calls.receives.output, |read| {
+        let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
+        submit_any(taken, |driver, taken| (calls.start)(read, driver, socket, taken))
+            .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
+    })
+}
+
+/// [`poll_receive`] into a buffer of the worker. When the worker has no free one at the data, an operation waits for
+/// it.
+fn poll_selected<T>(
+    socket: &PlainFd,
+    read: &mut Direction,
+    cx: &mut Context<'_>,
+    calls: &Calls<T, ()>,
+) -> Poll<Result<T, Refused<()>>> {
+    #[cfg(unix)]
+    if read.polls_ready(socket) {
+        let call = || select(socket, &calls.receives);
+        match ready!(crate::coop::poll(cx, |cx| poll_ready(socket, cx, call))) {
+            Ok(Some(received)) => return Poll::Ready(Ok(received)),
+            Ok(None) => {}
+            Err(_gone) => return Poll::Ready(Refused::err(Reason::Resource, ())),
+        }
+    }
+    poll_kept(read, calls.receives.kind, cx, calls.receives.output, |read| {
+        submit_any((), |driver, ()| (calls.start)(read, driver, socket, ()))
+    })
 }
 
 /// Polls the operation that `direction` keeps for a poll form, after `start` starts it when the
@@ -1333,24 +1396,25 @@ fn poll_kept<T>(
     polled.map_err(|Ended| Refused::new(Reason::Resource, ()))
 }
 
-/// The start of the operation of a receive.
-type Start = fn(&mut Direction, &mut driver::Driver, &PlainFd, Backing) -> Result<(), Refused<Backing>>;
+/// The start of the operation of a receive into `B`: the buffer of the caller, or `()` for a buffer of the worker.
+type Start<B> = fn(&mut Direction, &mut driver::Driver, &PlainFd, B) -> Result<(), Refused<B>>;
 
-/// The calls of a receive that gives `T`: the start of its operation, the output of that operation,
-/// and on Linux the call of the socket of a receive that waits for readiness.
-struct Receive<T> {
-    start: Start,
-    output: fn(i32, &mut Held) -> Option<T>,
-    #[cfg(linux_kernel)]
-    now: fn(&PlainFd, &mut Option<WriteLoan<Backing>>) -> Option<T>,
+/// A receive into `B` that gives `T`: the start of its operation, and its kind.
+struct Calls<T, B = Backing> {
+    start: Start<B>,
+    receives: Receives<T>,
 }
 
 /// The receive of a stream.
-const STREAM: Receive<(io::Result<usize>, Backing)> = Receive {
+const STREAM: Calls<driver::ReceivedBytes> = Calls {
     start: Direction::recv,
-    output: driver::received,
-    #[cfg(linux_kernel)]
-    now: driver::recv_now,
+    receives: driver::STREAM,
+};
+
+/// The receive of a stream into a buffer of the worker.
+const SELECTED: Calls<io::Result<Backing>, ()> = Calls {
+    start: Direction::recv_selected,
+    receives: driver::SELECTED,
 };
 
 /// Starts a receive into `buffer` on `socket` in its direction `read`: an operation, or a receive
@@ -1360,29 +1424,29 @@ fn receive<'a, T>(
     socket: &'a PlainFd,
     read: &'a mut Direction,
     buffer: Backing,
-    calls: &Receive<T>,
+    calls: &'a Calls<T>,
 ) -> Result<Operation<'a, T>, Refused<Backing>> {
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     let mut loan = None;
     submit_any(buffer, |driver, buffer| {
-        #[cfg(linux_kernel)]
+        #[cfg(unix)]
         if read.waits_ready(driver, socket) {
             loan = Some(WriteLoan::new(buffer));
             return Ok(());
         }
         (calls.start)(read, driver, socket, buffer)
     })?;
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     if loan.is_some() {
-        let place = Place::Ready {
-            direction: read,
+        let ready = Ready {
             socket,
             loan,
-            now: calls.now,
+            receives: &calls.receives,
+            start: None,
         };
-        return Ok(Operation::new(place, calls.output));
+        return Ok(Operation::ready(read, ready, calls.receives.output));
     }
-    Ok(Operation::borrowed(read, calls.output))
+    Ok(Operation::borrowed(read, calls.receives.output))
 }
 
 /// Starts a send of `lease` on `socket` in its direction `write`, whose send queue is `queue`: one send
@@ -1503,18 +1567,61 @@ fn accepted(queue: Option<&QueueHandle>) -> io::Result<Accepted> {
 enum Place<'a, T> {
     /// The operation ended in its call. Only its output remains.
     Now(Option<T>),
-    Borrowed(&'a mut Direction),
+    /// The direction with the operation, or with none for a receive that waits for readiness: it keeps the direction,
+    /// so no other operation starts there.
+    Borrowed {
+        direction: &'a mut Direction,
+        #[cfg(unix)]
+        ready: Option<Ready<'a, T>>,
+    },
     Owned(Direction),
     Single(Single),
-    /// A receive that waits for readiness, with no operation: it calls the socket on the thread
-    /// that polls it. It keeps its direction, so no other operation starts there.
-    #[cfg(linux_kernel)]
-    Ready {
-        direction: &'a mut Direction,
-        socket: &'a PlainFd,
-        loan: Option<WriteLoan<Backing>>,
-        now: fn(&PlainFd, &mut Option<WriteLoan<Backing>>) -> Option<T>,
-    },
+}
+
+/// A receive that waits for readiness, with no operation: it calls the socket on the thread that polls it.
+#[cfg(unix)]
+struct Ready<'a, T> {
+    socket: &'a PlainFd,
+    /// The buffer of the caller.
+    loan: Option<WriteLoan<Backing>>,
+    receives: &'a Receives<T>,
+    /// For a receive into a buffer of the worker, with no `loan`: the start of the operation that waits for a buffer,
+    /// when the worker that polls has no free one at the data.
+    start: Option<Start<()>>,
+}
+
+#[cfg(unix)]
+impl<T> Ready<'_, T> {
+    /// Polls the receive, or ends it with `ECANCELED` after a cancel: the kernel never held its buffer. Gives `None`
+    /// when an operation waits for a buffer of the worker from now on, in `direction`.
+    fn poll(
+        &mut self,
+        direction: &mut Direction,
+        cancelled: bool,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Option<T>, Gone>>> {
+        let Self {
+            socket,
+            loan,
+            receives,
+            start,
+        } = self;
+        if cancelled {
+            return Poll::Ready(Some(Ok(receives.failed(driver::ECANCELED, loan.take()))));
+        }
+        let received = ready!(crate::coop::poll(cx, |cx| {
+            poll_ready(socket, cx, || match start {
+                Some(_) => select(socket, receives),
+                None => socket.receive_now(loan, receives).map(Some),
+            })
+        }));
+        if let (Ok(None), Some(start)) = (&received, start) {
+            let started = submit_any((), |driver, ()| start(direction, driver, socket, ()));
+            // The driver has no room for the operation either.
+            return Poll::Ready(started.err().map(|_| Ok(receives.failed(driver::ENOBUFS, None))));
+        }
+        Poll::Ready(Some(received))
+    }
 }
 
 /// The future of one operation of a movable resource. It is `Send`, and it gives the result on the
@@ -1547,18 +1654,29 @@ impl<'a, T> Operation<'a, T> {
     }
 
     const fn borrowed(direction: &'a mut Direction, output: fn(i32, &mut Held) -> Option<T>) -> Self {
-        Self::new(Place::Borrowed(direction), output)
+        let place = Place::Borrowed {
+            direction,
+            #[cfg(unix)]
+            ready: None,
+        };
+        Self::new(place, output)
+    }
+
+    /// The receive `ready`, which keeps `direction`.
+    #[cfg(unix)]
+    const fn ready(direction: &'a mut Direction, ready: Ready<'a, T>, output: fn(i32, &mut Held) -> Option<T>) -> Self {
+        let ready = Some(ready);
+        Self::new(Place::Borrowed { direction, ready }, output)
     }
 
     /// The operation of `direction`, or its output `now` when it ended in its call.
     #[inline]
     fn started(direction: &'a mut Direction, now: Option<T>, output: fn(i32, &mut Held) -> Option<T>) -> Self {
-        let place = if now.is_some() {
-            Place::Now(now)
+        if now.is_some() {
+            Self::new(Place::Now(now), output)
         } else {
-            Place::Borrowed(direction)
-        };
-        Self::new(place, output)
+            Self::borrowed(direction, output)
+        }
     }
 
     /// The operation of a file or of a path, which the future owns.
@@ -1567,27 +1685,26 @@ impl<'a, T> Operation<'a, T> {
     }
 
     /// The identity of the operation that the future waits for, or `None` after the future gave
-    /// its output, and for an operation that ended in its call. A selected receive that takes over
-    /// the receive of a dropped future has the identity of that receive.
+    /// its output, for a send that ended in its call, and for a receive that waits for readiness. A
+    /// selected receive that takes over the receive of a dropped future has the identity of that
+    /// receive.
     #[must_use]
     pub fn id(&self) -> Option<driver::OperationId> {
         if self.done {
             return None;
         }
         match &self.place {
-            Place::Borrowed(direction) => direction.id(),
+            Place::Borrowed { direction, .. } => direction.id(),
             Place::Owned(direction) => direction.id(),
             Place::Single(single) => Some(single.id()),
             Place::Now(_) => None,
-            #[cfg(linux_kernel)]
-            Place::Ready { .. } => None,
         }
     }
 
     /// Leaves the operation with its direction, with no cancel, for the next poll of a poll form
     /// ([`Direction::resume_kept`]).
     fn keep(mut self) {
-        if let Place::Borrowed(direction) = &mut self.place {
+        if let Place::Borrowed { direction, .. } = &mut self.place {
             direction.keep();
         }
         self.done = true;
@@ -1599,12 +1716,12 @@ impl<'a, T> Operation<'a, T> {
         if !self.done {
             self.cancelled.store(true, Ordering::Relaxed);
             match &self.place {
-                Place::Borrowed(direction) => direction.cancel(),
+                #[cfg(unix)]
+                Place::Borrowed { ready: Some(ready), .. } => ready.socket.wake_reader(),
+                Place::Borrowed { direction, .. } => direction.cancel(),
                 Place::Owned(direction) => direction.cancel(),
                 Place::Single(single) => single.cancel(),
                 Place::Now(_) => {}
-                #[cfg(linux_kernel)]
-                Place::Ready { socket, .. } => socket.wake_reader(),
             }
         }
     }
@@ -1616,31 +1733,34 @@ impl<T> Operation<'static, T> {
     }
 }
 
-/// Polls a receive that waits for readiness: it takes the mark of readable data and calls
-/// the socket on this thread, until the call gives data, the end of the stream, or an error. A
-/// cancel ends it with `ECANCELED`, and the kernel never held its buffer.
-#[cfg(linux_kernel)]
+/// Polls a receive that waits for readiness: it takes the mark of readable data, and `call` calls the socket on this
+/// thread, until it gives data, the end of the stream, or an error.
+#[cfg(unix)]
 #[inline]
-fn poll_ready<T>(
-    socket: &PlainFd,
-    loan: &mut Option<WriteLoan<Backing>>,
-    cancelled: &AtomicBool,
-    cx: &Context<'_>,
-    now: fn(&PlainFd, &mut Option<WriteLoan<Backing>>) -> Option<T>,
-    output: fn(i32, &mut Held) -> Option<T>,
-) -> Poll<Result<Option<T>, crate::completion::Gone>> {
+fn poll_ready<T>(socket: &PlainFd, cx: &Context<'_>, mut call: impl FnMut() -> Option<T>) -> Poll<Result<T, Gone>> {
     loop {
-        // Ordering: `Relaxed`: the cancel wakes the receive after its store.
-        if cancelled.load(Ordering::Relaxed) {
-            return Poll::Ready(Ok(output(-driver::ECANCELED, &mut Held::receive(loan.take()))));
-        }
         if let Err(gone) = ready!(socket.poll_readable(cx)) {
             return Poll::Ready(Err(gone));
         }
-        if let Some(output) = now(socket, loan) {
-            return Poll::Ready(Ok(Some(output)));
+        if let Some(received) = call() {
+            return Poll::Ready(Ok(received));
         }
     }
+}
+
+/// Receives into a buffer of the worker of this thread, which takes it back when no data waits. Gives
+/// `Some(None)` when it has no free one, and the data keeps its mark.
+#[cfg(unix)]
+#[inline]
+fn select<T>(socket: &PlainFd, receives: &Receives<T>) -> Option<Option<T>> {
+    let buffer = crate::task::with_driver((), |driver, ()| driver.receive_buffer(false));
+    let Ok(Some(buffer)) = buffer else {
+        socket.keep_readable();
+        return Some(None);
+    };
+    socket
+        .receive_now(&mut Some(WriteLoan::new(buffer)), receives)
+        .map(Some)
 }
 
 // The future never pins its output: a poll moves it out.
@@ -1661,13 +1781,25 @@ impl<T> Future for Operation<'_, T> {
         let output = this.output;
         let taken = ready!(match &mut this.place {
             Place::Now(output) => crate::coop::poll(cx, |_| Poll::Ready(Ok(output.take()))),
-            Place::Borrowed(direction) => direction.poll(cx, output),
+            #[cfg(unix)]
+            Place::Borrowed {
+                direction,
+                ready: ready @ Some(_),
+            } => {
+                let receive = ready
+                    .as_mut()
+                    .map(|ready| ready.poll(direction, *this.cancelled.get_mut(), cx));
+                match ready!(receive.unwrap_or(Poll::Ready(None))) {
+                    Some(received) => Poll::Ready(received),
+                    None => {
+                        *ready = None;
+                        direction.poll(cx, output)
+                    }
+                }
+            }
+            Place::Borrowed { direction, .. } => direction.poll(cx, output),
             Place::Owned(direction) => direction.poll(cx, output),
             Place::Single(single) => single.poll(cx, output),
-            #[cfg(linux_kernel)]
-            Place::Ready { socket, loan, now, .. } => {
-                crate::coop::poll(cx, |cx| poll_ready(socket, loan, &this.cancelled, cx, *now, output))
-            }
         });
         self.done = true;
         Poll::Ready(taken.ok().flatten().ok_or(Ended))
@@ -1682,11 +1814,9 @@ impl<T> Drop for Operation<'_, T> {
         if !self.done {
             let cancelled = *self.cancelled.get_mut();
             match &mut self.place {
-                Place::Borrowed(direction) => direction.forgo(cancelled),
+                Place::Borrowed { direction, .. } => direction.forgo(cancelled),
                 Place::Owned(direction) => direction.forgo(cancelled),
                 Place::Single(_) | Place::Now(_) => {}
-                #[cfg(linux_kernel)]
-                Place::Ready { .. } => {}
             }
         }
     }
@@ -1696,12 +1826,10 @@ impl<T> fmt::Debug for Operation<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Operation");
         match &self.place {
-            Place::Borrowed(direction) => debug.field("direction", direction),
+            Place::Borrowed { direction, .. } => debug.field("direction", direction),
             Place::Owned(direction) => debug.field("direction", direction),
             Place::Single(single) => debug.field("operation", single),
             Place::Now(_) => debug.field("ended", &true),
-            #[cfg(linux_kernel)]
-            Place::Ready { direction, .. } => debug.field("direction", direction),
         };
         debug.finish_non_exhaustive()
     }

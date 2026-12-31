@@ -54,7 +54,8 @@
 //! [`Budget::acquire`] waits for its units, and then gives their permit. A release gives its units
 //! to the waiters and wakes them, so a wait has no timed retry. The wait works with any executor, and
 //! it allocates nothing, so any number of tasks can wait. A state machine that polls by hand, such as
-//! a connection, keeps an [`Acquirer`] between its polls.
+//! a connection, keeps an [`Acquirer`] between its polls. In a task of rsasync that used up its poll
+//! budget, a poll wakes the task and gives `Pending`, with no wait in the order.
 //!
 //! ```
 //! # extern crate rstypes as rsasync;

@@ -57,6 +57,8 @@ use rssocket::sys;
 
 #[cfg(linux_kernel)]
 use super::Half;
+#[cfg(all(movable_io, unix))]
+use super::direct::Receives;
 #[cfg(target_os = "windows")]
 use super::file::Handles;
 #[cfg(target_os = "windows")]
@@ -161,7 +163,7 @@ pub(crate) struct Descriptor {
     mark: super::poller::Mark,
     /// The place of a socket in the readiness queue of a movable pool, from its first receive on a
     /// worker of the pool.
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     registration: std::sync::OnceLock<super::ready::Registration>,
     /// The socket came from the user, who can hold another descriptor of it.
     #[cfg(linux_kernel)]
@@ -328,7 +330,7 @@ impl Descriptor {
 
     /// Whether the receives of the socket wait in the readiness queue of a pool: it has a place
     /// there, or it gets one in the queue of the pool of `driver`.
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     fn waits_ready(&self, driver: &Driver) -> bool {
         match self.registration.get() {
             Some(registration) => registration.lives(),
@@ -341,7 +343,7 @@ impl Descriptor {
     /// Takes the mark of readable data before a receive calls the socket. Else the waker of `cx`
     /// waits for the next event of the readiness queue. An event between the take and the call
     /// marks again, so no data waits with no mark. Gives [`Gone`] when the queue ended.
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     #[inline]
     pub(crate) fn poll_readable(&self, cx: &Context<'_>) -> Poll<Result<(), Gone>> {
         self.registration
@@ -349,8 +351,31 @@ impl Descriptor {
             .map_or(Poll::Ready(Err(Gone)), |registration| registration.poll_readable(cx))
     }
 
+    /// Runs a direct receive of `receives` into `loan`, after the take of the mark. `None` when no data waits.
+    #[cfg(all(movable_io, unix))]
+    #[inline]
+    pub(crate) fn receive_now<T>(&self, loan: &mut Option<WriteLoan<Backing>>, receives: &Receives<T>) -> Option<T> {
+        let (received, took) = (receives.now)(self.as_raw_fd(), loan)?;
+        #[cfg(linux_kernel)]
+        self.moved(Half::Read, took.len);
+        if let Some(registration) = self.registration.get() {
+            // A short receive of a TCP stream likely emptied it. A Unix-domain one ends after each message with
+            // descriptors, and a socket can hold the next datagram: for the rest, no later event comes.
+            registration.received(self.medium != Medium::Stream || !took.short);
+        }
+        Some(received)
+    }
+
+    /// Keeps the mark of readable data for the next receive, because the one that took it did not call the socket.
+    #[cfg(unix)]
+    pub(crate) fn keep_readable(&self) {
+        if let Some(registration) = self.registration.get() {
+            registration.received(true);
+        }
+    }
+
     /// Wakes the receive that waits for readiness, for example for its cancel.
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     pub(crate) fn wake_reader(&self) {
         if let Some(registration) = self.registration.get() {
             registration.wake();
@@ -365,13 +390,15 @@ impl std::os::fd::AsFd for Descriptor {
     }
 }
 
-#[cfg(linux_kernel)]
+#[cfg(unix)]
 impl Drop for Descriptor {
     /// The socket leaves the readiness queue, and then its descriptor closes.
     fn drop(&mut self) {
         if let Some(registration) = self.registration.take() {
-            let shared = *self.adopted.get_mut();
-            registration.remove(shared.then(|| self.fd.as_raw_fd()));
+            registration.remove(
+                #[cfg(linux_kernel)]
+                (*self.adopted.get_mut()).then(|| self.fd.as_raw_fd()),
+            );
         }
     }
 }
@@ -426,7 +453,7 @@ impl Room {
             empty: AtomicBool::new(false),
             #[cfg(target_vendor = "apple")]
             mark: super::poller::Mark::default(),
-            #[cfg(linux_kernel)]
+            #[cfg(unix)]
             registration: std::sync::OnceLock::new(),
             #[cfg(linux_kernel)]
             adopted: AtomicBool::new(false),
@@ -607,7 +634,7 @@ impl Plain {
     /// Whether the operation is on a stream socket.
     #[cfg(target_os = "windows")]
     pub(super) fn stream(&self) -> bool {
-        self.fd.medium == Medium::Stream
+        self.fd.medium.is_stream()
     }
 
     /// What an operation of the movable file `fd` keeps: the file counts the operation until its
@@ -1108,7 +1135,7 @@ impl QueueHandle {
         let limits = state.limits;
         // Only the write half admits, so with no drain nothing else changes the progress.
         #[cfg(unix)]
-        let (gone, error) = if !drains && driver.control.is_none() && socket.medium == Medium::Stream {
+        let (gone, error) = if !drains && driver.control.is_none() && socket.medium.is_stream() {
             let path = (socket.as_raw_fd(), socket.path(Kind::Queued, false));
             #[cfg(linux_kernel)]
             let before = state.progress.accepted;
@@ -1383,10 +1410,23 @@ impl Direction {
 
     /// Whether a receive of `fd` calls the socket with no wait and waits for its readiness, with no
     /// operation: an idle read direction of a socket in the readiness queue of a pool.
-    #[cfg(linux_kernel)]
+    #[cfg(unix)]
     #[inline]
     pub(crate) fn waits_ready(&self, driver: &Driver, fd: &PlainFd) -> bool {
         self.tail.is_none() && self.chain.is_none() && fd.waits_ready(driver)
+    }
+
+    /// [`waits_ready`](Self::waits_ready) for a poll form, which needs the driver of this thread only for the first
+    /// receive of the socket.
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn polls_ready(&self, fd: &PlainFd) -> bool {
+        self.tail.is_none()
+            && self.chain.is_none()
+            && match fd.registration.get() {
+                Some(registration) => registration.lives(),
+                None => crate::task::with_driver((), |driver, ()| fd.waits_ready(driver)).is_ok_and(|waits| waits),
+            }
     }
 
     /// Starts a send of `lease` on `socket`, with `driver` as its home: one send of the kernel
@@ -1406,7 +1446,7 @@ impl Direction {
         kind: Kind,
     ) -> Result<Option<(io::Result<usize>, Lease)>, Refused<Lease>> {
         #[cfg(unix)]
-        let tried = if self.calls_now(driver) && fd.medium == Medium::Stream {
+        let tried = if self.calls_now(driver) && fd.medium.is_stream() {
             if let Err(reason) = driver.can_open() {
                 return Refused::err(reason, lease);
             }
@@ -1499,7 +1539,7 @@ impl Direction {
     /// Starts a receive on `socket` into a buffer that the kernel selects from the provided
     /// buffers of `driver`, its home. Refuses with [`Reason::Buffers`] when that driver has none.
     /// The caller first asks [`Direction::resume_kept`].
-    pub(crate) fn recv_selected(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
+    pub(crate) fn recv_selected(&mut self, driver: &mut Driver, fd: &PlainFd, (): ()) -> Result<(), Refused<()>> {
         self.begin(driver, fd, (Kind::Selected, 1), (), |(), _| ())
     }
 
@@ -1522,7 +1562,7 @@ impl Direction {
     }
 
     /// Starts a selected UDP receive on this worker. Its buffer returns to this worker's pool.
-    pub(crate) fn recv_selected_from(&mut self, driver: &mut Driver, fd: &PlainFd) -> Result<(), Refused<()>> {
+    pub(crate) fn recv_selected_from(&mut self, driver: &mut Driver, fd: &PlainFd, (): ()) -> Result<(), Refused<()>> {
         self.begin(driver, fd, (Kind::RecvSelectedFrom, 1), (), super::udp::fill_selected)
     }
 
@@ -1764,7 +1804,7 @@ fn arrived(arrival: &mut Arrival, medium: Medium) -> io::Result<PlainFd> {
 #[cfg(unix)]
 pub(crate) fn connection(result: i32, held: &mut Held) -> Option<io::Result<PlainFd>> {
     Some(tcp::count(result).and_then(|_| match &mut held.payload {
-        Payload::Socket(arrival) => arrived(arrival, Medium::Stream),
+        Payload::Socket(arrival) => arrived(arrival, Medium::Unix),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }))
 }
@@ -1778,7 +1818,7 @@ pub(crate) fn made(result: i32, held: &mut Held) -> Option<io::Result<PlainFd>> 
             return Err(io::ErrorKind::InvalidData.into());
         };
         let room = Room::new().map_err(unroomed)?;
-        Ok(room.fill(socket, Medium::Stream, lock))
+        Ok(room.fill(socket, Medium::Unix, lock))
     }))
 }
 
@@ -1886,59 +1926,6 @@ fn step(held: &mut Held, kind: Kind, polls: bool, cx: &Context<'_>, copied: &mut
         || Step::Submit(plain.fd.number(), plain.fd.path(kind, polls)),
         Step::End,
     )
-}
-
-/// Receives into `loan` from the stream `fd` with no wait, on this thread. Gives the output of
-/// the receive, or `None` when no data waits.
-#[cfg(linux_kernel)]
-#[inline]
-pub(crate) fn recv_now(fd: &PlainFd, loan: &mut Option<WriteLoan<Backing>>) -> Option<tcp::ReceivedBytes> {
-    let spare = loan.as_mut()?;
-    // At most `i32::MAX` bytes, so that the count fits the result of an operation.
-    let len = i32::try_from(spare.capacity()).unwrap_or(i32::MAX).cast_unsigned();
-    let received = received_now(fd, &Sqe::recv(fd.as_raw_fd(), spare.as_mut_ptr(), len), spare)?;
-    Some((received, loan.take()?.into_inner()))
-}
-
-/// Receives one datagram as [`recv_now`] receives bytes.
-#[cfg(linux_kernel)]
-pub(crate) fn recv_from_now(fd: &PlainFd, loan: &mut Option<WriteLoan<Backing>>) -> Option<super::udp::ReceivedFrom> {
-    let spare = loan.as_mut()?;
-    let mut message = super::udp::Message::default();
-    let header = message.receive(spare.as_mut_ptr(), spare.capacity());
-    let received = received_now(fd, &Sqe::recv_message(fd.as_raw_fd(), header, 0), spare)?;
-    Some((
-        received.and_then(|len| message.received(len)),
-        loan.take()?.into_inner(),
-    ))
-}
-
-/// Runs `receive`, which names the capacity of `loan`, on the socket `fd` with no wait. Gives the
-/// count of its bytes, or its error, and `None` when no data waits (`EAGAIN`).
-#[cfg(linux_kernel)]
-#[expect(
-    unsafe_code,
-    reason = "the kernel wrote the bytes that the result counts into the loan"
-)]
-#[inline]
-fn received_now(fd: &PlainFd, receive: &Sqe, loan: &mut WriteLoan<Backing>) -> Option<io::Result<usize>> {
-    let received = match super::poller::call(receive, None) {
-        Err(tcp::EAGAIN) => return None,
-        result => tcp::count(result.unwrap_or_else(|errno| -errno)),
-    };
-    if let Ok(count) = received {
-        // SAFETY: the call named the capacity of the loan, and the kernel wrote `count` bytes at
-        // its start, at most that capacity.
-        unsafe { loan.set_filled(count) };
-    }
-    fd.moved(Half::Read, *received.as_ref().unwrap_or(&0));
-    if let Some(registration) = fd.registration.get() {
-        // A short receive of a stream likely emptied it. A socket can hold the next datagram, and an
-        // error can leave data in the socket, for which no later event comes.
-        let short = received.as_ref().is_ok_and(|&count| count < receive.len as usize);
-        registration.received(fd.medium != Medium::Stream || !short);
-    }
-    Some(received)
 }
 
 /// The descriptor of the operation of `held` on a pipe end that no driver owns, for the next step

@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The kqueue backend is the readiness poller of [the epoll backend](epoll.md), with kqueue in place
 of epoll. Each operation runs as one nonblocking system call on the thread of the driver when
-kqueue reports its socket ready.
+kqueue reports its socket ready. The [receives with no operation](epoll.md#how-each-operation-runs) are the same.
 
 | Operations | On kqueue |
 | --- | --- |

@@ -23,7 +23,8 @@
 //! 200 ms, two servers do equal work.
 //!
 //! `--echo movable` serves the echo from the movable workers instead: one movable listener, and one
-//! movable task for each connection, with a buffer pool of its own. With no local worker, they have the default
+//! movable task for each connection, with a buffer pool of its own, or with the provided buffers of its worker and a
+//! send queue with `--receives single`. With no local worker, they have the default
 //! placement, because a rival pins no thread. `--echo plain` serves it from
 //! local tasks on the local workers with the stream type of a movable task, which joins no driver:
 //! the path of a movable operation with no pool (R538). `--stall MICROS:EVERY` holds
@@ -202,8 +203,8 @@ impl Plan {
         } else {
             None
         };
-        if stall.is_some() && echo != Echo::Movable {
-            return Err("--stall: the stalls need --echo movable".to_owned());
+        if stall.is_some() && (echo != Echo::Movable || receive != Receive::Pool) {
+            return Err("--stall: the stalls need --echo movable and --receives pool".to_owned());
         }
         let backend = crate::linux_backend(arguments)?;
         let workers = value(arguments, "workers")?;
@@ -297,7 +298,7 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     if plan.echo == Echo::Movable {
         let (addressed, listening) = mpsc::channel();
         let acceptor = handle
-            .spawn_movable(serve_movable(address, options, plan.stall, addressed))
+            .spawn_movable(serve_movable((address, options), plan.receive, plan.stall, addressed))
             .map_err(|refused| format!("spawn: {:?}", refused.reason()))?;
         let local = listening.recv().map_err(|_| "the listener did not start")??;
         writeln!(output, "listening on {local}").map_err(|error| format!("output: {error}"))?;
@@ -531,35 +532,42 @@ const SEND_LIMITS: SendLimits = SendLimits {
     zero_copy_bytes_min: None,
 };
 
-/// Sends back each byte that `stream` receives into a provided buffer, until the end of its stream.
-/// Each response goes through the send queue of the stream, which sends it while the task waits for
-/// the next request. At EOF, let the last reply reach the kernel before close cancels the queue.
-async fn echo_selected(mut stream: TcpStream) {
-    if stream.set_send_limits(SEND_LIMITS).is_ok() {
-        let mut end = 0;
-        'echo: while let Ok(Ok(buffer)) = poll_fn(|cx| stream.poll_recv_selected(cx)).await {
-            if buffer.bytes().is_empty() {
-                let _sent = stream.settled(end).await;
-                break;
-            }
-            let mut lease = Lease::from(buffer);
-            end = loop {
-                let refused = match stream.admit(lease) {
-                    Ok(end) => break end,
-                    Err(refused) if refused.reason() == Reason::Full => refused,
-                    Err(_) => break 'echo,
-                };
-                lease = refused.into_inner();
-                if stream.room(lease.initialized()).await.is_err() {
-                    break 'echo;
+/// Defines `$name`, which sends back each byte that a stream of its mode receives into a provided buffer, until the
+/// end of the stream. Each response goes through the send queue of the stream, which sends it while the task waits for
+/// the next request. At EOF, it lets the last reply reach the kernel before close cancels the queue.
+macro_rules! echo_selected {
+    ($name:ident, $stream:ty) => {
+        async fn $name(mut stream: $stream) {
+            if stream.set_send_limits(SEND_LIMITS).is_ok() {
+                let mut end = 0;
+                'echo: while let Ok(Ok(buffer)) = poll_fn(|cx| stream.poll_recv_selected(cx)).await {
+                    if buffer.bytes().is_empty() {
+                        let _sent = stream.settled(end).await;
+                        break;
+                    }
+                    let mut lease = Lease::from(buffer);
+                    end = loop {
+                        let refused = match stream.admit(lease) {
+                            Ok(end) => break end,
+                            Err(refused) if refused.reason() == Reason::Full => refused,
+                            Err(_) => break 'echo,
+                        };
+                        lease = refused.into_inner();
+                        if stream.room(lease.initialized()).await.is_err() {
+                            break 'echo;
+                        }
+                    };
                 }
-            };
+            }
+            if let Ok(close) = stream.close() {
+                let _closed = close.await;
+            }
         }
-    }
-    if let Ok(close) = stream.close() {
-        let _closed = close.await;
-    }
+    };
 }
+
+echo_selected!(echo_selected, TcpStream);
+echo_selected!(echo_movable_selected, movable::TcpStream);
 
 /// Sends back each byte that `stream` receives, until the end of its stream.
 async fn echo(mut stream: TcpStream, pool: Rc<RefCell<LocalPool>>) {
@@ -667,11 +675,11 @@ async fn flood(address: SocketAddr, blocks: u32) -> Result<(), Failure> {
 }
 
 /// Accepts each connection on a movable listener at `address`, whose address it gives first, and
-/// spawns a movable echo task for it with a pool of one buffer. A connection that gets no pool or no
-/// task closes.
+/// spawns a movable echo task for it, which receives as `receive` says: into the provided buffers of its worker, or
+/// with a pool of one buffer. A connection that gets no pool or no task closes.
 async fn serve_movable(
-    address: SocketAddr,
-    options: TcpOptions,
+    (address, options): (SocketAddr, TcpOptions),
+    receive: Receive,
     stall: Option<Stall>,
     addressed: mpsc::Sender<Result<SocketAddr, String>>,
 ) -> Result<(), String> {
@@ -706,11 +714,15 @@ async fn serve_movable(
         let budget = budget.clone();
         // A parked worker makes the first poll. So the operations of the connection start at its
         // driver, and its buffer comes from its thread, as in the Tokio echo of `run-pair.sh`.
-        drop(task::spawn_movable_spread(async move {
-            if let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) {
-                echo_movable(stream, pool, stall, offset).await;
-            }
-        }));
+        if receive == Receive::Pool {
+            drop(task::spawn_movable_spread(async move {
+                if let Ok(pool) = Pool::new(&budget, NonZeroU32::MIN, layout) {
+                    echo_movable(stream, pool, stall, offset).await;
+                }
+            }));
+        } else {
+            drop(task::spawn_movable_spread(echo_movable_selected(stream)));
+        }
         accepted = accepted.wrapping_add(1);
     }
 }

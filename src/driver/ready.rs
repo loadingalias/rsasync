@@ -1,5 +1,5 @@
-//! The readiness queue that the workers of a movable pool share on Linux: one epoll instance
-//! with the sockets of the pool, and with the ring, or the poller, of each worker.
+//! The readiness queue that the workers of a movable pool share on Linux and macOS: one selector, epoll or
+//! kqueue, with the sockets of the pool, and with the ring, or the poller, of each worker.
 //!
 //! # Sockets
 //!
@@ -18,7 +18,7 @@
 //! # The ring of the worker that waits
 //!
 //! The worker that waits in the queue waits for its own ring too, whose descriptor is in the queue
-//! with a one-shot, level-triggered registration. A worker arms it before its wait, and it stays
+//! with a one-shot, level-triggered registration. A worker arms it at its wait, and it stays
 //! armed until its event comes. A worker that waits in its own ring disarms it first, so its wake
 //! does not wake the worker that waits in the queue. Only the worker of the ring and the holder of
 //! the seat change `armed`, and the holder clears it before it frees the seat. So the flag of a
@@ -26,40 +26,23 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::{c_int, c_long};
 use core::mem::DropGuard;
-use core::ptr;
 use core::task::{Context, Poll, ready};
 use core::time::Duration;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 
-use super::poller::epoll::{self, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, EPOLLONESHOT, Event};
-use super::poller::{POLLERR, POLLHUP, POLLIN, POLLRDHUP};
-use super::queue::Queue;
-use super::sys::syscall;
-use super::{Config, Driver, FILE_WAIT, out_of_memory, retryable};
+#[cfg(linux_kernel)]
+use super::FILE_WAIT;
+use super::poller::{LEAVES, Shared, SharedEvent as Event};
+use super::{Config, Driver, out_of_memory, retryable};
 use crate::capacity::Permit;
 use crate::clock::Until;
 use crate::completion::Gone;
 use crate::memory::{Groups, items, room};
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Arc, Mutex};
-use crate::uring::sys::KernelTimespec;
 use crate::wait::Mark;
-
-/// `__NR_epoll_pwait2` (Linux 5.11), one number on each processor.
-const SYS_EPOLL_PWAIT2: c_long = 441;
-
-/// The events of the reads of a socket: each edge of its data, and the end of the write side of its
-/// peer.
-const READS: u32 = POLLIN | POLLRDHUP | EPOLLET;
-/// The bits of an event after which no later event can come for the reads of a socket: the end of the
-/// write side of its peer, a hangup, or an error.
-const ENDS: u32 = POLLRDHUP | POLLHUP | POLLERR;
-/// The events of a ring or a poller: one event while it holds a completion, or none.
-const ARMED: u32 = POLLIN | EPOLLONESHOT;
-const DISARMED: u32 = EPOLLONESHOT;
 
 /// In the data of an event: it comes from the ring of the worker whose lane the lower bits give. The
 /// data of a socket has its slot in these bits, and the generation of the slot in the high half.
@@ -88,7 +71,8 @@ impl Events {
 
     /// The low half and the high half of the data of each event, with its `poll` bits.
     fn iter(&self) -> impl Iterator<Item = (u32, u64, u32)> + '_ {
-        self.list[..self.count as usize].iter().map(|&Event { events, data }| {
+        self.list[..self.count as usize].iter().map(|event| {
+            let (data, events) = event.parts();
             #[expect(clippy::cast_possible_truncation, reason = "the low half of the data")]
             (data as u32, data >> 32, events)
         })
@@ -101,7 +85,7 @@ struct Slot(Mark);
 
 /// The readiness queue of a movable pool.
 pub(crate) struct ReadyQueue {
-    epoll: OwnedFd,
+    selector: Shared,
     slots: Groups<Slot>,
     /// The slots that sockets left, and the first of those that no socket used yet, up to `limit`.
     free: Mutex<(Vec<u32>, u32)>,
@@ -132,11 +116,11 @@ impl ReadyQueue {
     ///
     /// # Errors
     ///
-    /// The error of `epoll_create1`, or `OutOfMemory`.
+    /// The error of the new selector, or `OutOfMemory`.
     pub(crate) fn new(sockets: u32, lanes: u32, charge: Permit) -> io::Result<Self> {
         assert!(sockets <= LANE, "a slot fits in the bits below `LANE`");
         Ok(Self {
-            epoll: epoll::create()?,
+            selector: Shared::new()?,
             slots: Groups::new(sockets).map_err(out_of_memory)?,
             free: Mutex::new((room(sockets as usize).map_err(out_of_memory)?, 0)),
             limit: sockets,
@@ -169,7 +153,7 @@ impl ReadyQueue {
         };
         let added = this.slots.reach(slot, |_| Slot(Mark::new())).is_some_and(|Slot(mark)| {
             let data = mark.generation() << 32 | u64::from(slot);
-            epoll::control(this.epoll.as_fd(), EPOLL_CTL_ADD, fd, READS, data).is_ok()
+            this.selector.add(fd, data).is_ok()
         });
         if !added {
             this.free.lock().0.push(slot);
@@ -184,16 +168,22 @@ impl ReadyQueue {
         })
     }
 
-    /// Changes the events of the ring `fd` of worker `lane`.
-    fn set_ring(&self, fd: RawFd, lane: u32, events: u32) -> io::Result<()> {
-        epoll::control(self.epoll.as_fd(), EPOLL_CTL_MOD, fd, events, u64::from(LANE | lane))
-    }
-
-    /// Takes at most `limit` of the events that wait, or waits for them, at most for `timeout`. The
-    /// caller holds the seat. Gives whether the ring of `lane` had an event.
-    fn take(&self, lane: u32, timeout: Option<Duration>, events: &mut Events, limit: u32) -> io::Result<bool> {
+    /// Takes at most `limit` of the events that wait, or waits for them until `until`, at most for `most`, and for
+    /// the ring `ring` of `lane`. The caller holds the seat. Gives whether that ring had an event.
+    fn take(
+        &self,
+        lane: u32,
+        ring: Option<RawFd>,
+        until: Option<Until>,
+        most: Option<Duration>,
+        events: &mut Events,
+        limit: u32,
+    ) -> io::Result<bool> {
         events.count = 0;
-        events.count = wait(&self.epoll, &mut events.list[..limit as usize], timeout)?;
+        // Ordering: `Relaxed`: the caller holds the seat.
+        let arm = ring.filter(|_| !self.armed[lane as usize].swap(true, Ordering::Relaxed));
+        let arm = arm.map(|ring| (ring, u64::from(LANE | lane)));
+        events.count = (self.selector).wait(arm, until, most, &mut events.list[..limit as usize])?;
         let mut own = false;
         for (low, _, _) in events.iter() {
             if low & LANE != 0
@@ -212,7 +202,7 @@ impl ReadyQueue {
         let publish = |(slot, generation, events)| {
             // The lane of a ring is above each slot.
             if let Some(Slot(mark)) = self.slots.get(slot) {
-                mark.publish(generation, events & ENDS != 0);
+                mark.publish(generation, events & LEAVES != 0);
             }
         };
         // A waker of the caller can panic. The kernel gives an edge one time, so the guard then
@@ -260,7 +250,7 @@ impl Registration {
     }
 
     /// A receive took bytes or an end from the socket. More can wait when it filled its buffer, and
-    /// after an end, for which no later event comes: the next receive then calls at once.
+    /// after an end or urgent data ([`LEAVES`]): the next receive then calls at once.
     #[inline]
     pub(super) fn received(&self, full: bool) {
         if full || self.mark().ended() {
@@ -274,13 +264,13 @@ impl Registration {
     }
 
     /// Frees the slot of a socket whose descriptor closes next. That close removes the socket from
-    /// the queue, unless it has another descriptor: an adopted one, `shared`, leaves the
+    /// the queue, unless it has another descriptor on Linux: an adopted one, `shared`, leaves the
     /// queue here. Each removal takes the one lock of the queue, and the search of this call holds it
     /// longer than a close does.
-    pub(super) fn remove(self, shared: Option<RawFd>) {
+    pub(super) fn remove(self, #[cfg(linux_kernel)] shared: Option<RawFd>) {
+        #[cfg(linux_kernel)]
         if let Some(fd) = shared {
-            // A failure leaves nothing to remove.
-            drop(epoll::control(self.queue.epoll.as_fd(), EPOLL_CTL_DEL, fd, 0, 0));
+            self.queue.selector.remove(fd);
         }
         self.mark().renew();
         self.queue.free.lock().0.push(self.slot);
@@ -289,55 +279,11 @@ impl Registration {
 
 opaque!(impl ReadyQueue);
 
-/// Waits for events of `epoll`, at most for `timeout`, or with no limit. Gives their number.
-///
-/// # Errors
-///
-/// The error of the call, such as `Interrupted`.
-#[expect(unsafe_code, reason = "the kernel writes the event array")]
-fn wait(epoll: &OwnedFd, events: &mut [Event], timeout: Option<Duration>) -> io::Result<u32> {
-    let capacity = c_int::try_from(events.len()).unwrap_or(c_int::MAX);
-    let timeout = timeout.map(KernelTimespec::from);
-    let timeout = timeout.as_ref().map_or(ptr::null(), ptr::from_ref);
-    let (list, no_mask) = (events.as_mut_ptr(), ptr::null::<u64>());
-    // SAFETY: the array has `capacity` events, and the kernel writes at most that many. The timeout
-    // is null or lives during the call, and the call names no signal mask.
-    let count = unsafe {
-        syscall(
-            SYS_EPOLL_PWAIT2,
-            epoll.as_raw_fd(),
-            list,
-            capacity,
-            timeout,
-            no_mask,
-            0_usize,
-        )
-    };
-    u32::try_from(count).map_err(|_| io::Error::last_os_error())
-}
-
-/// The time of one wait of at most `left`. The kernel can end a wait of more than 50 ms up to 0.5%
-/// after its time (`select_estimate_accuracy`), so the first wait of a long time ends before it, and
-/// the worker waits again.
-fn span(left: Duration) -> Duration {
-    if left > Duration::from_millis(50) {
-        left.saturating_sub(left / 200)
-    } else {
-        left
-    }
-}
-
 impl Driver {
     /// Adds the ring, or the poller, of this driver to `queue`, as worker `lane` of its pool. The
     /// receives of movable sockets on this driver then wait in the queue.
     pub(crate) fn join(&mut self, queue: Arc<ReadyQueue>, lane: u32) -> io::Result<()> {
-        epoll::control(
-            queue.epoll.as_fd(),
-            EPOLL_CTL_ADD,
-            self.queue.number(),
-            DISARMED,
-            u64::from(LANE | lane),
-        )?;
+        queue.selector.join(self.queue.number(), u64::from(LANE | lane))?;
         self.ready = Some((queue, lane));
         Ok(())
     }
@@ -352,7 +298,7 @@ impl Driver {
     /// holds the seat.
     pub(crate) fn look(&self, events: &mut Events, limit: u32) -> io::Result<()> {
         if let Some((queue, lane)) = &self.ready {
-            queue.take(*lane, Some(Duration::ZERO), events, limit)?;
+            queue.take(*lane, None, None, Some(Duration::ZERO), events, limit)?;
         }
         Ok(())
     }
@@ -380,7 +326,7 @@ impl Driver {
 
     /// The wait of [`lead`](Self::lead).
     fn lead_in(&mut self, until: Option<Until>, events: &mut Events, limit: u32) -> io::Result<()> {
-        let ring = matches!(self.queue, Queue::Ring(_));
+        let ring = self.queue.is_ring();
         let mut waits = self.starts_wait()?;
         if waits && (self.queue.unsubmitted() > 0 || ring && self.queue.needs_enter()) {
             waits = match self.queue.submit(0) {
@@ -389,28 +335,22 @@ impl Driver {
                 Err(error) => return Err(error),
             };
         }
+        #[cfg(linux_kernel)]
         let files = waits && self.file_limit.watches(self.resources.file_operations);
-        let bounded = files && self.file_limit.applies();
+        let bound = cfg_select! {
+            linux_kernel => (files && self.file_limit.applies()).then_some(FILE_WAIT),
+            _ => None,
+        };
         let Some((queue, lane)) = &self.ready else {
             return Ok(());
         };
         loop {
             waits &= !self.queue.ready();
-            let left = until.map(|until| span(until.remaining()));
-            let timeout = match left {
-                _ if !waits => Some(Duration::ZERO),
-                Some(left) if bounded => Some(left.min(FILE_WAIT)),
-                None if bounded => Some(FILE_WAIT),
-                left => left,
-            };
-            // Ordering: `Relaxed`: this worker holds the seat.
-            let armed = &queue.armed[*lane as usize];
-            if waits && !armed.load(Ordering::Relaxed) {
-                queue.set_ring(self.queue.number(), *lane, ARMED)?;
-                armed.store(true, Ordering::Relaxed);
-            }
+            let most = if waits { bound } else { Some(Duration::ZERO) };
+            #[cfg(linux_kernel)]
             let start = if files { self.file_limit.start() } else { None };
-            let taken = queue.take(*lane, timeout, events, limit);
+            let taken = queue.take(*lane, waits.then(|| self.queue.number()), until, most, events, limit);
+            #[cfg(linux_kernel)]
             if let Some(start) = start {
                 self.file_limit.record(start.elapsed());
             }
@@ -423,7 +363,7 @@ impl Driver {
                 Err(error) => return Err(error),
             }
             // Only a wait for a file operation that ended before its time goes on.
-            if !waits || events.count > 0 || !bounded || left.is_some_and(|left| left <= FILE_WAIT) {
+            if !waits || events.count > 0 || bound.is_none() || until.is_some_and(|until| until.remaining().is_zero()) {
                 return Ok(());
             }
         }
@@ -436,7 +376,7 @@ impl Driver {
             // after the one event of this ring, which disarmed it too.
             let armed = &queue.armed[*lane as usize];
             if armed.load(Ordering::Relaxed) {
-                queue.set_ring(self.queue.number(), *lane, DISARMED)?;
+                (queue.selector).disarm(self.queue.number(), u64::from(LANE | lane))?;
                 armed.store(false, Ordering::Relaxed);
             }
         }
@@ -488,9 +428,12 @@ mod tests {
         let closed = ReadyQueue::add(&queue, socket.as_raw_fd()).unwrap();
         drop(peer);
         let mut events = Events::new();
-        assert!(!queue.take(0, Some(Duration::ZERO), &mut events, 1).unwrap());
+        assert!(!queue.take(0, None, None, Some(Duration::ZERO), &mut events, 1).unwrap());
         assert_eq!(events.count(), 1, "the end of the peer gives an event");
-        closed.remove(None);
+        closed.remove(
+            #[cfg(linux_kernel)]
+            None,
+        );
         drop(socket);
 
         let (socket, _peer) = UnixStream::pair().unwrap();

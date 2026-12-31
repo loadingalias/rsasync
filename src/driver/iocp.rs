@@ -680,7 +680,7 @@ impl Port {
     /// The error of `WSAStartup` or of `CreateIoCompletionPort`, or the error of [`Queues::new`].
     #[expect(unsafe_code, reason = "the call returns a new handle")]
     pub(crate) fn new(entries: u32, completions: u32, jobs: u32) -> io::Result<Self> {
-        let queues = Queues::new(entries, completions, jobs)?;
+        let queues = Queues::new(entries, completions, jobs, 0)?;
         let slots = queues.free.len();
         startup()?;
         // SAFETY: with no file handle, the call makes a new port and names no memory. One thread,
@@ -768,6 +768,18 @@ impl Port {
         self.enter(wait, None)
     }
 
+    /// Submits for an owner with ready work: it takes the packets only when a look is due.
+    #[cfg(local_io)]
+    pub(crate) fn submit_busy(&mut self) -> io::Result<u32> {
+        if self.queues.due() {
+            return self.submit(0);
+        }
+        let taken = self.take();
+        self.submit_ring()?;
+        self.queues.poll_jobs();
+        Ok(taken)
+    }
+
     /// Submits as [`submit`](Self::submit) does, and waits at most until `until`, on a
     /// high-resolution timer. The end of the time is no error.
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
@@ -780,7 +792,8 @@ impl Port {
     fn enter(&mut self, wait: u32, until: Option<crate::clock::Until>) -> io::Result<u32> {
         let taken = self.take();
         self.submit_ring()?;
-        let mut woke = self.poll(0)?;
+        let runs = wait > 0 && self.queues.ready_len() >= wait;
+        let mut woke = (!runs || self.queues.due()) && self.poll(0)?;
         self.look();
         self.queues.poll_jobs();
         // A submit to make room can take a wake between the last turn and the wait.
@@ -1080,6 +1093,7 @@ impl Port {
     /// whether a wake came.
     #[expect(unsafe_code, reason = "the kernel writes the event array")]
     fn poll(&mut self, timeout: u32) -> io::Result<bool> {
+        self.queues.ran = None;
         if self.rio.is_some() {
             self.poll_rio(timeout)?;
         }

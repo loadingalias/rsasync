@@ -293,7 +293,7 @@ fn a_thief_can_finish_a_remote_burst_after_its_owner_stops_polling() {
 
 /// While few workers run, a worker that another thread woke for a task takes it before it reads the readiness queue.
 /// The events there came later, so with them first, the task would wait for one more poll.
-#[cfg(all(movable_io, linux_kernel))]
+#[cfg(all(movable_io, unix))]
 #[test]
 fn a_worker_takes_the_task_of_its_wake_before_new_events() {
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());

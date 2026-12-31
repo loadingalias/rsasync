@@ -437,7 +437,7 @@ impl Driver {
     #[cfg(unix)]
     fn end_now(&mut self, id: OpId, made: Result<(OwnedFd, Option<OwnedFd>), i32>) {
         let result = made.and_then(|(socket, lock)| {
-            let resource = self.adopt(socket, Medium::Stream).map_err(|_| ENOMEM)?;
+            let resource = self.adopt(socket, Medium::Unix).map_err(|_| ENOMEM)?;
             if let Some(owned) = self.resources.get(resource) {
                 owned.lock = lock;
             }

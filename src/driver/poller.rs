@@ -23,7 +23,7 @@
 //! here when it returns.
 
 #[cfg(linux_kernel)]
-pub(super) mod epoll;
+mod epoll;
 #[cfg(target_vendor = "apple")]
 mod kqueue;
 #[cfg(linux_kernel)]
@@ -34,6 +34,7 @@ pub(crate) mod sys;
 
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_short};
+use core::num::NonZeroU64;
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 #[cfg(replay_io)]
@@ -41,8 +42,12 @@ use std::os::fd::{FromRawFd as _, OwnedFd};
 
 #[cfg(linux_kernel)]
 use epoll::{Event, OneShots, Selector, Timer};
+#[cfg(all(movable_io, linux_kernel))]
+pub(super) use epoll::{Event as SharedEvent, Shared};
 #[cfg(target_vendor = "apple")]
 use kqueue::{Event, OneShots, Selector, Timer};
+#[cfg(all(movable_io, target_vendor = "apple"))]
+pub(super) use kqueue::{Event as SharedEvent, Shared};
 #[cfg(target_vendor = "apple")]
 pub(super) use pieces::{Mark, send_file};
 
@@ -99,7 +104,7 @@ const RETRY_US_MAX: u64 = 10_000;
 /// Linux, and `sys/poll.h` of the macOS SDK, which has no `POLLRDHUP`). They are the event bits of
 /// epoll, and the kqueue selector reports its filters with them.
 pub(crate) const POLLIN: u32 = 0x1;
-const POLLPRI: u32 = 0x2;
+pub(crate) const POLLPRI: u32 = 0x2;
 pub(crate) const POLLOUT: u32 = 0x4;
 pub(crate) const POLLERR: u32 = 0x8;
 pub(crate) const POLLHUP: u32 = 0x10;
@@ -123,6 +128,10 @@ pub(crate) const ELAPSED: u32 = 1 << 17;
 /// The events that make the read direction ready.
 const READABLE: u32 = POLLIN | POLLPRI | POLLRDHUP | POLLHUP | POLLERR;
 
+/// The events after which a receive can leave data or an end in a TCP socket with no later event: a receive stops at
+/// urgent data, and it gives the end of the peer or an error only after the data.
+pub(crate) const LEAVES: u32 = POLLPRI | POLLRDHUP | POLLHUP | POLLERR;
+
 /// The events that make the write direction ready.
 const WRITABLE: u32 = POLLOUT | POLLHUP | POLLERR;
 
@@ -132,6 +141,9 @@ const EVENTS: usize = 128;
 /// The read direction and the write direction of a resource.
 const READ: usize = 0;
 const WRITE: usize = 1;
+
+/// The bit of a TCP stream in the data of a registration, above each index of a slot.
+const TCP: u64 = 1 << 31;
 
 /// The identity of a resource slot of the driver: its index and its generation, which is the data
 /// of its registration.
@@ -149,7 +161,7 @@ impl Token {
 
     fn of(data: u64) -> Self {
         Self {
-            index: u32::try_from(data & 0xFFFF_FFFF).unwrap_or(u32::MAX),
+            index: u32::try_from(data & (TCP - 1)).unwrap_or(u32::MAX),
             generation: u32::try_from(data >> 32).unwrap_or(u32::MAX),
         }
     }
@@ -173,20 +185,22 @@ impl Registrar {
     /// # Errors
     ///
     /// The error of the registration. Nothing changed then.
-    pub(super) fn add(&self, fd: BorrowedFd<'_>, token: Token, _pipe: Option<super::Half>) -> io::Result<()> {
+    pub(super) fn add(
+        &self,
+        fd: BorrowedFd<'_>,
+        token: Token,
+        medium: super::Medium,
+        _pipe: Option<super::Half>,
+    ) -> io::Result<()> {
+        let tcp = if medium == super::Medium::Stream { TCP } else { 0 };
+        let data = token.data() | tcp;
         #[cfg(replay_io)]
-        if crate::replay::watch(
-            self.selector.fd(),
-            fd.as_raw_fd(),
-            token.data(),
-            READABLE | WRITABLE,
-            false,
-        ) {
+        if crate::replay::watch(self.selector.fd(), fd.as_raw_fd(), data, READABLE | WRITABLE, false) {
             return Ok(());
         }
         self.selector.add(
             fd.as_raw_fd(),
-            token.data(),
+            data,
             #[cfg(target_vendor = "apple")]
             _pipe,
         )
@@ -223,15 +237,60 @@ struct Slot {
 
 /// The readiness of the directions of one resource slot.
 #[derive(Debug, Default, Clone, Copy)]
-struct Readiness {
+pub(super) struct Readiness {
     generation: u32,
-    /// The direction gave no `EAGAIN` since its last edge.
+    /// The direction gave no `EAGAIN` since its last edge, and no receive emptied it.
     ready: [bool; 2],
+    /// A receive that does not fill its buffer empties the socket: the last event was of a TCP stream, with no
+    /// [`LEAVES`].
+    empties: bool,
+    /// The user data of the completion that the next event of the read direction posts for a direct receive that waits.
+    record: Option<NonZeroU64>,
     /// The first and the last entry that wait in each direction.
     head: [Option<u32>; 2],
     tail: [Option<u32>; 2],
     #[cfg(linux_kernel)]
     notices: notices::Notices,
+}
+
+/// What a receive took.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Took {
+    #[cfg(all(local_io, linux_kernel))]
+    pub(super) len: usize,
+    /// It took bytes, and it did not fill its buffer. An end and an error leave the descriptor readable.
+    pub(super) short: bool,
+}
+
+impl Took {
+    /// `len` bytes of a receive into `capacity` bytes, or 0 for an end or an error.
+    pub(super) const fn of(len: usize, capacity: usize) -> Self {
+        Self {
+            #[cfg(all(local_io, linux_kernel))]
+            len,
+            short: 0 < len && len < capacity,
+        }
+    }
+}
+
+impl Readiness {
+    /// Whether a direct receive can have data: it then calls the descriptor.
+    #[cfg(local_io)]
+    pub(super) const fn readable(&self) -> bool {
+        self.ready[READ] && self.head[READ].is_none()
+    }
+
+    /// A direct receive waits for the next event, which posts a completion with the user data `record`.
+    #[cfg(local_io)]
+    pub(super) const fn wait(&mut self, record: u64) {
+        self.record = NonZeroU64::new(record);
+    }
+
+    /// A receive called the socket and gave `took`, or it found no data. After a receive that emptied the socket, the
+    /// next one waits for an edge, and makes no call that fails. The packets of a replay stay apart.
+    pub(super) fn called(&mut self, took: Option<Took>) {
+        self.ready[READ] &= took.is_some_and(|took| !took.short || !self.empties || crate::sync::replaying());
+    }
 }
 
 /// The retry of the stream sends that macOS refused for its memory.
@@ -289,7 +348,7 @@ impl Poller {
     /// The error of the creation of the selector or of the registration of the wake, or the error of
     /// [`Queues::new`].
     pub(crate) fn new(config: &Config, completions: u32, wake: BorrowedFd<'_>) -> io::Result<Self> {
-        let queues = Queues::new(config.submissions, completions, config.operation_slots())?;
+        let queues = Queues::new(config.submissions, completions, config.operation_slots(), 2 * EVENTS)?;
         let (entries, slots) = (queues.entries as usize, queues.free.len());
         Ok(Self {
             selector: Selector::new(wake)?,
@@ -333,6 +392,17 @@ impl Poller {
         self.enter(wait, None)
     }
 
+    /// Submits for an owner with ready work: it takes the events only when a look is due.
+    #[cfg(local_io)]
+    pub(crate) fn submit_busy(&mut self) -> io::Result<u32> {
+        if self.queues.due() {
+            return self.submit(0);
+        }
+        let taken = self.take();
+        self.queues.poll_jobs();
+        Ok(taken)
+    }
+
     /// Submits as [`submit`](Self::submit) does, and waits at most until `until`, on a kernel
     /// timer at that instant of the clock of the deadline. The end of the time is no error.
     pub(crate) fn submit_until(&mut self, wait: u32, until: crate::clock::Until) -> io::Result<u32> {
@@ -346,12 +416,9 @@ impl Poller {
         self.queues.poll_jobs();
         // A submit that waits polls once with the time of its wait, which ends at once on an event
         // that is ready, and needs no poll before it.
-        let mut woke = if wait > 0 && self.queues.ready_len() < wait {
-            false
-        } else {
-            self.poll(Some(core::time::Duration::ZERO), None)?
-        };
-        while wait > 0 && !woke && self.queues.ready_len() < wait {
+        let mut woke = (wait == 0 || self.queues.ready_len() >= wait && self.queues.due())
+            && self.poll(Some(core::time::Duration::ZERO), None)?;
+        while !woke && self.queues.ready_len() < wait {
             if until.is_some_and(|until| until.remaining().is_zero()) {
                 break;
             }
@@ -467,6 +534,13 @@ impl Poller {
             };
         }
         Some(token.index as usize)
+    }
+
+    /// The readiness of the resource of `token`, for a direct receive.
+    #[cfg(local_io)]
+    pub(super) fn readiness(&mut self, token: Token) -> &mut Readiness {
+        let index = self.readiness_of(token).expect("each resource has a readiness");
+        &mut self.readiness[index]
     }
 
     /// Adds the entry of `index` after the others that wait in `direction` of the resource.
@@ -624,7 +698,13 @@ impl Poller {
     /// Waits for events at most for `timeout`, or until `until` when it is given, or with no limit,
     /// and runs the entries that they make ready. Gives whether a wake came.
     fn poll(&mut self, timeout: Option<core::time::Duration>, until: Option<crate::clock::Until>) -> io::Result<bool> {
+        // An event of a direct receive posts a completion with no entry in flight, so the events wait for its room.
+        if self.queues.completions.len() >= EVENTS {
+            self.queues.full = true;
+            return Ok(false);
+        }
         let mut woke = false;
+        self.queues.ran = None;
         // A replay waits here. The selector then has only the events of the system.
         #[cfg(replay_io)]
         let (timeout, until) = match crate::replay::poll(
@@ -696,11 +776,23 @@ impl Poller {
             .get(readiness)
             .is_some_and(|state| state.generation == token.generation)
         {
+            if events & READABLE != 0 {
+                self.readiness[readiness].empties = data & TCP != 0 && events & LEAVES == 0;
+            }
             for (direction, mask) in [(READ, READABLE), (WRITE, WRITABLE)] {
                 if events & mask != 0 {
                     self.readiness[readiness].ready[direction] = true;
                     self.run(readiness, direction);
                 }
+            }
+            if events & READABLE != 0
+                && let Some(record) = self.readiness[readiness].record.take()
+            {
+                self.queues.completions.push_back(Cqe {
+                    user_data: record.get(),
+                    res: 0,
+                    flags: ring::IORING_CQE_F_MORE,
+                });
             }
         }
         false
@@ -797,6 +889,10 @@ impl Poller {
                 Err(sys::EAGAIN) => {}
                 _ => self.retry.delay_us = RETRY_US_FIRST,
             }
+        }
+        if let (ring::IORING_OP_RECV, Some(token), Ok(count)) = (slot.sqe.opcode, slot.token, result) {
+            let took = Took::of(count.cast_unsigned() as usize, length(&slot.sqe, buffer));
+            self.readiness[token.index as usize].called(Some(took));
         }
         match result {
             Err(sys::EAGAIN) => Step::Wait(index),
@@ -1250,6 +1346,12 @@ pub(super) fn send_now(sqe: &Sqe) -> Option<Result<i32, i32>> {
     }
 }
 
+/// The bytes that the read or the receive `sqe` takes at most: those of the selected buffer, at most the length of the
+/// entry when it names one.
+fn length(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> usize {
+    buffer.map_or(sqe.len, |(_, len, _)| if sqe.len == 0 { len } else { len.min(sqe.len) }) as usize
+}
+
 /// Runs the nonblocking call of a readiness entry on the thread of the driver, into the selected
 /// buffer `buffer` when it has one. Gives the result of the call, or its `errno`.
 #[expect(
@@ -1264,11 +1366,10 @@ pub(super) fn call(sqe: &Sqe, buffer: Option<(u64, u32, u16)>) -> Result<i32, i3
     // most the length of the entry when it names one. The length of a message entry is its count
     // of messages, so a message receive takes the length of its own region.
     let memory = pointer::<core::ffi::c_void>(sqe.addr);
-    let (region, len) = match buffer {
-        Some((address, len, _)) if sqe.len == 0 => (pointer(address), len as usize),
-        Some((address, len, _)) => (pointer(address), len.min(sqe.len) as usize),
-        None => (memory, sqe.len as usize),
-    };
+    let (region, len) = (
+        buffer.map_or(memory, |(address, ..)| pointer(address)),
+        length(sqe, buffer),
+    );
     if let (ring::IORING_OP_RECVMSG, Some((address, capacity, _))) = (sqe.opcode, buffer) {
         // SAFETY: the entry names a message header with one region. The poller writes that region as
         // the kernel writes the region of a selected buffer: at most the length of the region and of

@@ -53,9 +53,9 @@ use crate::uring::Sqe;
 /// `WSAENOBUFS` (`winerror.h`): a selecting receive found no free buffer, and the data stays in
 /// the socket.
 #[cfg(linux_kernel)]
-pub(super) const ENOBUFS: i32 = 105;
+pub(crate) const ENOBUFS: i32 = 105;
 #[cfg(target_vendor = "apple")]
-pub(super) const ENOBUFS: i32 = 55;
+pub(crate) const ENOBUFS: i32 = 55;
 #[cfg(target_os = "windows")]
 pub(super) const ENOBUFS: i32 = 10055;
 /// `EAGAIN`, on Windows `WSAEWOULDBLOCK`: a receive with no wait found no datagram.
@@ -1463,9 +1463,9 @@ pub(super) struct Directions {
     /// The resource is in the pending list of the driver.
     pending: bool,
     /// A local receive waits for a buffer of `armed`, or for its end, with no operation, until its
-    /// next poll ([`Driver::poll_record`]).
+    /// next poll ([`Driver::poll_record`]). A direct receive waits for a free buffer of the worker.
     #[cfg(local_io)]
-    reading: bool,
+    pub(super) reading: bool,
     sent: Sent,
     /// An operation of the table started on the resource, or its close started. Before that,
     /// `read`, `write`, `kept`, and `closing` hold nothing, so the record does not read them.
@@ -1484,9 +1484,10 @@ pub(super) struct Directions {
     /// The bytes that the stream receives until the next look at its receive buffer.
     #[cfg(linux_kernel)]
     receives: super::plan::Left,
-    /// The waiter of the local receive that waits, which a completion of `armed` wakes.
+    /// The waiter of the local receive that waits, which a completion of `armed` wakes, or of the
+    /// poller for a direct receive.
     #[cfg(local_io)]
-    reader: super::home::Waiter,
+    pub(super) reader: super::home::Waiter,
     #[cfg(local_io)]
     sending: Sending,
     /// The counts of the send queue, after the send of the record, in the third line of the slot.
@@ -1632,8 +1633,7 @@ impl Directions {
         needs
     }
 
-    /// Puts the resource in the pending list of the driver, so the next attend looks at it: for
-    /// example to arm the multishot receive again after a wait for a buffer. Gives whether
+    /// Puts the resource in the pending list of the driver, so the next attend looks at it. Gives whether
     /// the caller pushes it: it is not in the list yet.
     pub(super) fn needs_attend(&mut self) -> bool {
         !core::mem::replace(&mut self.pending, true)
@@ -1684,6 +1684,15 @@ impl Directions {
             all(local_io, unix) => self.sending.runs(),
             _ => false,
         }
+    }
+
+    /// Whether the read direction runs and keeps waiting no operation, and keeps the result of none.
+    #[cfg(local_io)]
+    pub(super) fn reads_free(&self, table: &crate::table::Table<Tag>) -> bool {
+        !self.operated
+            || self.read.first.is_none()
+                && self.read.current.is_none_or(|current| !table.runs(current))
+                && self.kept.is_none()
     }
 
     /// Whether the write direction runs and keeps waiting no operation, owes no report, and holds no
@@ -2730,7 +2739,7 @@ impl Driver {
         if self
             .resources
             .get(resource)
-            .is_some_and(|owned| owned.medium != Medium::Stream)
+            .is_some_and(|owned| !owned.medium.is_stream())
         {
             return Refused::err(Reason::Unsupported, ());
         }
@@ -2771,7 +2780,7 @@ impl Driver {
         let Some(owned) = self.resources.get(writer.as_mut().resource) else {
             return Refused::err(Reason::Resource, ());
         };
-        if owned.medium != Medium::Stream {
+        if !owned.medium.is_stream() {
             return Refused::err(Reason::Unsupported, ());
         }
         if owned.directions.head.limits.is_some() {
@@ -2863,7 +2872,7 @@ impl Driver {
         #[cfg(unix)]
         let (gone, error) = if owned.directions.head.progress.regions == 0
             && self.control.is_none()
-            && owned.medium == Medium::Stream
+            && owned.medium.is_stream()
             && let Some(fd) = owned.number()
         {
             let socket = (fd, owned.path(Kind::Queued, false));
@@ -3467,7 +3476,20 @@ impl Driver {
         writer: &'a mut W,
         lease: Lease,
     ) -> Result<Operation<'a, (io::Result<usize>, Lease)>, Refused<Lease>> {
-        let fill = |lease, held: &mut Held| put(&mut held.payload, Payload::Lease(lease));
+        self.send_rest(writer, lease, 0)
+    }
+
+    /// The send of [`Driver::send_all`] after its first `went` bytes went.
+    pub(crate) fn send_rest<'a, W: AsMut<WriteHalf> + ?Sized>(
+        &mut self,
+        writer: &'a mut W,
+        lease: Lease,
+        went: usize,
+    ) -> Result<Operation<'a, (io::Result<usize>, Lease)>, Refused<Lease>> {
+        let fill = |lease, held: &mut Held| {
+            put(&mut held.payload, Payload::Lease(lease));
+            held.copied = went;
+        };
         self.begin(writer.as_mut().resource, Kind::SendAll, lease, fill, sent_all)
     }
 
@@ -3657,12 +3679,14 @@ impl Driver {
                 break 'usual;
             };
             // An accept waits for the ticket of its connection, and a multishot receive pushes no entry of its
-            // own. macOS has no segmentation offload, so a send with a segment size ends at its start.
+            // own. macOS has no segmentation offload, so a send with a segment size ends at its start. The
+            // receives that wait for a buffer come first.
             if entries != 1
                 || kind.batch()
                 || kind == Kind::Accept
                 || self.multishot(kind)
                 || (cfg!(target_vendor = "apple") && kind == Kind::SendTo)
+                || (kind.needs_pool() && !self.starved.is_empty())
             {
                 break 'usual;
             }
@@ -4001,10 +4025,10 @@ impl Driver {
         taken
     }
 
-    /// Whether a local receive of `reader` into a selected buffer takes the buffers of the multishot
-    /// receive of its stream, with no operation ([`Driver::poll_record`]): the driver keeps one
-    /// multishot receive for each stream, `reader` is a stream socket, and its read direction runs,
-    /// keeps waiting, and keeps the result of no operation. Else the receive is an operation of
+    /// Whether a local receive of `reader` into a selected buffer is no operation
+    /// ([`Driver::poll_record`]): the driver keeps one multishot receive for each stream, or its
+    /// receives are direct, `reader` is a stream socket, and its read direction runs, keeps waiting,
+    /// and keeps the result of no operation. Else the receive is an operation of
     /// [`Driver::recv_selected`].
     ///
     /// # Errors
@@ -4013,34 +4037,23 @@ impl Driver {
     #[cfg(local_io)]
     #[inline(always)]
     pub(crate) fn by_record(&mut self, reader: &ReadHalf) -> Result<bool, Refused<()>> {
-        let (multi, provided, table) = (
-            self.report.receives() == Shot::Multi,
-            self.selected.is_some(),
-            &self.table,
-        );
+        let record = self.report.receives() == Shot::Multi || self.is_direct();
+        let (provided, table) = (self.selected.is_some(), &self.table);
         let reason = match self.resources.get(reader.resource) {
             None => Reason::Resource,
             Some(_) if !provided => Reason::Buffers,
-            Some(owned) => {
-                let directions = &owned.directions;
-                return Ok(multi
-                    && owned.medium == Medium::Stream
-                    && (!directions.operated
-                        || directions.read.first.is_none()
-                            && directions.read.current.is_none_or(|current| !table.runs(current))
-                            && directions.kept.is_none()));
-            }
+            Some(owned) => return Ok(record && owned.medium.is_stream() && owned.directions.reads_free(table)),
         };
         Refused::err(reason, ())
     }
 
-    /// The poll of a local receive of `resource` that takes the buffers of its multishot receive
-    /// ([`Driver::by_record`]). It takes the first shelved buffer, the end of the stream or the
-    /// error of the multishot receive, or `ECANCELED` when it is `cancelled`. Else the receive
-    /// waits: the record of the stream keeps the waiter, the polling task that `task` gives or
-    /// `waker`, which the next completion wakes, and the multishot receive arms when it does not
-    /// run. Gives `None` for a resource that this driver does not own. It is inline in the poll of
-    /// its one future, which then makes no call to take a buffer.
+    /// The poll of a local receive of `resource` with no operation ([`Driver::by_record`]). It takes
+    /// the first shelved buffer, the end of the stream or the error of the multishot receive, or
+    /// `ECANCELED` when it is `cancelled`. On a poller, the receive is direct
+    /// ([`Driver::poll_direct`]). Else the receive waits: the record of the stream keeps the waiter,
+    /// the polling task that `task` gives or `waker`, which the next completion wakes, and the
+    /// multishot receive arms when it does not run. Gives `None` for a resource that this driver does
+    /// not own. It is inline in the poll of its one future, which then makes no call to take a buffer.
     #[cfg(local_io)]
     #[inline(always)]
     pub(crate) fn poll_record(
@@ -4051,6 +4064,7 @@ impl Driver {
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<io::Result<Backing>>> {
         use core::task::Poll;
+        let direct = self.is_direct();
         let (owned, shelf) = self.resources.with_shelf(resource)?;
         let directions = &mut owned.directions;
         let output = if let Some((buffer, start)) = shelf.take(&mut directions.shelved) {
@@ -4069,6 +4083,9 @@ impl Driver {
             directions.reading = false;
             directions.reader = super::home::Waiter::None;
             return Some(Poll::Ready(output));
+        }
+        if direct {
+            return self.poll_direct(resource, &mut None, &super::SELECTED, task, waker);
         }
         directions.reading = true;
         directions.reader.set(task(), waker);
@@ -4105,27 +4122,70 @@ impl Driver {
     }
 
     /// Starts the send of `lease` of a local stream, of `kind` ([`Kind::Send`] or
-    /// [`Kind::SendAll`]), in the record of the stream, with no operation ([`Driver::poll_send`]):
-    /// on io_uring, when `writer` is a stream socket whose write direction runs, keeps waiting, and
-    /// owes no operation and no report, and whose record holds no send that runs. A send of the
-    /// record whose future was forgotten ends its interest first. Gives `lease` back when the send
-    /// needs an operation of [`Driver::send`] or [`Driver::send_all`].
+    /// [`Kind::SendAll`]), with no operation, when `writer` is a stream socket whose write direction runs, keeps
+    /// waiting, and owes no operation and no report, and whose record holds no send that runs. A send of the
+    /// record whose future was forgotten ends its interest first.
+    ///
+    /// On io_uring, the record of the stream holds the send ([`Driver::poll_send`]). A backend with no ring calls
+    /// the socket here. It gives `lease` back when each byte went, and else the record holds the result.
+    ///
+    /// # Errors
+    ///
+    /// The lease, and the count of its bytes that went, when the send needs an operation of [`Driver::send`] or
+    /// [`Driver::send_rest`].
     #[cfg(local_io)]
-    pub(crate) fn send_record(&mut self, writer: &WriteHalf, lease: Lease, kind: Kind) -> Result<(), Lease> {
+    pub(crate) fn send_record(
+        &mut self,
+        writer: &WriteHalf,
+        lease: Lease,
+        kind: Kind,
+    ) -> Result<Option<Lease>, (Lease, usize)> {
         let resource = writer.resource;
+        // After a part of the bytes, the operation of the rest must find room.
+        #[cfg(unix)]
+        let calls = self.is_direct() && (kind == Kind::Send || self.can_open().is_ok());
         let table = &self.table;
         let Some(owned) = self.resources.get(resource) else {
-            return Err(lease);
+            return Err((lease, 0));
         };
         let directions = &mut owned.directions;
         // Only a forgotten future can have interest here: the borrow of the half ended.
         directions.forgo_send();
         if !directions.writes_free(table) {
-            return Err(lease);
+            return Err((lease, 0));
         }
-        record_send(&mut self.queue, owned, resource, lease, kind, Taker::Future)?;
+        #[cfg(unix)]
+        if calls
+            && owned.medium.is_stream()
+            && !owned.directions.record_holds()
+            && let Some(fd) = owned.number()
+        {
+            let len = i32::try_from(lease.initialized()).unwrap_or(i32::MAX);
+            let send = Sqe::send(fd, lease.as_ptr(), len.cast_unsigned());
+            let Some(called) = super::poller::send_now(&owned.path(kind, false).send(send)) else {
+                return Err((lease, 0));
+            };
+            let went = called.unwrap_or(0).cast_unsigned() as usize;
+            #[cfg(linux_kernel)]
+            owned.moved(super::Half::Write, went);
+            return match called {
+                Ok(_) if went == lease.initialized() => Ok(Some(lease)),
+                Ok(_) if kind == Kind::SendAll => Err((lease, went)),
+                called => {
+                    let result = Terminal::of(called.unwrap_or_else(|errno| -errno));
+                    owned.directions.sending = Sending {
+                        lease: Some(lease),
+                        result,
+                        taker: Taker::Future,
+                        ..Sending::default()
+                    };
+                    Ok(None)
+                }
+            };
+        }
+        record_send(&mut self.queue, owned, resource, lease, kind, Taker::Future).map_err(|lease| (lease, 0))?;
         self.resources.in_flight += 1;
-        Ok(())
+        Ok(None)
     }
 
     /// Sends the bytes of `slices` in order from the memory of the caller, as many as the stream of
@@ -4137,7 +4197,7 @@ impl Driver {
         let owned = self.resources.get(writer.resource)?;
         let directions = &owned.directions;
         if self.control.is_some()
-            || owned.medium != Medium::Stream
+            || !owned.medium.is_stream()
             || directions.record_holds()
             || !directions.writes_free(&self.table)
         {
@@ -4345,6 +4405,11 @@ impl Driver {
                 return true;
             }
         }
+        // The receives that wait for a buffer come first.
+        if kind.needs_pool() && !self.starved.is_empty() {
+            self.resources.starve(&mut self.starved, super::Starved::Receive(id));
+            return true;
+        }
         if kind.batch() {
             return self.start_batch(id, fd, place);
         }
@@ -4380,12 +4445,38 @@ impl Driver {
         }
     }
 
-    /// Arms the multishot receive of `resource`. No operation holds it: each completion names the
-    /// resource slot, and the direction keeps each buffer, until the terminal completion. Gives
-    /// `false`, and changes nothing, when the driver has no provided buffers or the queue has no room.
+    /// The ring has a buffer for the receive of `resource`, which waited for one: arms its multishot receive again. A
+    /// direct receive takes the buffer in its next poll. Gives `false`, and changes nothing, when the queue has no room.
+    pub(super) fn rearm(&mut self, resource: Resource) -> bool {
+        #[cfg(local_io)]
+        let direct = self.is_direct();
+        let Some(owned) = self.resources.get(resource) else {
+            return true;
+        };
+        #[cfg(local_io)]
+        if direct {
+            owned.directions.take_reader().wake();
+            return true;
+        }
+        let kind = match owned.medium {
+            Medium::Udp => Kind::RecvSelectedFrom,
+            _ => Kind::Selected,
+        };
+        let (fd, place) = (owned.number(), owned.place(resource));
+        fd.is_none_or(|fd| self.arm(resource, fd, place, kind))
+    }
+
+    /// Arms the multishot receive of `resource`, or puts it behind the receives that wait for a buffer. No operation
+    /// holds it: each completion names the resource slot, and the direction keeps each buffer, until the terminal
+    /// completion. Gives `false`, and changes nothing, when the driver has no provided buffers or the queue has no
+    /// room.
     fn arm(&mut self, resource: Resource, fd: i32, place: Option<u32>, kind: Kind) -> bool {
-        // An unrelated wake can poll the same receive before the ring has a buffer.
-        if self.starved.contains(&super::Starved::Multishot(resource)) {
+        if !self.starved.is_empty() {
+            let wait = super::Starved::Multishot(resource);
+            // An unrelated wake can poll the same receive before the ring has a buffer.
+            if !self.starved.contains(&wait) {
+                self.resources.starve(&mut self.starved, wait);
+            }
             return true;
         }
         let Some(group) = self.selected.as_ref().map(|selected| selected.ring.group()) else {
@@ -4859,7 +4950,7 @@ impl Driver {
                 if !self.schedule_drain(Orphan::Driver(resource)) {
                     self.end_udp_wait(resource);
                 }
-            } else if owned.medium == Medium::Stream && !matches!(closing, Closing::Detached(_)) {
+            } else if owned.medium.is_stream() && !matches!(closing, Closing::Detached(_)) {
                 let closed = Closed {
                     pending_releases: owned.running,
                     ..closed
@@ -5157,7 +5248,7 @@ fn record_send(
     let (Some(fd), place) = (owned.number(), owned.place(resource)) else {
         return Err(lease);
     };
-    if !queue.is_ring() || owned.medium != Medium::Stream || owned.directions.sending.lease.is_some() {
+    if !queue.is_ring() || !owned.medium.is_stream() || owned.directions.sending.lease.is_some() {
         return Err(lease);
     }
     if queue.room() == 0 && (queue.submit(0).is_err() || queue.room() == 0) {

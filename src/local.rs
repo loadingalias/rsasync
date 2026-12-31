@@ -68,13 +68,13 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, ready};
 use std::io;
 
-use crate::buffer::{Backing, Lease};
-use crate::driver::{self, Cleanup, Completion, Consumer, Driver, Held, Reason, Refused, Regions, Want};
+use crate::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use crate::driver::{self, Cleanup, Completion, Consumer, Driver, Held, Reason, Receives, Refused, Regions, Want};
 use crate::memory::put;
-use crate::task::{with_driver, with_driver_task};
+use crate::task::{Polled, with_driver, with_driver_task};
 
 pub mod file;
 pub mod ipc;
@@ -98,6 +98,9 @@ type Home = PhantomData<*const ()>;
 /// not `Send`, so its poll reaches the driver of its home, which takes the result in place and
 /// wakes the task that polls it, with no atomic change.
 ///
+/// On epoll and kqueue, a receive of one datagram, of a stream or of a pipe is no operation of the
+/// driver. Its poll calls the socket or the pipe, and while no data waits, the future keeps the buffer.
+///
 /// A poll outside the owner of its home, or inside a turn of its driver, refuses the context: the
 /// future gives [`Ended`](driver::Ended), and the drop of the future ends the interest.
 ///
@@ -113,28 +116,47 @@ type Home = PhantomData<*const ()>;
 /// }
 /// ```
 pub struct Operation<'a, T> {
-    inner: driver::Operation<'a, T>,
+    runs: Runs<'a, T>,
     _home: Home,
+}
+
+/// How an [`Operation`] runs.
+enum Runs<'a, T> {
+    /// An operation of the driver.
+    Driver(driver::Operation<'a, T>),
+    /// A direct receive into the loan, or into a buffer of the worker with none ([`Driver::poll_direct`]).
+    Direct(Wait<'a>, Option<WriteLoan<Backing>>, &'a Receives<T>),
 }
 
 impl<'a, T> Operation<'a, T> {
     /// The home operation of a call of this module.
     const fn home(inner: driver::Operation<'a, T>) -> Self {
+        Self::of(Runs::Driver(inner))
+    }
+
+    const fn of(runs: Runs<'a, T>) -> Self {
         Self {
-            inner,
+            runs,
             _home: PhantomData,
         }
     }
 
-    /// The identity of the operation, as [`driver::Operation::id`] gives it.
+    /// The identity of the operation, as [`driver::Operation::id`] gives it, or `None` for a receive that is no
+    /// operation of the driver.
     #[must_use]
-    pub fn id(&self) -> driver::OperationId {
-        self.inner.id()
+    pub fn id(&self) -> Option<driver::OperationId> {
+        match &self.runs {
+            Runs::Driver(operation) => Some(operation.id()),
+            Runs::Direct(..) => None,
+        }
     }
 
     /// Asks the driver to cancel the operation, as [`driver::Operation::cancel`] does.
     pub fn cancel(&self) {
-        self.inner.cancel();
+        match &self.runs {
+            Runs::Driver(operation) => operation.cancel(),
+            Runs::Direct(wait, ..) => wait.cancel(),
+        }
     }
 }
 
@@ -145,18 +167,139 @@ impl<T> Operation<'static, T> {
     }
 }
 
+// The future never pins its output or its buffer: a poll moves them out.
+impl<T> Unpin for Operation<'_, T> {}
+
 impl<T> Future for Operation<'_, T> {
     type Output = Result<T, driver::Ended>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.inner.poll_by(Consumer::Home, cx)
+        match &mut self.runs {
+            Runs::Driver(operation) => operation.poll_by(Consumer::Home, cx),
+            Runs::Direct(wait, loan, receives) => {
+                let received = ready!(wait.poll(cx, |driver, resource, cancelled, polled| {
+                    if cancelled {
+                        return Some(Poll::Ready(receives.failed(driver::ECANCELED, loan.take())));
+                    }
+                    let received = driver.poll_direct(resource, loan, receives, || polled.task(), polled.waker())?;
+                    Some(received.map(Some))
+                }));
+                Poll::Ready(received.and_then(|received| received.ok_or(driver::Ended)))
+            }
+        }
     }
 }
 
 impl<T> fmt::Debug for Operation<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Operation").field(&self.inner).finish()
+        let mut debug = f.debug_tuple("Operation");
+        match &self.runs {
+            Runs::Driver(operation) => debug.field(operation),
+            Runs::Direct(wait, ..) => debug.field(wait),
+        }
+        .finish()
     }
+}
+
+/// The wait of a receive with no operation: the record of the resource of `home` keeps its waiter.
+#[derive(Debug)]
+struct Wait<'a> {
+    home: &'a Cleanup,
+    cancelled: Cell<bool>,
+    /// The record can hold the waiter.
+    waits: Cell<bool>,
+    done: bool,
+}
+
+impl<'a> Wait<'a> {
+    const fn new(home: &'a Cleanup) -> Self {
+        Self {
+            home,
+            cancelled: Cell::new(false),
+            waits: Cell::new(false),
+            done: false,
+        }
+    }
+
+    /// Cancels the receive: its waiter polls it again.
+    fn cancel(&self) {
+        self.cancelled.set(true);
+        if self.waits.replace(false) {
+            end_wait(self.home, true);
+        }
+    }
+
+    /// Polls the receive with `poll`, which gets its resource, and whether a cancel came.
+    #[inline(always)]
+    fn poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: impl FnOnce(&mut Driver, driver::Resource, bool, Polled<'_, '_>) -> Option<Poll<T>>,
+    ) -> Poll<Result<T, driver::Ended>> {
+        assert!(!self.done, "a receive was polled after it gave `Ready`");
+        let (resource, cancelled) = (self.home.resource(), self.cancelled.get());
+        crate::coop::poll(cx, |cx| {
+            let polled = with_driver_task(cx.waker(), (), |driver, polled, ()| {
+                poll(driver, resource, cancelled, polled)
+            });
+            match polled {
+                Ok(Some(Poll::Pending)) => {
+                    self.waits.set(true);
+                    Poll::Pending
+                }
+                Ok(Some(Poll::Ready(output))) => {
+                    self.waits.set(false);
+                    self.done = true;
+                    Poll::Ready(Ok(output))
+                }
+                Ok(None) | Err(()) => Poll::Ready(Err(driver::Ended)),
+            }
+        })
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        if self.waits.get() {
+            end_wait(self.home, false);
+        }
+    }
+}
+
+/// The start of the operation of a receive that gives `T` into `B`: the buffer of the caller, or `None` for a buffer of
+/// the worker.
+type Start<T, B> = for<'r> fn(&mut Driver, &'r mut driver::ReadHalf, B) -> Result<driver::Operation<'r, T>, Refused<B>>;
+
+/// A receive into `B` that gives `T`: the start of its operation, and its kind.
+struct Calls<T, B = Backing> {
+    start: Start<T, B>,
+    receives: Receives<T>,
+}
+
+/// The receive of a stream.
+const STREAM: Calls<driver::ReceivedBytes> = Calls {
+    start: Driver::recv,
+    receives: driver::STREAM,
+};
+
+/// Starts a receive of `reader`, the read half of the resource of `home`, into `buffer`.
+#[inline]
+fn receive<'a, T, B: Into<Option<Backing>>>(
+    reader: &'a mut driver::ReadHalf,
+    home: &'a Cleanup,
+    buffer: B,
+    calls: &'a Calls<T, B>,
+) -> Result<Operation<'a, T>, Refused<B>> {
+    submit_any(buffer, |driver, buffer| {
+        if driver.reads_direct(home.resource()) {
+            let loan = buffer.into().map(WriteLoan::new);
+            return Ok(Runs::Direct(Wait::new(home), loan, &calls.receives));
+        }
+        driver
+            .home_call(|driver| (calls.start)(driver, reader, buffer))
+            .map(Runs::Driver)
+    })
+    .map(Operation::of)
 }
 
 /// A resource of a driver that a type of this module owns, with the home of its close.
@@ -224,11 +367,11 @@ impl<R> Homed<R> {
 /// [`Driver::recv_selected`](crate::driver::Driver::recv_selected), and it stays on the thread of
 /// its home.
 ///
-/// When the driver keeps one multishot receive for each stream
+/// On epoll and kqueue, and when the driver keeps one multishot receive for each stream
 /// ([`Shot::Multi`](crate::driver::Shot::Multi), the default on io_uring), the receive is no
-/// operation of the driver. Its poll takes the next buffer that the multishot receive of the stream
-/// filled, and else the record of the stream keeps its waiter. A drop of the future loses no byte:
-/// the next receive takes the buffers that came after it. [`Receive::cancel`] ends the wait.
+/// operation of the driver. Its poll takes the bytes that came, and else the record of the stream
+/// keeps its waiter. A drop of the future loses no byte: the next receive takes the bytes that came
+/// after it. [`Receive::cancel`] ends the wait.
 #[derive(Debug)]
 pub struct Receive<'a> {
     form: Form<'a>,
@@ -238,16 +381,9 @@ pub struct Receive<'a> {
 /// How a [`Receive`] receives.
 #[derive(Debug)]
 enum Form<'a> {
-    /// It takes the buffers of the multishot receive of the stream of `home`, with no operation.
-    Record {
-        home: &'a Cleanup,
-        cancelled: Cell<bool>,
-        /// The record of the stream can hold the waiter of the receive.
-        waits: Cell<bool>,
-        done: bool,
-    },
-    /// An operation of the driver: the driver has no multishot receive, or the read direction
-    /// keeps an earlier operation or its result.
+    /// It is no operation ([`Driver::poll_record`]).
+    Record(Wait<'a>),
+    /// An operation of the driver, when the record of the stream cannot receive ([`Driver::by_record`]).
     Operation(Operation<'a, io::Result<Backing>>),
 }
 
@@ -258,12 +394,7 @@ impl<'a> Receive<'a> {
     fn start(reader: &'a mut driver::ReadHalf, home: &'a Cleanup) -> Result<Self, Refused<()>> {
         let form = submit_any((), |driver, ()| {
             if driver.by_record(reader)? {
-                return Ok(Form::Record {
-                    home,
-                    cancelled: Cell::new(false),
-                    waits: Cell::new(false),
-                    done: false,
-                });
+                return Ok(Form::Record(Wait::new(home)));
             }
             driver
                 .home_call(|driver| driver.recv_selected(reader))
@@ -280,14 +411,7 @@ impl<'a> Receive<'a> {
     pub fn cancel(&self) {
         match &self.form {
             Form::Operation(operation) => operation.cancel(),
-            Form::Record {
-                home, cancelled, waits, ..
-            } => {
-                cancelled.set(true);
-                if waits.replace(false) {
-                    end_wait(home, true);
-                }
-            }
+            Form::Record(wait) => wait.cancel(),
         }
     }
 }
@@ -298,42 +422,9 @@ impl Future for Receive<'_> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut self.form {
             Form::Operation(operation) => Pin::new(operation).poll(cx),
-            Form::Record {
-                home,
-                cancelled,
-                waits,
-                done,
-            } => {
-                assert!(!*done, "a `Receive` was polled after it gave `Ready`");
-                let (resource, cancelled) = (home.resource(), cancelled.get());
-                crate::coop::poll(cx, |cx| {
-                    let polled = with_driver_task(cx.waker(), (), |driver, polled, ()| {
-                        driver.poll_record(resource, cancelled, || polled.task(), polled.waker())
-                    });
-                    match polled {
-                        Ok(Some(Poll::Pending)) => {
-                            waits.set(true);
-                            Poll::Pending
-                        }
-                        Ok(Some(Poll::Ready(output))) => {
-                            waits.set(false);
-                            *done = true;
-                            Poll::Ready(Ok(output))
-                        }
-                        Ok(None) | Err(()) => Poll::Ready(Err(driver::Ended)),
-                    }
-                })
-            }
-        }
-    }
-}
-
-impl Drop for Receive<'_> {
-    fn drop(&mut self) {
-        if let Form::Record { home, waits, .. } = &self.form
-            && waits.get()
-        {
-            end_wait(home, false);
+            Form::Record(wait) => wait.poll(cx, |driver, resource, cancelled, polled| {
+                driver.poll_record(resource, cancelled, || polled.task(), polled.waker())
+            }),
         }
     }
 }
@@ -343,10 +434,11 @@ impl Drop for Receive<'_> {
 /// [`Driver::send`](crate::driver::Driver::send), and it stays on the thread of its home.
 ///
 /// On io_uring, the send is no operation of the driver: the record of the stream keeps the lease
-/// until the terminal event of the send, and the completion wakes the future. A drop of the future
-/// does not cancel the send, which runs on, and [`Transmit::cancel`] asks the kernel to cancel it.
-/// A send of a direction that failed, a send on epoll, and a send while the record holds a dropped
-/// send that runs are operations of the driver.
+/// until the terminal event of the send, and the completion wakes the future. On epoll and kqueue, the
+/// call sends at once, and only bytes that wait for room in the socket need an operation of the driver. A drop
+/// of the future does not cancel the send, which runs on, and [`Transmit::cancel`] asks the kernel to cancel it.
+/// A send on IOCP, a send of a direction that failed, and a send while the record holds a dropped send
+/// that runs are operations of the driver.
 #[derive(Debug)]
 pub struct Transmit<'a> {
     form: Sending<'a>,
@@ -365,6 +457,8 @@ enum Each {
 /// How a [`Transmit`] sends.
 #[derive(Debug)]
 enum Sending<'a> {
+    /// Each byte of the lease went in the call. The poll takes the lease.
+    Whole(Option<Lease>),
     /// The record of the stream of `home` holds the send, with no operation.
     Record { home: &'a Cleanup, done: bool },
     /// An operation of the driver.
@@ -385,10 +479,11 @@ impl<'a> Transmit<'a> {
             Each::Byte => driver::Kind::SendAll,
         };
         let form = submit(lease, |driver, lease| match driver.send_record(writer, lease, kind) {
-            Ok(()) => Ok(Sending::Record { home, done: false }),
-            Err(lease) => match all {
+            Ok(None) => Ok(Sending::Record { home, done: false }),
+            Ok(whole) => Ok(Sending::Whole(whole)),
+            Err((lease, went)) => match all {
                 Each::Send => driver.send(writer, lease),
-                Each::Byte => driver.send_all(writer, lease),
+                Each::Byte => driver.send_rest(writer, lease, went),
             }
             .map(|send| Sending::Operation(Operation::home(send))),
         })?;
@@ -410,7 +505,7 @@ impl<'a> Transmit<'a> {
                     home.post(driver::Mark::SendCancelled);
                 }
             }
-            Sending::Record { done: true, .. } => {}
+            Sending::Whole(_) | Sending::Record { done: true, .. } => {}
         }
     }
 }
@@ -420,6 +515,10 @@ impl Future for Transmit<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut self.form {
+            Sending::Whole(lease) => crate::coop::poll(cx, |_| {
+                let lease = lease.take().expect("a `Transmit` was polled after it gave `Ready`");
+                Poll::Ready(Ok((Ok(lease.bytes().len()), lease)))
+            }),
             Sending::Operation(operation) => Pin::new(operation).poll(cx),
             Sending::Record { home, done } => {
                 assert!(!*done, "a `Transmit` was polled after it gave `Ready`");
@@ -480,8 +579,7 @@ impl ReadHalf<'_> {
     ///
     /// As for [`TcpStream::recv`].
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let read = &mut *self.read;
-        submit(buffer, |driver, buffer| driver.recv(read, buffer)).map(Operation::home)
+        receive(self.read, self.home, buffer, &STREAM)
     }
 
     /// Receives into a buffer that the kernel selects from the provided buffers of the worker, as
@@ -701,13 +799,82 @@ impl Future for SendWait<'_> {
     }
 }
 
+/// The receive of a poll form that waits, which its resource keeps between two polls.
+#[derive(Debug)]
+struct Kept {
+    kind: driver::Kind,
+    /// With none, the record of the resource keeps the waiter, as for [`Wait`].
+    operation: Option<Completion>,
+}
+
+/// Ends the receive that a poll form keeps on the resource of `home`, as the drop of its future does: each other
+/// receive of the resource calls it first.
+fn end_kept(kept: &mut Option<Kept>, home: &Cleanup) {
+    if kept.take().is_some_and(|kept| kept.operation.is_none()) {
+        end_wait(home, false);
+    }
+}
+
+/// Polls a receive of `receives` for a poll form, as [`poll_kept`] does with its operation. The receive of another form
+/// ends first.
+fn poll_own<'a, T>(
+    kept: &mut Option<Kept>,
+    home: &Cleanup,
+    cx: &mut Context<'_>,
+    receives: &Receives<T>,
+    start: impl FnOnce(&mut Driver, Polled<'_, '_>) -> Result<Started<'a, T>, Refused<()>>,
+) -> Poll<Result<T, Refused<()>>> {
+    if kept.as_ref().is_some_and(|kept| kept.kind != receives.kind) {
+        end_kept(kept, home);
+    }
+    let mut operation = kept.take().and_then(|kept| kept.operation);
+    let polled = poll_kept(&mut operation, cx, receives.output, start);
+    *kept = polled.is_pending().then_some(Kept {
+        kind: receives.kind,
+        operation,
+    });
+    polled
+}
+
+/// Polls a receive of `reader`, the read half of the resource of `home`, into the buffer of `buffer` for a poll form. A
+/// receive that waits with no operation leaves the buffer there.
+fn poll_receive<T, B: Into<Option<Backing>> + From<Backing>>(
+    kept: &mut Option<Kept>,
+    (reader, home): (&mut driver::ReadHalf, &Cleanup),
+    cx: &mut Context<'_>,
+    buffer: &mut Option<B>,
+    calls: &Calls<T, B>,
+) -> Poll<Result<T, Refused<()>>> {
+    poll_own(kept, home, cx, &calls.receives, |driver, polled| {
+        let taken = buffer.take().ok_or(Refused::new(Reason::Buffers, ()))?;
+        let resource = home.resource();
+        if driver.reads_direct(resource) {
+            let mut loan = taken.into().map(WriteLoan::new);
+            let received = driver.poll_direct(resource, &mut loan, &calls.receives, || polled.task(), polled.waker());
+            *buffer = loan.map(|loan| loan.into_inner().into());
+            return received.map(Started::Record).ok_or(Refused::new(Reason::Resource, ()));
+        }
+        driver
+            .home_call(|driver| (calls.start)(driver, reader, taken))
+            .map(Started::Operation)
+            .map_err(|refused| refused.map(|taken| *buffer = Some(taken)))
+    })
+}
+
+/// What a poll form started.
+enum Started<'a, T> {
+    Operation(driver::Operation<'a, T>),
+    /// The poll of a receive with no operation.
+    Record(Poll<T>),
+}
+
 /// Polls the operation that `kept` holds, after `start` starts it when `kept` holds none. The
 /// operation stays in `kept` until it has its result, from which `make` makes the output.
 fn poll_kept<'a, T>(
     kept: &mut Option<Completion>,
     cx: &mut Context<'_>,
     make: impl FnOnce(i32, &mut Held) -> Option<T>,
-    start: impl FnOnce(&mut Driver) -> Result<driver::Operation<'a, T>, Refused<()>>,
+    start: impl FnOnce(&mut Driver, Polled<'_, '_>) -> Result<Started<'a, T>, Refused<()>>,
 ) -> Poll<Result<T, Refused<()>>> {
     // The output has its place here, and each layer below gives only a state.
     let mut output = Poll::Pending;
@@ -715,8 +882,11 @@ fn poll_kept<'a, T>(
         with_driver_task(cx.waker(), (), |driver, polled, ()| {
             let operation = match kept {
                 Some(operation) => operation,
-                None => match driver.home_call(start) {
-                    Ok(started) => kept.insert(started.into_completion()),
+                None => match start(driver, polled) {
+                    Ok(Started::Operation(started)) => kept.insert(started.into_completion()),
+                    Ok(Started::Record(received)) => {
+                        return received.map(|received| put(&mut output, Poll::Ready(Ok(received))));
+                    }
                     Err(refused) => {
                         put(&mut output, Poll::Ready(Err(refused)));
                         return Poll::Ready(());

@@ -271,8 +271,9 @@ Dropping the socket closes it even when no operation slot is free.
 
 Use these methods to borrow the socket only during each call. The socket keeps the operation and its latest waker between polls.
 
-- `socket.poll_recv_from(cx, &mut spare)` takes the buffer from `spare: Option<Backing>` when the receive starts.
-  An empty spare at that point gives `Reason::Buffers`. The result includes the buffer, even on an I/O error.
+- `socket.poll_recv_from(cx, &mut spare)` takes the buffer from `spare: Option<Backing>` at the first poll or when the
+  datagram comes, by the backend. An empty spare at that point gives `Reason::Buffers`. The result includes the buffer,
+  even on an I/O error.
 - `socket.poll_recv_selected_from(cx)` needs no spare buffer. Use
   `let (facts, buffer) = poll_fn(|cx| socket.poll_recv_selected_from(cx)).await??;` to wait for the next datagram.
 - `socket.poll_send_batch(cx, &mut batch)` takes the batch. On completion it restores the batch and reports the count sent or an error.
@@ -320,11 +321,11 @@ The starting worker's driver keeps each operation until it ends. Any worker can 
 The next operation in that direction can then start on the new worker.
 Two calls need no operation when no earlier operation of their direction runs. `Operation::id()` then gives `None`:
 
-- On Linux, `recv_from` waits in the [readiness queue](scheduling.md#the-turn-of-a-movable-worker) of the workers, as a [stream receive](tcp.md#use-tcp-from-a-movable-task) does.
+- On Linux and macOS, a receive waits in the [readiness queue](scheduling.md#the-turn-of-a-movable-worker) of the workers, as a [stream receive](tcp.md#use-tcp-from-a-movable-task) does.
 - On Linux and macOS, `send_to` ends in its call when the socket takes the datagram, or refuses it, with no wait.
 
 A send batch stays together as one operation. On io_uring, each datagram uses one linked entry.
 The same [drop rules](#dropped-forgotten-and-cancelled-operations) apply.
 
-Use `poll_recv_selected_from` for a single receive from the starting worker's pool.
+Use `poll_recv_selected_from` for a single receive into a buffer of the worker.
 For multishot or `recv_batch`, use a local socket or the driver.

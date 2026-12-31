@@ -508,7 +508,7 @@ impl core::error::Error for TimerError {
 ///     let mut listener = TcpListener::bind("127.0.0.1:0".parse()?, TcpOptions::default())?.await??;
 ///     let address = listener.local_addr();
 ///     let accept = listener.accept()?;
-///     let id = accept.id();
+///     let id = accept.id().ok_or("no operation")?;
 ///     control(|c| c.hold(id))?;
 ///     let client = TcpStream::connect(address, TcpOptions::default())?.await??;
 ///     control(|c| c.deliver(id))?;

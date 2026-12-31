@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{Copied, FileAdapter, Running, STAGE, TcpAdapter};
 use crate::capacity::Budget;
-use crate::driver::{Backend, Config, Delivery, OpenOptions, OperationId, TcpOptions};
+use crate::driver::{Backend, Config, Delivery, OpenOptions, TcpOptions};
 use crate::runtime::{Builder, ReceiveBuffers, Runtime};
 use crate::task::control;
 use crate::task::yield_now;
@@ -94,11 +94,6 @@ impl Drop for Scratch {
 /// Polls `future` one time.
 async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
-}
-
-/// The identity of an operation that runs. Only a movable operation can have none.
-fn running(id: impl Into<Option<OperationId>>) -> OperationId {
-    id.into().unwrap()
 }
 
 /// The bytes of each stream.
@@ -354,7 +349,7 @@ fn a_dropped_adapter_keeps_the_buffer_of_its_read_until_the_completion() {
         let Some(Running::Read(read)) = &adapter.running else {
             panic!("no read runs");
         };
-        let id = running(read.id());
+        let id = read.id().unwrap();
         control(|c| c.hold(id)).unwrap();
         while control(|c| Ok(c.posted(id)?.next().is_none())).unwrap() {
             yield_now().await;

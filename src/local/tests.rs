@@ -46,7 +46,7 @@ use crate::driver::{
 use crate::driver::{ChildOptions, End, Escalation, Signal};
 #[cfg(unix)]
 use crate::runtime::GroupError;
-use crate::runtime::{Runtime, WorkerId};
+use crate::runtime::{ReceiveBuffers, Runtime, WorkerId};
 use crate::task;
 use crate::task::tests::wake_after;
 use crate::task::yield_now;
@@ -377,6 +377,35 @@ fn bytes_cross_local_tcp_streams_and_their_halves(backend: Backend) {
         .unwrap();
 }
 
+/// A worker whose tasks are always ready still takes the events of its sockets: a receive ends while another task
+/// yields again and again.
+fn a_receive_ends_while_another_task_is_always_ready(backend: Backend) {
+    const LIMIT: Duration = Duration::from_secs(10);
+    let runtime = Runtime::builder()
+        .driver(Config::new().backend(backend))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let (_listener, mut server, mut client) = pair().await;
+            let start = Instant::now();
+            let busy = task::spawn_local(async move {
+                while start.elapsed() < LIMIT {
+                    yield_now().await;
+                }
+            });
+            let receive = server.recv(buffer()).unwrap();
+            drop(client.send(Lease::from(b"ping".to_vec())).unwrap().await.unwrap());
+            assert_eq!(receive.await.unwrap().1.bytes(), b"ping");
+            assert!(
+                start.elapsed() < LIMIT,
+                "the receive waited for the end of the other task"
+            );
+            busy.unwrap().cancel();
+        })
+        .unwrap();
+}
+
 /// A local stream receives into the provided buffers of the driver of its owner, with one
 /// submission for each receive and with the multishot receive of its stream, and the bytes come
 /// in order. A runtime with no provided buffers refuses the receive with `Reason::Buffers`.
@@ -410,6 +439,57 @@ fn a_local_stream_receives_into_the_provided_buffers_of_its_owner(backend: Backe
             assert_eq!(server.recv_selected().unwrap_err().reason(), Reason::Buffers);
         })
         .unwrap();
+}
+
+/// A stream with more bytes than its task takes at one time holds the one buffer of its worker at each turn, and takes
+/// it again as soon as it drops. A receive of another stream that waits for the buffer gets it first: with no order, it
+/// would wait until the busy stream is empty.
+fn a_receive_that_waits_for_a_buffer_comes_before_a_busy_stream(backend: Backend) {
+    for shot in [Shot::Single, Shot::Multi] {
+        let budget = Budget::new(NonZeroU64::new(1 << 30).unwrap());
+        let runtime = Runtime::builder()
+            .driver(Config::new().backend(backend).receives(shot))
+            .receive_buffers(ReceiveBuffers::new(NonZeroU32::MIN, Layout::new::<[u8; 64]>()))
+            .budget(budget.clone())
+            .build()
+            .unwrap();
+        runtime
+            .block_on(async {
+                let (_listener, mut busy, mut source) = pair().await;
+                let (_other, mut stream, mut client) = pair().await;
+                for (from, bytes) in [(&mut source, vec![7; 64 * 64]), (&mut client, b"waits".to_vec())] {
+                    let (sent, _lease) = from.send_all(Lease::from(bytes)).unwrap().await.unwrap();
+                    sent.unwrap();
+                }
+                // After its first byte, the other bytes of the stream are in the socket too.
+                let (first, _byte) = stream
+                    .recv(Backing::from(Vec::with_capacity(1)))
+                    .unwrap()
+                    .await
+                    .unwrap();
+                assert_eq!(first.unwrap(), 1);
+                let mut held = busy.recv_selected().unwrap().await.unwrap().unwrap();
+                let received = Rc::new(Cell::new(0));
+                let waiter = {
+                    let received = Rc::clone(&received);
+                    task::spawn_local(async move {
+                        let buffer = stream.recv_selected().unwrap().await.unwrap().unwrap();
+                        received.set(buffer.bytes().len());
+                    })
+                    .unwrap()
+                };
+                // The budget pays for no other buffer.
+                let _rest = budget.reserve(budget.available()).unwrap();
+                for _ in 0..8 {
+                    yield_now().await;
+                    drop(held);
+                    held = busy.recv_selected().unwrap().await.unwrap().unwrap();
+                }
+                assert_eq!(received.get(), 4, "the busy stream took each free buffer with {shot:?}");
+                waiter.await.unwrap();
+            })
+            .unwrap();
+    }
 }
 
 /// A receive that the root submits and polls, and that a task then awaits, wakes that task at its
@@ -506,14 +586,10 @@ fn a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte(backe
                 let (sent, _lease) = client.send(Lease::from(bytes.to_vec())).unwrap().await.unwrap();
                 assert_eq!(sent.unwrap(), bytes.len());
             }
-            // The next receive gets the bytes that woke the dropped receive, and the later receives
-            // get the rest in order.
+            // The next receives get the bytes that woke the dropped receive, and then the rest in order.
             let mut received = Vec::new();
             while received.len() < b"keptfirstsecond".len() {
                 let buffer = read.recv_selected().unwrap().await.unwrap().unwrap();
-                if received.is_empty() {
-                    assert_eq!(buffer.bytes(), b"kept");
-                }
                 received.extend_from_slice(buffer.bytes());
             }
             assert_eq!(received, b"keptfirstsecond");
@@ -598,7 +674,7 @@ fn a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive(backe
 /// A task that owns a UDP socket across its polls, as a QUIC driver does, keeps a receive and a
 /// batch send in flight on it and borrows it only in each poll. The socket keeps the receive while
 /// the send runs, each datagram of the batch reaches a receive, and the batch comes back for the
-/// next send. A poll form that ends its receive at `Pending` has no buffer for its next poll and
+/// next send. A poll form that ends its receive at `Pending`, and keeps the buffer, has none for its next poll and
 /// refuses.
 fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: Backend) {
     let runtime = Runtime::builder()
@@ -615,10 +691,7 @@ fn a_local_udp_socket_keeps_its_polled_receive_and_send_between_polls(backend: B
             let own = socket.local_addr();
             let mut spare = Some(buffer());
             let polled = poll_fn(|cx| Poll::Ready(socket.poll_recv_from(cx, &mut spare))).await;
-            assert!(
-                polled.is_pending() && spare.is_none(),
-                "the receive waits with the buffer"
-            );
+            assert!(polled.is_pending(), "no datagram came before the send");
             let mut batch = crate::driver::Datagrams::with_capacity(2);
             for bytes in [b"one", b"two"] {
                 batch.push(Datagram::new(Lease::from(bytes.to_vec()), own));
@@ -834,15 +907,22 @@ fn a_cancelled_or_dropped_local_send_keeps_the_order_of_the_stream(backend: Back
                 0
             };
 
-            // Off Windows the window stays closed, and a short send waits. On Windows the peer read
-            // the cancelled send, so only a send of a whole fill waits, and it goes whole.
+            // Off Windows the window stays closed. The socket can still take short sends into its last room, and
+            // then one waits. On Windows the peer read the cancelled send, so only a send of a whole fill waits,
+            // and it goes whole.
             let len = if cfg!(target_os = "windows") { FILL } else { 8 };
-            let mut dropped = write.send(Lease::from(vec![8; len])).unwrap();
-            let polled = poll_fn(|cx| Poll::Ready(Pin::new(&mut dropped).poll(cx).is_pending())).await;
-            assert!(polled, "the send waits for room");
+            let dropped = loop {
+                assert!(sent < 16 * FILL, "a short send waits for room");
+                let mut send = write.send(Lease::from(vec![8; len])).unwrap();
+                sent += len;
+                match poll_fn(|cx| Poll::Ready(Pin::new(&mut send).poll(cx))).await {
+                    Poll::Ready(output) => assert_eq!(output.unwrap().0.unwrap(), len),
+                    Poll::Pending => break send,
+                }
+            };
             drop(dropped);
             let next = write.send(Lease::from(b"next".to_vec())).unwrap();
-            let rest = sent + len + 4 - read;
+            let rest = sent + 4 - read;
             let reader = drain(peer, rest);
             assert_eq!(next.await.unwrap().0.unwrap(), 4);
             let (total, last) = reader.join().unwrap();
@@ -978,7 +1058,8 @@ fn a_stream_after_its_block_on_refuses_and_gives_its_buffer_back(backend: Backen
 
 /// A receive that a `block_on` started ends with `Ended` at a poll outside that owner, and does not
 /// wait: no turn of its driver comes there, so a wait would never end. A selected receive with the
-/// multishot receive of its stream and a send of a stream, which use its record, do the same.
+/// multishot receive of its stream and a send of a stream, which use its record, do the same. With no
+/// ring, the socket took the bytes of the send at the call, so the poll gives their count.
 fn a_receive_polled_outside_its_owner_ends_and_does_not_wait(backend: Backend) {
     let runtime = Runtime::builder()
         .driver(Config::new().backend(backend))
@@ -1003,7 +1084,12 @@ fn a_receive_polled_outside_its_owner_ends_and_does_not_wait(backend: Backend) {
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     assert_matches!(Pin::new(&mut receive).poll(&mut cx), Poll::Ready(Err(_)));
     assert_matches!(Pin::new(&mut selected).poll(&mut cx), Poll::Ready(Err(_)));
-    assert_matches!(Pin::new(&mut send).poll(&mut cx), Poll::Ready(Err(_)));
+    let sent = Pin::new(&mut send).poll(&mut cx);
+    if matches!(backend, Backend::Epoll | Backend::Kqueue) {
+        assert_matches!(sent, Poll::Ready(Ok((Ok(1), _))));
+    } else {
+        assert_matches!(sent, Poll::Ready(Err(_)));
+    }
 }
 
 /// A stream that drops while its owner runs closes, so its peer reads the end of the stream before
@@ -1055,13 +1141,13 @@ fn a_listener_whose_close_finds_no_free_slot_closes_as_at_its_drop(backend: Back
                 .unwrap()
                 .unwrap();
             let address = listener.local_addr();
-            let mut socket = UdpSocket::bind(loopback(), UdpOptions::default())
+            let mut other = TcpListener::bind(loopback(), TcpOptions::default())
                 .unwrap()
                 .await
                 .unwrap()
                 .unwrap();
-            // A receive that no datagram ends holds the one operation slot.
-            let _receive = socket.recv_from(buffer()).unwrap();
+            // An accept that no connection ends holds the one operation slot.
+            let _accept = other.accept().unwrap();
             assert_eq!(listener.close().unwrap_err(), Reason::Operations);
             assert!(
                 std::net::TcpListener::bind(address).is_ok(),
@@ -1767,7 +1853,9 @@ backends! {
     a_local_send_queue_sends_the_rest_of_a_short_send_with_no_call,
     a_queued_send_keeps_its_slot_until_the_kernel_took_its_last_byte,
     bytes_cross_local_tcp_streams_and_their_halves,
+    a_receive_ends_while_another_task_is_always_ready,
     a_local_stream_receives_into_the_provided_buffers_of_its_owner,
+    a_receive_that_waits_for_a_buffer_comes_before_a_busy_stream,
     a_receive_that_another_task_awaits_wakes_that_task,
     a_dropped_or_cancelled_selected_receive_of_a_local_stream_loses_no_byte,
     a_task_sends_on_a_stream_while_another_task_waits_in_its_polled_receive,

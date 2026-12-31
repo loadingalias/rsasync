@@ -12,9 +12,10 @@
 //! A poll of a time ([`ELAPSED`]) is a one-shot timer (`EVFILT_TIMER` with `NOTE_USECONDS`), whose
 //! identifier is the descriptor of its entry.
 //!
-//! The selector reports each event with the `poll` bit of its filter: `POLLIN` for `EVFILT_READ`,
-//! `POLLOUT` for `EVFILT_WRITE`, [`EXITED`] for `EVFILT_PROC`, and [`ELAPSED`] for `EVFILT_TIMER`. The declarations agree with `sys/event.h` and
-//! `sys/_types/_timespec.h` of the macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
+//! The selector reports each event with the `poll` bit of its filter: `POLLIN` for `EVFILT_READ`, with `POLLRDHUP`
+//! at the end of the peer and `POLLPRI` for urgent data, `POLLOUT` for `EVFILT_WRITE`, [`EXITED`] for `EVFILT_PROC`,
+//! and [`ELAPSED`] for `EVFILT_TIMER`. The declarations agree with `sys/event.h` and `sys/_types/_timespec.h` of the
+//! macOS 27.2 SDK (`MacOSX27.2.sdk`) on aarch64.
 
 use core::ffi::{c_int, c_long, c_uint};
 use core::mem::{offset_of, size_of};
@@ -24,9 +25,13 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
 use super::sys::{F_SETFD, FD_CLOEXEC, fcntl};
-use super::{DEADLINE, ELAPSED, EXITED, POLLIN, POLLOUT, WAKE};
+use super::{DEADLINE, ELAPSED, EXITED, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, WAKE};
+#[cfg(movable_io)]
+use crate::clock::Until;
 use crate::driver::{Half, out_of_memory};
 use crate::memory::Arc;
+#[cfg(movable_io)]
+use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::time::Suspend;
 
 /// The kqueue of a poller. A clone refers to the same kqueue.
@@ -40,8 +45,17 @@ impl Selector {
     /// # Errors
     ///
     /// The error of `kqueue`, of `fcntl`, or of the registration of `wake`.
-    #[expect(unsafe_code, reason = "the C library returns a new descriptor")]
     pub(super) fn new(wake: BorrowedFd<'_>) -> io::Result<Self> {
+        let selector = Self::empty()?;
+        let pipe = registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE);
+        let notify = registration(0, EVFILT_USER, EV_ADD | EV_CLEAR, super::NOTIFY);
+        selector.apply(&[pipe, notify])?;
+        Ok(selector)
+    }
+
+    /// A new kqueue with no registration, which closes at an exec.
+    #[expect(unsafe_code, reason = "the C library returns a new descriptor")]
+    fn empty() -> io::Result<Self> {
         // SAFETY: the call takes no pointer.
         let fd = unsafe { kqueue() };
         if fd < 0 {
@@ -53,11 +67,7 @@ impl Selector {
         if unsafe { fcntl(fd.as_raw_fd(), F_SETFD, FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let selector = Self(Arc::try_new(fd).map_err(out_of_memory)?);
-        let pipe = registration(wake.as_raw_fd(), EVFILT_READ, EV_ADD, WAKE);
-        let notify = registration(0, EVFILT_USER, EV_ADD | EV_CLEAR, super::NOTIFY);
-        selector.apply(&[pipe, notify])?;
-        Ok(selector)
+        Arc::try_new(fd).map(Self).map_err(out_of_memory)
     }
 
     /// Wake a waiter without a byte in the pipe. The kernel clears the event on delivery.
@@ -87,7 +97,8 @@ impl Selector {
             };
             return self.apply(&[registration(fd, filter, flags, data)]);
         }
-        let changes = [EVFILT_READ, EVFILT_WRITE].map(|filter| registration(fd, filter, flags, data));
+        let mut changes = [EVFILT_READ, EVFILT_WRITE].map(|filter| registration(fd, filter, flags, data));
+        changes[0].fflags = NOTE_OOB;
         let added = self.apply(&changes);
         if added.is_err() {
             self.delete(fd);
@@ -210,20 +221,105 @@ impl Timer {
         let clock = until.instant.domain().suspend();
         let at = until.instant.as_nanos();
         // On error the kernel might have consumed the change. Arm it again on the next wait.
-        let change = (self.0.take() != Some((clock, at))).then(|| {
-            let continuous = match clock {
-                Suspend::Advances => NOTE_MACH_CONTINUOUS_TIME,
-                Suspend::Pauses => 0,
-            };
-            Event {
-                fflags: NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL | continuous,
-                data: i64::try_from(crate::clock::mach_ticks(at)).unwrap_or(i64::MAX),
-                ..registration(DEADLINE_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, DEADLINE)
-            }
-        });
+        let change = (self.0.take() != Some((clock, at))).then(|| alarm(clock, at));
         let count = selector.wait_with(events, change.as_slice(), 0, None)?;
         self.0 = Some((clock, at));
         Ok(count)
+    }
+}
+
+/// The change that arms the timer of a timed wait for the time `at` of `clock`, in nanoseconds.
+fn alarm(clock: Suspend, at: u64) -> Event {
+    let continuous = match clock {
+        Suspend::Advances => NOTE_MACH_CONTINUOUS_TIME,
+        Suspend::Pauses => 0,
+    };
+    Event {
+        fflags: NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL | continuous,
+        data: i64::try_from(crate::clock::mach_ticks(at)).unwrap_or(i64::MAX),
+        ..registration(DEADLINE_TIMER, EVFILT_TIMER, EV_ADD | EV_ONESHOT, DEADLINE)
+    }
+}
+
+/// The selector that the workers of a movable pool share (`driver::ready`).
+#[cfg(movable_io)]
+pub(in crate::driver) struct Shared {
+    selector: Selector,
+    /// The time and the clock of the timer of a timed wait, or 0. One worker waits at one time, and it alone uses it.
+    armed: AtomicU64,
+}
+
+#[cfg(movable_io)]
+impl Shared {
+    /// # Errors
+    ///
+    /// The error of `kqueue` or of `fcntl`.
+    pub(in crate::driver) fn new() -> io::Result<Self> {
+        Ok(Self {
+            selector: Selector::empty()?,
+            armed: AtomicU64::new(0),
+        })
+    }
+
+    /// Adds the socket `fd`: new data, urgent data, and the end of its peer each give an event with `data`. The
+    /// close of `fd` removes it.
+    pub(in crate::driver) fn add(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        self.selector.apply(&[Event {
+            fflags: NOTE_OOB,
+            ..registration(fd, EVFILT_READ, EV_ADD | EV_CLEAR, data)
+        }])
+    }
+
+    /// Adds the kqueue `fd` of a worker, disarmed: it gives no event.
+    pub(in crate::driver) fn join(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        (self.selector).apply(&[registration(fd, EVFILT_READ, EV_ADD | EV_DISPATCH | EV_DISABLE, data)])
+    }
+
+    /// The kqueue `fd` of a worker gives no event until its next arm.
+    pub(in crate::driver) fn disarm(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        self.selector.apply(&[registration(fd, EVFILT_READ, EV_DISABLE, data)])
+    }
+
+    /// Takes the events that wait, or waits for them until `until`, at most for `most`. Gives their number. First, it
+    /// arms the kqueue of a worker, with its data: it gives one event, which disarms it, while it holds an event.
+    /// A change that the kernel refuses is an event with the data of that change, so the worker makes it again.
+    ///
+    /// # Errors
+    ///
+    /// An error of `kevent64`, such as `Interrupted`.
+    pub(in crate::driver) fn wait(
+        &self,
+        arm: Option<(RawFd, u64)>,
+        until: Option<Until>,
+        most: Option<Duration>,
+        events: &mut [Event],
+    ) -> io::Result<u32> {
+        let looks = most == Some(Duration::ZERO) || until.is_some_and(|until| until.remaining().is_zero());
+        let arm = arm.map(|(fd, data)| registration(fd, EVFILT_READ, EV_ENABLE, data));
+        let timer = until.filter(|_| !looks).and_then(|until| {
+            let (clock, at) = (until.instant.domain().suspend(), until.instant.as_nanos());
+            let time = at << 1 | u64::from(clock == Suspend::Advances);
+            // Ordering: `Relaxed`: the seat orders the workers.
+            (self.armed.load(Ordering::Relaxed) != time).then(|| (alarm(clock, at), time))
+        });
+        let mut changes = [Event::default(); 2];
+        let mut count = 0;
+        for change in arm.into_iter().chain(timer.map(|(change, _)| change)) {
+            changes[count] = change;
+            count += 1;
+        }
+        if timer.is_some() {
+            // An error can come before or after the change.
+            self.armed.store(0, Ordering::Relaxed);
+        }
+        let flags = if looks { KEVENT_FLAG_IMMEDIATE } else { 0 };
+        let taken = self.selector.wait_with(events, &changes[..count], flags, None)?;
+        if let Some((_, time)) = timer
+            && !events[..taken].iter().any(|event| event.udata == DEADLINE)
+        {
+            self.armed.store(time, Ordering::Relaxed);
+        }
+        Ok(u32::try_from(taken).unwrap_or(u32::MAX))
     }
 }
 
@@ -253,6 +349,9 @@ impl OneShots {
 /// The data of the registration of `event`, and its events as `poll` bits.
 fn decode(event: Event) -> (u64, u32) {
     let events = match event.filter {
+        // An end has an error number in place of the notes.
+        EVFILT_READ if event.flags & EV_EOF != 0 => POLLIN | POLLRDHUP,
+        EVFILT_READ if event.fflags & NOTE_OOB != 0 => POLLIN | POLLPRI,
         EVFILT_READ => POLLIN,
         EVFILT_WRITE => POLLOUT,
         EVFILT_PROC => EXITED,
@@ -307,7 +406,7 @@ unsafe extern "C" {
 /// A change or an event in the layout of `struct kevent64_s`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Event {
+pub(in crate::driver) struct Event {
     /// The identifier of the event: a descriptor, or the identifier of a user event.
     ident: u64,
     filter: i16,
@@ -318,6 +417,14 @@ pub(super) struct Event {
     /// The data of the registration, which the kernel does not read.
     udata: u64,
     ext: [u64; 2],
+}
+
+#[cfg(movable_io)]
+impl Event {
+    /// The data of its registration, and its events as `poll` bits.
+    pub(in crate::driver) fn parts(self) -> (u64, u32) {
+        decode(self)
+    }
 }
 
 /// `struct timespec`, with a `long` for each field on aarch64.
@@ -347,8 +454,18 @@ const EVFILT_USER: i16 = -10;
 const NOTE_TRIGGER: u32 = 0x0100_0000;
 const EV_ADD: u16 = 0x0001;
 const EV_DELETE: u16 = 0x0002;
+#[cfg(movable_io)]
+const EV_ENABLE: u16 = 0x0004;
+#[cfg(movable_io)]
+const EV_DISABLE: u16 = 0x0008;
 const EV_ONESHOT: u16 = 0x0010;
 const EV_CLEAR: u16 = 0x0020;
+/// The delivery of an event disables its registration.
+#[cfg(movable_io)]
+const EV_DISPATCH: u16 = 0x0080;
+const EV_EOF: u16 = 0x8000;
+/// The `fflags` of `EVFILT_READ` for urgent data in the socket.
+const NOTE_OOB: u32 = 0x2;
 /// The `fflags` of `EVFILT_PROC` for the exit of the process, and of `EVFILT_TIMER` for a time in
 /// microseconds.
 const NOTE_EXIT: u32 = 0x8000_0000;

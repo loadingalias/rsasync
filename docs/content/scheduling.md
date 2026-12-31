@@ -17,7 +17,8 @@ work, and then the next turn starts:
 5. When a task is ready or more timers are due, it turns its driver with no wait: one bounded turn,
    as `Driver::turn` does. On io_uring, the turn submits the pushed entries, and it enters the
    kernel when the kernel holds deferred work for the ring (the task-run flag). Thus a receive
-   whose data came completes while other tasks keep the owner busy.
+   whose data came completes while other tasks keep the owner busy. On epoll, kqueue, and IOCP, an
+   owner with ready tasks looks at its events at most each 10 µs.
 6. When nothing is ready, the owner waits in one call of its driver. The call first does the work
    that the polls left, such as a close, and it does not wait if that work makes a task ready. The
    wait submits the pushed entries in its one entry of the kernel, so an owner that waits after each
@@ -83,7 +84,7 @@ worker found no task, it waits as step 6 says, until a wake, a spawn, or another
 wait. Only a worker that waits is idle. A worker that runs a local task is not idle, so a wake of
 the pool goes to a worker that waits, and that worker can steal the movable tasks of the busy one.
 
-On Linux, the movable workers share one queue of the readiness events of their sockets. One worker
+On Linux and macOS, the movable workers share one queue of the readiness events of their sockets. One worker
 reads it at a time. A worker that runs tasks looks there when it turns its driver. A worker with no
 task reads it before it steals. While few workers run, one that wakes for a task takes that task first. A
 worker that goes idle waits at the queue when no other one does. So an event wakes one worker, and each

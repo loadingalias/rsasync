@@ -8,7 +8,7 @@
 use std::io;
 use std::path::Path;
 
-use super::{Each, Home, Homed, Operation, ReadHalf, Transmit, WriteHalf, call, submit};
+use super::{Each, Home, Homed, Operation, ReadHalf, STREAM, Transmit, WriteHalf, call, receive, submit};
 use crate::buffer::{Backing, Lease};
 use crate::driver::{self, Cleanup, Closed, Driver, Peer, Reason, Refused, Regions, Shared, Stale};
 use crate::sync::Arc;
@@ -133,8 +133,7 @@ impl IpcStream {
     /// A refusal, with the buffer, when the driver has no room for the operation, when no driver
     /// runs on this thread, or with `Reason::Resource` when the stream has another home.
     pub fn recv(&mut self, buffer: Backing) -> Result<Operation<'_, (io::Result<usize>, Backing)>, Refused<Backing>> {
-        let stream = &mut self.inner.resource;
-        submit(buffer, |driver, buffer| driver.recv(stream, buffer)).map(Operation::home)
+        receive(self.inner.resource.as_mut(), &self.inner.cleanup, buffer, &STREAM)
     }
 
     /// Sends the bytes of `lease`, as [`Driver::send`] does.

@@ -63,6 +63,8 @@ mod block_on;
 mod capability;
 mod completion;
 mod control;
+#[cfg(local_io)]
+mod direct;
 mod file;
 #[cfg(local_io)]
 mod home;
@@ -96,7 +98,7 @@ mod queue;
 mod range;
 #[cfg(unix)]
 mod readiness;
-#[cfg(all(movable_io, linux_kernel))]
+#[cfg(all(movable_io, unix))]
 mod ready;
 mod signal;
 mod sleep;
@@ -170,6 +172,8 @@ use sleep::Sleep;
 
 pub use capability::{Backend, Call, Durability, Feature, Features, Files, Report, Route, Shot};
 pub use control::{Control, ControlError, Delivery, OperationId};
+#[cfg(local_io)]
+pub(crate) use direct::{DATAGRAM, PIPE, Receives, SELECTED, SELECTED_DATAGRAM, STREAM};
 #[cfg(unix)]
 pub use file::Device;
 #[cfg(target_os = "windows")]
@@ -235,20 +239,20 @@ pub(crate) use plain::{
 pub(crate) use plain::{Single, opened_file as plain_opened_file};
 #[cfg(movable_io)]
 pub(crate) use plain::{connection as plain_connection, ipc_peer as plain_ipc_peer, made as plain_made};
-#[cfg(all(movable_io, linux_kernel))]
-pub(crate) use plain::{recv_from_now, recv_now};
 #[cfg(movable_io)]
 pub(crate) use process::{MovableChild, MovableExit, spawned_movable};
-#[cfg(all(movable_io, linux_kernel))]
+#[cfg(all(movable_io, unix))]
 pub(crate) use ready::{Events, ReadyQueue};
+#[cfg(all(movable_io, unix))]
+pub(crate) use tcp::ENOBUFS;
 #[cfg(local_io)]
-pub(crate) use tcp::{ReceivedBytes, received, refuse_leases};
+pub(crate) use tcp::{ReceivedBytes, refuse_leases};
 #[cfg(movable_io)]
-pub(crate) use tcp::{received_selected, sent, sent_all, sent_regions, shut};
+pub(crate) use tcp::{sent, sent_all, sent_regions, shut};
+#[cfg(any(local_io, movable_io))]
+pub(crate) use udp::sent_batch;
 #[cfg(movable_io)]
 pub(crate) use udp::sent_datagram;
-#[cfg(any(local_io, movable_io))]
-pub(crate) use udp::{received_datagram, selected_datagram, sent_batch};
 
 /// The owner of what an operation makes: the caller of the driver or a local type, whose resources
 /// the driver owns, or a movable type, which owns its descriptor, such as a file or a child.
@@ -557,9 +561,9 @@ impl Config {
 
     /// The resources, such as descriptors, that the driver can own at one time: at most 2^28. An accept
     /// waits while none is free. Three quarters of the resources of all workers also bound the accepted
-    /// connections of a runtime (`Startup::connections`). On Linux, each movable worker also adds this
-    /// number of sockets to the readiness queue that the movable workers share. A receive of a socket above
-    /// that number is an operation of the driver.
+    /// connections of a runtime (`Startup::connections`). On Linux and macOS, each movable worker also adds
+    /// this number of sockets to the readiness queue that the movable workers share. A receive of a socket
+    /// above that number is an operation of the driver.
     #[must_use]
     pub const fn resources(self, resources: u32) -> Self {
         Self { resources, ..self }
@@ -645,6 +649,9 @@ impl core::error::Error for Error {
 enum Enter {
     /// In the turn: [`Driver::turn`].
     Now,
+    /// In the turn of an owner with ready work: [`Driver::turn_busy`].
+    #[cfg(local_io)]
+    Busy,
     /// In the wait that follows a turn with no work, which submits and waits in one entry.
     AtWait,
 }
@@ -845,7 +852,7 @@ impl Held {
     }
 }
 
-#[cfg(all(movable_io, linux_kernel))]
+#[cfg(local_io)]
 impl Held {
     /// The resources of a receive that no driver records.
     #[cold]
@@ -1210,7 +1217,7 @@ impl Tag {
 
     /// Remember the group through resubmission and completion, even after cancellation.
     fn grouped(mut self, medium: Medium, report: &Report) -> Self {
-        if self.kind == Kind::Selected && medium == Medium::Stream && report.incremental_streams() {
+        if self.kind == Kind::Selected && medium.is_stream() && report.incremental_streams() {
             self.group = crate::uring::REGIONS;
         }
         self
@@ -1652,9 +1659,12 @@ struct Owned {
 /// What a resource of the driver is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Medium {
-    /// A stream socket or listener, TCP or Unix-domain: its operations are receives and sends.
+    /// A TCP stream or listener: its operations are receives and sends.
     #[default]
     Stream,
+    /// A Unix-domain stream or listener, with the operations of a TCP one.
+    #[cfg(unix)]
+    Unix,
     /// A pipe end: its operations are reads and writes, because a receive and a send need a
     /// socket. It has no half-close. On Windows, a named pipe of an IPC stream.
     Pipe,
@@ -1662,6 +1672,16 @@ enum Medium {
     Udp,
     /// A file or a directory: its operations are positional, and several run at one time.
     File,
+}
+
+impl Medium {
+    /// Whether the resource is a stream socket or a listener.
+    const fn is_stream(self) -> bool {
+        cfg_select! {
+            unix => matches!(self, Self::Stream | Self::Unix),
+            _ => matches!(self, Self::Stream),
+        }
+    }
 }
 
 impl Owned {
@@ -1886,7 +1906,8 @@ impl Resources {
         };
         #[cfg(all(linux_kernel, local_io))]
         self.arrived(listener, borrow(&fd));
-        match self.adopt(fd, Medium::Stream) {
+        let medium = self.get(listener).map_or(Medium::Stream, |listener| listener.medium);
+        match self.adopt(fd, medium) {
             Ok(stream) => {
                 self.slots[stream.index() as usize].ticket = arrival.ticket.take();
                 held.accepted = Some(stream);
@@ -2009,7 +2030,7 @@ impl Resources {
             if medium == Medium::Pipe && !pipe::set_nonblocking(fd.as_fd(), true) {
                 return Err((Reason::Register, fd));
             }
-            if mem::take(&mut self.fail_registration) || registrar.add(fd.as_fd(), token, _pipe).is_err() {
+            if mem::take(&mut self.fail_registration) || registrar.add(fd.as_fd(), token, medium, _pipe).is_err() {
                 return Err((Reason::Register, fd));
             }
         }
@@ -2715,7 +2736,7 @@ pub struct Driver {
     /// room in the queue. At most one entry for each operation.
     following: List<OpId>,
     /// The readiness queue of the pool of this worker, and its lane.
-    #[cfg(all(movable_io, linux_kernel))]
+    #[cfg(all(movable_io, unix))]
     ready: Option<(Arc<ReadyQueue>, u32)>,
     /// The pipe operations whose next entry the home pushes after the harvest, on a ring that waits
     /// for the readiness of a pipe first ([`tcp::Path::PipeAfterPoll`]). At most one entry for each
@@ -3012,7 +3033,7 @@ impl Driver {
             #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             waiting: space.room(operations).map_err(refused)?,
             following: space.room(operations).map_err(refused)?,
-            #[cfg(all(movable_io, linux_kernel))]
+            #[cfg(all(movable_io, unix))]
             ready: None,
             #[cfg(linux_kernel)]
             stepping: space.room(operations).map_err(refused)?,
@@ -3217,12 +3238,27 @@ impl Driver {
         self.turn_with(Enter::AtWait)
     }
 
+    /// One turn of a worker with ready tasks. The pushed entries start now. A poller and a port take the events only when
+    /// the last look is long enough ago, because each look is a call of the kernel.
+    ///
+    /// # Errors
+    ///
+    /// As for [`turn`](Self::turn).
+    #[cfg(local_io)]
+    pub(crate) fn turn_busy(&mut self) -> io::Result<()> {
+        self.turn_with(Enter::Busy).map(drop)
+    }
+
     /// One turn, which enters the kernel for its pushed entries and the deferred work of the kernel
     /// at `enter`.
     fn turn_with(&mut self, enter: Enter) -> io::Result<Turn> {
         self.begin_turn();
-        let now = enter == Enter::Now;
-        let mut more = now && self.enter_now()?;
+        let now = enter != Enter::AtWait;
+        let mut more = match (enter, &mut self.queue) {
+            #[cfg(local_io)]
+            (Enter::Busy, Queue::Soft(soft)) => again(soft.submit_busy())?,
+            _ => now && self.enter_now()?,
+        };
         #[cfg(linux_kernel)]
         if self.indirect && now {
             more |= self.poll_devices()?;
@@ -3455,7 +3491,7 @@ impl Driver {
 
     /// The wait of [`wait_in`](Self::wait_in), before the owner runs again.
     fn wait_in_queue(&mut self, until: Option<crate::clock::Until>) -> io::Result<()> {
-        #[cfg(all(movable_io, linux_kernel))]
+        #[cfg(all(movable_io, unix))]
         self.disarm()?;
         if !self.starts_wait()? {
             return Ok(());
@@ -3773,9 +3809,16 @@ impl Driver {
         self.queue.submit(0).is_ok() && self.queue.room() >= entries
     }
 
+    /// Whether this driver has provided buffers.
+    #[cfg(all(movable_io, unix))]
+    #[inline]
+    pub(crate) const fn provides(&self) -> bool {
+        self.selected.is_some()
+    }
+
     /// Whether [`open`](Self::open) takes an operation of one entry now, or the reason of its refusal.
-    /// A movable send asks before it calls its socket, because no refusal can follow a part of its bytes.
-    #[cfg(movable_io)]
+    /// A send asks before it calls its socket, because no refusal can follow a part of its bytes.
+    #[cfg(any(movable_io, all(local_io, unix)))]
     #[inline]
     fn can_open(&mut self) -> Result<(), Reason> {
         if self.table.is_full() {
@@ -4130,14 +4173,16 @@ impl Driver {
         }
         let mut waiting = [false; 2];
         let mut full = false;
+        // The list is empty while it gives the buffers, so each start takes one and does not join the list again.
+        let mut waits = mem::take(&mut self.starved);
         // Visit each waiter once. Move blocked entries to the back in their original order.
-        for _ in 0..self.starved.len() {
+        for _ in 0..waits.len() {
             // The default has one FIFO. Stop as soon as it runs out of buffers.
             if !self.report.incremental_streams() && room[0] == 0 {
                 waiting[0] = true;
                 break;
             }
-            let Some(starved) = self.starved.pop_front() else { break };
+            let Some(starved) = waits.pop_front() else { break };
             let group = match starved {
                 Starved::Receive(id) if !self.table.runs(id) => continue,
                 Starved::Receive(id) => self.table.resources(id).map_or(0, |tag| usize::from(tag.group)),
@@ -4145,30 +4190,23 @@ impl Driver {
             };
             if room[group] > 0 && !full {
                 room[group] -= 1;
-                match starved {
-                    Starved::Receive(id) => full = !self.resubmit(id),
-                    Starved::Multishot(resource) => {
-                        // The home arms the multishot receive again for its waiter.
-                        if let Some(owned) = self.resources.get(resource) {
-                            if owned.directions.needs_attend() {
-                                self.pending.push(resource);
-                            }
-                            #[cfg(local_io)]
-                            owned.directions.take_reader().wake();
-                        }
-                    }
-                }
+                full = !match starved {
+                    Starved::Receive(id) => self.resubmit(id),
+                    Starved::Multishot(resource) => self.rearm(resource),
+                };
                 if !full {
                     continue;
                 }
                 if !self.report.incremental_streams() {
-                    self.starved.push_front(starved);
+                    waits.push_front(starved);
+                    self.starved = waits;
                     return true;
                 }
             }
             waiting[group] = true;
-            self.starved.push_back(starved);
+            waits.push_back(starved);
         }
+        self.starved = waits;
         if let Some(selected) = self.selected.as_mut() {
             full |= selected.wait(waiting, &self.waker);
         }
@@ -4358,7 +4396,7 @@ impl Driver {
             return self
                 .resources
                 .slot(resource)
-                .is_some_and(|owned| owned.medium == Medium::Stream);
+                .is_some_and(|owned| owned.medium.is_stream());
         }
         // A movable send names no resource of the driver: its resources hold its descriptor.
         cfg_select! {

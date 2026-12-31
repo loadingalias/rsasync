@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use super::super::suite::{self, Backend};
+#[cfg(linux_kernel)]
+use super::super::tests::receive_before_and_after;
 use super::super::tests::{drive, hold, numbered, posted};
 use super::super::{Config, Delivery, Driver, Regions};
 use super::{IpcListener, IpcStream, Stale};
@@ -129,6 +131,58 @@ pub(in crate::driver) fn a_numbered_stream_crosses_an_ipc_stream_with_no_gap_thr
     let mut received = numbered(0, 600);
     received.extend(receive_all(&mut driver, &mut stream, 300));
     assert_eq!(received, numbered(0, 1500));
+}
+
+/// Sends `before` with a descriptor, and then `after`.
+#[cfg(linux_kernel)]
+pub(crate) fn send_around_descriptor(peer: &mut UnixStream) {
+    /// A `struct cmsghdr` with one descriptor.
+    #[repr(C, align(8))]
+    struct Control {
+        len: usize,
+        level: c_int,
+        kind: c_int,
+        fd: c_int,
+    }
+    const SOL_SOCKET: c_int = 1;
+    const SCM_RIGHTS: c_int = 1;
+    let mut control = Control {
+        len: mem::offset_of!(Control, fd) + size_of::<c_int>(),
+        level: SOL_SOCKET,
+        kind: SCM_RIGHTS,
+        fd: peer.as_raw_fd(),
+    };
+    let mut region = rssocket::sys::IoVec {
+        iov_base: b"before".as_ptr().cast_mut().cast(),
+        iov_len: b"before".len(),
+    };
+    let message = rssocket::sys::MsgHdr {
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &raw mut region,
+        msg_iovlen: 1,
+        msg_control: (&raw mut control).cast(),
+        msg_controllen: size_of::<Control>(),
+        msg_flags: 0,
+    };
+    let send = crate::uring::Sqe::send_message(peer.as_raw_fd(), &raw const message);
+    assert_eq!(super::super::poller::call(&send, None), Ok(6));
+    peer.write_all(b"after").unwrap();
+}
+
+/// On Linux, a receive of a Unix-domain stream stops after each message with descriptors, and no event tells of the
+/// bytes after it. So the next receive looks into the socket, and does not wait for an event.
+#[cfg(linux_kernel)]
+pub(in crate::driver) fn the_bytes_after_a_passed_descriptor_come_with_no_later_event(backend: Backend) {
+    let scratch = Scratch::new("descriptor");
+    let path = scratch.join("socket");
+    let mut driver = suite::driver(Config::new(), backend);
+    let mut listener = bind(&mut driver, &path, Stale::Refuse).unwrap();
+    let mut peer = UnixStream::connect(&path).unwrap();
+    let accept = driver.accept_ipc(&mut listener).unwrap();
+    let mut stream = drive(&mut driver, accept).unwrap().unwrap();
+    send_around_descriptor(&mut peer);
+    receive_before_and_after(&mut driver, &mut stream);
 }
 
 /// The socket file of an IPC listener has mode 0600 when the bind ends, before any connect, also

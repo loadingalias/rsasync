@@ -237,7 +237,7 @@ pub(crate) fn block<R>(mut step: impl FnMut(Option<&Waker>) -> Poll<R>) -> R {
 /// each attempt, and registers only after an attempt found nothing. So a publication between its take
 /// and its registration changes the count, and its recheck sees it. Only the consumer writes its own
 /// words, so no word that one thread clears races the write of another.
-#[cfg(any(all(test, loom), all(feature = "movable", linux_kernel)))]
+#[cfg(any(all(test, loom), all(movable_io, unix)))]
 pub(crate) struct Mark {
     /// The generation in the high half, then [`Mark::ENDED`] and the count of the publications.
     word: crate::sync::atomic::AtomicU64,
@@ -248,7 +248,7 @@ pub(crate) struct Mark {
     waiter: Waiter,
 }
 
-#[cfg(any(all(test, loom), all(feature = "movable", linux_kernel)))]
+#[cfg(any(all(test, loom), all(movable_io, unix)))]
 impl Mark {
     /// The first bit of the generation.
     const GENERATION: u32 = 32;
@@ -289,7 +289,7 @@ impl Mark {
     }
 
     /// Keeps a mark for the next attempt of the consumer, with no wake.
-    #[cfg(all(feature = "movable", linux_kernel))]
+    #[cfg(all(movable_io, unix))]
     pub(crate) fn keep(&self) {
         // Ordering: `Relaxed`: only the consumer reads and writes it, and the executor orders its
         // polls on different threads.
@@ -297,7 +297,7 @@ impl Mark {
     }
 
     /// Whether a publication of an end came.
-    #[cfg(all(feature = "movable", linux_kernel))]
+    #[cfg(all(movable_io, unix))]
     pub(crate) fn ended(&self) -> bool {
         // Ordering: `Relaxed`: an end that this load misses changes the count, so the next take
         // sees it.
@@ -325,7 +325,7 @@ impl Mark {
     }
 
     /// Wakes the consumer with no mark, for example for its cancel.
-    #[cfg(all(feature = "movable", linux_kernel))]
+    #[cfg(all(movable_io, unix))]
     pub(crate) fn wake(&self) {
         self.waiter.wake();
     }

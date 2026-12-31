@@ -455,6 +455,11 @@ mod law {
         // Abandoned operations: a stream receive and send, a datagram receive, a spawn, and a child
         // wait.
         tests => a_dropped_receive_leaves_its_bytes_to_the_next_receives_in_order,
+        // A receive that stops before the last byte in the socket.
+        #[cfg(unix)]
+        tests => the_bytes_after_urgent_data_come_with_no_later_event,
+        #[cfg(linux_kernel)]
+        ipc::tests => the_bytes_after_a_passed_descriptor_come_with_no_later_event,
         tests => a_dropped_send_that_sends_all_its_bytes_reports_nothing_and_the_next_send_succeeds,
         tests => a_dropped_partial_vectored_send_fails_the_write_direction_with_its_count,
         tests => two_dropped_sends_and_a_third_send_run_in_start_order,
