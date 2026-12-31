@@ -854,11 +854,10 @@ fn an_owner_charges_each_byte_that_it_allocates() {
     owner.block_on(async {});
 }
 
-/// A root waker that the caller keeps after its owner drops keeps the charge of the bytes that
-/// stay allocated, and the charge ends with the waker. A waker whose charge ends with the owner
-/// fails.
+/// A root waker keeps only its signal after the owner drops. Neither its charge nor its
+/// allocation grows with the task table.
 #[test]
-fn a_kept_root_waker_keeps_the_charge_of_its_memory() {
+fn a_kept_root_waker_releases_the_task_table_and_keeps_its_own_charge() {
     use crate::table::tests::allocations::held;
 
     let budget = budget();
@@ -871,10 +870,15 @@ fn a_kept_root_waker_keeps_the_charge_of_its_memory() {
     };
     // A first call makes the state of the thread that the standard library keeps.
     drop(LocalOwner::new(&budget, 2).unwrap().block_on(root()));
-    let before = held();
-    let waker = LocalOwner::new(&budget, 2).unwrap().block_on(root());
-    let kept = u64::try_from(held() - before).unwrap();
-    assert_eq!((1 << 20) - budget.available(), kept);
-    drop(waker);
-    assert_eq!(budget.available(), 1 << 20);
+    let retained = |slots| {
+        let before = held();
+        let waker = LocalOwner::new(&budget, slots).unwrap().block_on(root());
+        let kept = u64::try_from(held() - before).unwrap();
+        assert_eq!((1 << 20) - budget.available(), kept);
+        waker.wake();
+        assert_eq!(budget.available(), 1 << 20);
+        assert_eq!(held(), before);
+        kept
+    };
+    assert_eq!(retained(1), retained(4096));
 }

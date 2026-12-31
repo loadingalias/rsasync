@@ -157,15 +157,13 @@ impl Home {
     }
 }
 
-/// The part of a local owner that a waker keeps: what another thread changes.
+/// The part of a local owner that a task waker keeps.
 pub(super) struct Shared {
     pub(super) table: Table<Self>,
     /// The first slot in the remote-ready list, or `END`.
     remote: AtomicU32,
-    /// The root future of `block_on` was woken.
-    root: AtomicBool,
-    /// The signal of the home, which a push to an empty list sends.
-    pub(super) home: Home,
+    /// A push to an empty list uses the same signal as a wake of the root.
+    pub(super) root: crate::memory::Arc<RootRef>,
     /// The charge of this part of the owner, which a waker can keep after the owner drops.
     _charge: Permit,
 }
@@ -209,12 +207,11 @@ impl Owner for Shared {
 
 impl Shared {
     const_fn! {
-        pub(super) fn new(table: Table<Self>, home: Home, charge: Permit) -> Self {
+        pub(super) fn new(table: Table<Self>, root: crate::memory::Arc<RootRef>, charge: Permit) -> Self {
             Self {
                 table,
                 remote: AtomicU32::new(END),
-                root: AtomicBool::new(false),
-                home,
+                root,
                 _charge: charge,
             }
         }
@@ -224,19 +221,25 @@ impl Shared {
     /// takes the list and the root flag before it waits in the ring.
     #[cfg(local_io)]
     pub(super) fn set_ring(&self, home: Arc<driver::Shared>) {
-        self.home.ring.set(home);
+        self.root.home.ring.set(home);
         // Ordering: `Release`, with no change of a value. Each later push and wake of the root reads
         // the list or the flag through its read-modify-write, in the release sequence of these
         // changes, so it sees the ring. Thus the takes of the owner need no `Release`, and they skip
         // an empty list and a clear flag.
         self.remote.fetch_or(0, Ordering::Release);
-        self.root.fetch_or(false, Ordering::Release);
+        self.root.woken.fetch_or(false, Ordering::Release);
     }
 
     /// Detaches the ring of the home when its owner ends: each later wake does nothing.
     #[cfg(local_io)]
     pub(super) fn detach_ring(&self) {
-        self.home.ring.detach();
+        self.root.home.ring.detach();
+    }
+
+    /// Signals the root of this worker when work arrives from another thread.
+    #[cfg(any(all(test, loom), local_io))]
+    pub(super) fn wake_root(&self) {
+        crate::memory::Wake::wake(&*self.root);
     }
 
     /// Sets the bits of `flags` in the remote word of `slot`, when it `names` the generation of the task, and lists the
@@ -272,23 +275,8 @@ impl Shared {
             }
         }
         if head == END {
-            self.signal();
+            self.root.signal();
         }
-    }
-
-    /// Ends the park or the wait of the home, after a push to an empty list or a wake of the root.
-    fn signal(&self) {
-        if ptr::eq(super::HOME.with(Cell::get), self) {
-            return;
-        }
-        #[cfg(local_io)]
-        match self.home.ring.with(|home| home.wake()) {
-            Read::Empty => unpark(&self.home.thread),
-            // A detached home has no owner that waits.
-            Read::Value(()) | Read::Detached => {}
-        }
-        #[cfg(not(local_io))]
-        unpark(&self.home.thread);
     }
 
     /// Whether the remote-ready list has a slot. Only the owner calls it, before it parks: a push
@@ -333,30 +321,6 @@ impl Shared {
             let bits = slot.word.fetch_and(!(LISTED | WOKEN | CANCEL | NEW), Ordering::AcqRel);
             each(slot, bits);
         }
-    }
-
-    /// Wakes the root future of `block_on`. Only the wake that sets the flag signals the home.
-    pub(super) fn wake_root(&self) {
-        // Ordering: `AcqRel`. `Release` orders the event of the wake before the poll of the root,
-        // which takes the flag with `Acquire`. `Acquire` reads the release of `set_ring`, as a push
-        // does, so the wake sees the ring.
-        if !self.root.swap(true, Ordering::AcqRel) {
-            self.signal();
-        }
-    }
-
-    /// Takes the flag of the root future. Gives `true` if it was woken.
-    pub(super) fn take_root(&self) -> bool {
-        // A clear flag needs no read-modify-write. A wake that the look misses signals the home,
-        // as a push does. Ordering: `Acquire` reads the release of the wake. `set_ring` publishes
-        // the ring.
-        self.root_woken() && self.root.swap(false, Ordering::Acquire)
-    }
-
-    /// Whether the root future was woken, and no poll took the flag yet.
-    pub(super) fn root_woken(&self) -> bool {
-        // Ordering: `Relaxed`: the owner takes the flag with `Acquire` before it polls the root.
-        self.root.load(Ordering::Relaxed)
     }
 }
 
@@ -508,15 +472,60 @@ pub(super) fn end(word: &AtomicU64) {
     }
 }
 
-/// The waker of the root future of `block_on`.
+/// The signal of the root future of `block_on`. A kept root waker needs no task table.
 pub(super) struct RootRef {
-    pub(super) shared: Arc<Shared>,
-    /// The charge of this waker, which the caller can keep after the owner.
-    pub(super) _charge: Permit,
+    pub(super) home: Home,
+    woken: AtomicBool,
+    _charge: Permit,
+}
+
+impl RootRef {
+    pub(super) fn new(home: Home, charge: Permit) -> Self {
+        Self {
+            home,
+            woken: AtomicBool::new(false),
+            _charge: charge,
+        }
+    }
+
+    /// Ends the park or the wait of the home, after a push to an empty list or a wake of the root.
+    fn signal(&self) {
+        if ptr::eq(super::HOME.with(Cell::get), self) {
+            return;
+        }
+        #[cfg(local_io)]
+        match self.home.ring.with(|home| home.wake()) {
+            Read::Empty => unpark(&self.home.thread),
+            // A detached home has no owner that waits.
+            Read::Value(()) | Read::Detached => {}
+        }
+        #[cfg(not(local_io))]
+        unpark(&self.home.thread);
+    }
+
+    /// Takes the flag of the root future. Gives `true` if it was woken.
+    pub(super) fn take(&self) -> bool {
+        // A clear flag needs no read-modify-write. A wake that the look misses signals the home,
+        // as a push does. Ordering: `Acquire` reads the release of the wake. `set_ring` publishes
+        // the ring.
+        self.is_woken() && self.woken.swap(false, Ordering::Acquire)
+    }
+
+    /// Whether the root future was woken, and no poll took the flag yet.
+    pub(super) fn is_woken(&self) -> bool {
+        // Ordering: `Relaxed`: the owner takes the flag with `Acquire` before it polls the root.
+        self.woken.load(Ordering::Relaxed)
+    }
 }
 
 impl crate::memory::Wake for RootRef {
+    /// Wakes the root future of `block_on`. Only the wake that sets the flag signals the home.
     fn wake(&self) {
-        self.shared.wake_root();
+        // Ordering: `AcqRel`. `Release` orders the event of the wake before the poll of the root,
+        // which takes the flag with `Acquire`. `Acquire` reads the release of `set_ring`, as a push
+        // does, so the wake sees the ring.
+        if !self.woken.swap(true, Ordering::AcqRel) {
+            self.signal();
+        }
     }
 }

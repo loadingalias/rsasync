@@ -35,6 +35,10 @@ See [movable work](runtime.md#spawn-movable-work) for pool admission and schedul
 4. When the root future gives its output, `block_on` cancels each task that is still live. It
    returns after each of them ended.
 
+After you drop the owner, a waker of the root alone keeps only the wake signal and its charge.
+The size of that charge is independent of the slot count.
+A waker or a cancel handle of a spawned task can still keep the shared task table and its charge.
+
 The owner stays on the thread that made it. `LocalOwner::new` gives a `task::Error`: `Zero` for zero
 slots, `TooLarge` for more than 2^16, `Budget` with the `Exhausted` value of the budget, or
 `Allocation`.

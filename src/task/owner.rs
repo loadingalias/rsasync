@@ -310,12 +310,8 @@ impl Local {
             .expect("the charge of the owner holds its root waker");
         let refused = |_: AllocError| Error::Allocation;
         let table = Table::new(slots, 1).map_err(refused)?;
-        let shared = try_arc(Shared::new(table, home, shared_charge)).map_err(refused)?;
-        let root = memory::Arc::try_new(RootRef {
-            shared: Arc::clone(&shared),
-            _charge: root_charge,
-        })
-        .map_err(refused)?;
+        let root = memory::Arc::try_new(RootRef::new(home, root_charge)).map_err(refused)?;
+        let shared = try_arc(Shared::new(table, root.clone(), shared_charge)).map_err(refused)?;
         Ok(Self {
             shared,
             budget: budget.clone(),
@@ -515,7 +511,7 @@ impl Local {
     pub(super) fn woken(&self, awaited: Awaited) -> bool {
         self.ready.get().0 != END
             || self.shared.has_remote()
-            || self.shared.root_woken()
+            || self.shared.root.is_woken()
             || match awaited {
                 Awaited::Root => self.queued(),
                 Awaited::Tasks => self.shared.table.is_idle(),
@@ -731,7 +727,7 @@ impl Local {
         let mut cx = Context::from_waker(&self.root);
         let mut poll_root = true;
         let output = loop {
-            if poll_root || self.shared.take_root() || self.queued() {
+            if poll_root || self.shared.root.take() || self.queued() {
                 poll_root = false;
                 let polled = coop::with(&mut Terms::new(self.poll_budget.get()), || root.as_mut().poll(&mut cx))
                     .unwrap_or_else(|payload| resume_unwind(payload));
@@ -753,7 +749,7 @@ impl Local {
         self.cancel_all();
         loop {
             // A spawn of another thread that finds the close wakes the root after its end.
-            self.shared.take_root();
+            self.shared.root.take();
             if self.shared.table.is_idle() {
                 break;
             }
@@ -773,7 +769,7 @@ impl Local {
 pub(super) struct Enter {
     local: Rc<Local>,
     previous: Option<Rc<Local>>,
-    previous_home: *const Shared,
+    previous_home: *const RootRef,
     #[cfg(local_io)]
     previous_owner: *const Local,
     pub(super) ended: bool,
@@ -782,7 +778,7 @@ pub(super) struct Enter {
 impl Enter {
     pub(super) fn new(local: &Rc<Local>) -> Self {
         let previous = super::CURRENT.with(|current| current.replace(Some(Rc::clone(local))));
-        let previous_home = super::HOME.with(|home| home.replace(Arc::as_ptr(&local.shared)));
+        let previous_home = super::HOME.with(|home| home.replace(memory::Arc::as_ptr(&local.shared.root)));
         #[cfg(local_io)]
         let previous_owner = super::OWNER.with(|owner| owner.replace(Rc::as_ptr(local)));
         Self {

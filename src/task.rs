@@ -177,9 +177,9 @@ crate::sync::const_local! {
     /// The owner of this thread while its `block_on` runs.
     static CURRENT: RefCell<Option<Rc<Local>>> = RefCell::new(None);
 
-    /// The shared state of the owner in `CURRENT`, or null. A wake reads only this value, which
+    /// The root signal of the owner in `CURRENT`, or null. A wake reads only this value, which
     /// needs no destructor, so a wake from a new thread never allocates for `CURRENT`.
-    static HOME: Cell<*const slot::Shared> = Cell::new(ptr::null());
+    static HOME: Cell<*const slot::RootRef> = Cell::new(ptr::null());
 }
 
 #[cfg(local_io)]

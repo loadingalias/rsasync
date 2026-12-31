@@ -258,7 +258,7 @@ impl Resting {
 
     /// The owner, on the thread that made it.
     pub(crate) fn resume(self) -> Option<RingOwner> {
-        self.0.local.shared().home.is_here().then_some(self.0)
+        self.0.local.shared().root.home.is_here().then_some(self.0)
     }
 }
 
