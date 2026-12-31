@@ -152,9 +152,10 @@ def validate(data, mode, count):
         require(result["other_polls"] == [0] * count, "one exit polled another child")
         require(loaded["charged_bytes"] > warm["charged_bytes"] > 0, "missing charge")
         require(drained["charged_bytes"] == warm["charged_bytes"], "a charge remained after drain")
-        delta = loaded["resident_bytes"] - warm["resident_bytes"]
-        charge = loaded["charged_bytes"] - warm["charged_bytes"]
-        data["uncharged_bytes_per_child"] = (delta - charge) / count
+        loaded_gap = loaded["resident_bytes"] - loaded["charged_bytes"]
+        warm_gap = warm["resident_bytes"] - warm["charged_bytes"]
+        data["uncharged_bytes_per_child"] = (loaded_gap - warm_gap) / count
+        data["loaded_gap_bytes_per_child"] = loaded_gap / count
 
 
 def exit_filters(tids):

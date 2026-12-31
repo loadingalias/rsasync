@@ -140,6 +140,10 @@ Hold capacity constant for 1, 64 and 1,024 children. Drain both pipes. Retain ea
 Measure spawn, exit to resume, CPU per child, threads, other child polls and memory after drain.
 Require equal thread counts for one and 1,024 waiting children and zero unrelated wait polls at each exit.
 After the capacity charge, allow the supervisor 4 KiB per child, and at least 64 KiB in total. Report child processes separately.
+Use the change since warmup from step 8 for this check.
+Also report the loaded footprint minus the full loaded charge per child, with the same upper bound.
+This difference can be negative when reserved pages remain untouched.
+It can also hide new growth, so it does not determine the result.
 The first launch touches up to four pages of 16 KiB on macOS, also with no supervisor. This cost does not grow with the count.
 
 Include the 8 MiB root thread in the start time.

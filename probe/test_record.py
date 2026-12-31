@@ -115,6 +115,20 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "output"):
             comparison["observation"](dict(data, stdout="{}"), 1)
 
+    def test_a_reservation_before_warmup_cannot_hide_growth_at_first_use(self):
+        def reserved():
+            for row in build_records():
+                if row["workload"] == "children":
+                    for phase in ("warm", "loaded", "drained"):
+                        row[phase]["charged_bytes"] += 8 << 20
+                    row["loaded_gap_bytes_per_child"] = 0
+                yield row
+
+        cell = comparison["compare"](reserved())["cells"][1024]
+        self.assertFalse(cell["memory_pass"])
+        self.assertGreater(cell["uncharged_upper_bytes_per_child"], 4096)
+        self.assertAlmostEqual(cell["loaded_gap_upper_bytes_per_child"], cell["uncharged_upper_bytes_per_child"] - 8192)
+
     def test_only_kernel_exits_use_traced_records_and_each_pair_has_one_vote(self):
         report = comparison["compare"](build_records())
         self.assertFalse(report["equal_threads"])

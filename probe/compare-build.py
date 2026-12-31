@@ -24,6 +24,11 @@ def ratio(pairs, key):
     return result
 
 
+def memory_upper(pairs, key):
+    values = [candidate[key] for candidate, _ in pairs]
+    return fmean(values) + build["common"]["margin"](values)
+
+
 def paired(rows):
     require(len(rows) == 2 * PAIRS, "need exactly twelve pairs per setting")
     rows.sort(key=lambda row: row["started"])
@@ -89,6 +94,7 @@ def observation(data, count):
         row[key] = data[f"supervisor_{key}_per_child"]
         if mode == "children":
             row["uncharged"] = data["uncharged_bytes_per_child"]
+            row["loaded_gap"] = data["loaded_gap_bytes_per_child"]
     return row
 
 
@@ -129,10 +135,10 @@ def compare(records):
     for count in COUNTS:
         plain = pairs[count, False]
         exits = pairs[count, True]
-        memory = [candidate["uncharged"] for candidate, _ in plain]
-        upper = fmean(memory) + build["common"]["margin"](memory)
+        upper = memory_upper(plain, "uncharged")
         cells[count] = dict(spawn=ratio(plain, "spawn_ns"), cpu=ratio(plain, build["cpu_counter"](identity)),
                             exit_to_resume=ratio(exits, "exit_ns"), uncharged_upper_bytes_per_child=upper,
+                            loaded_gap_upper_bytes_per_child=memory_upper(plain, "loaded_gap"),
                             # The first launch touches whole pages, whoever launches. Its cost does not grow with the count.
                             memory_pass=upper * count <= max(4096 * count, 64 << 10),
                             threads=[candidate["threads"] for candidate, _ in plain])
