@@ -287,6 +287,21 @@ the task: see [TCP](tcp.md#use-tcp-from-a-movable-task), [UDP](udp.md#use-udp-fr
 [signals](signals.md#use-signals-from-a-task) from a movable task. The types of `rsasync::local` are not `Send`, so a movable task cannot keep
 one across an `await`.
 
+### Run a series of short batches
+
+The root of `Runtime::block_on` runs on the calling thread. When the root joins each batch of
+movable tasks, a worker may need to wake the caller after each batch. This can happen even if
+one call to `block_on` runs the entire loop.
+
+If the loop and its result are `Send + 'static`, run the loop in one movable task.
+
+1. In the root, call `task::spawn_movable` for the loop. Allow one extra task slot for it.
+2. Inside the loop, use `task::spawn_movable` for each job. Join the jobs before the next batch.
+3. In the root, await the handle of the loop once. Check the [join result](tasks.md#join-and-cancel).
+
+Keep state that must stay on the calling thread in the root. If each batch needs that state,
+keep the loop there too.
+
 ### The pool monitor
 
 A runtime with two or more movable workers runs one more thread, the monitor of the pool. Its name
