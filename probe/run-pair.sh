@@ -74,7 +74,7 @@ files="$(mktemp -d /tmp/probe.XXXXXX)"
 # command over SSH has no login shell, so it gets the path of the toolchain here.
 on() {
     ~/dev-machines/ssh-bin/ssh -o ControlMaster=auto -o ControlPath="$files/%C" -o ControlPersist=10 \
-        "ubuntu@$1" "PATH=\$HOME/.cargo/bin:\$PATH; $2"
+        "ubuntu@$1" "export RUSTUP_AUTO_INSTALL=0; PATH=\$HOME/.cargo/bin:\$PATH; $2"
 }
 
 echo "== hosts"
@@ -105,6 +105,7 @@ echo "== build"
 on "$server" "cd ~/rsasync && $build_env cargo build --quiet --release --locked -p probe"
 on "$client" 'cd ~/rsasync && cargo build --quiet --release --locked -p probe'
 on "$server" 'set -o pipefail; cd ~/rsasync && cargo test --quiet --release --locked -p probe 2>&1 | tail -3'
+if [[ " $cases" == *" tokio:"* || " $cases" == *" tokio-mt:"* ]]; then
 on "$server" 'mkdir -p ~/tokio-echo/src && cp ~/rsasync/rust-toolchain.toml ~/tokio-echo/ && cat > ~/tokio-echo/Cargo.toml' <<'EOF'
 [package]
 name = "tokio-echo"
@@ -186,6 +187,7 @@ fn main() {
 }
 EOF
 on "$server" "cd ~/tokio-echo && $build_env cargo build --quiet --release && grep -A1 '^name = \"tokio\"' Cargo.lock"
+fi
 [ -z "${PROBE_PROFILE:-}" ] || on "$server" 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y linux-tools-aws > /dev/null 2>&1 || true'
 for host in "$server" "$client"; do
     on "$host" 'cat > ~/window.py' < probe/window.py
@@ -224,7 +226,11 @@ measure() {
     local instant
     for _ in 1 2 3; do
         # The commands arrive on both hosts in less than a second.
-        instant="$(perl -MTime::HiRes=time -e "printf '%.3f', time + 1 + 3 + $warmup")"
+        if [[ -n "$slices" ]]; then
+            instant="$(on "$server" "python3 window.py start $window $warmup $4 $(on "$client" 'cat /var/lib/idle-shutdown/last-active')")"
+        else
+            instant="$(perl -MTime::HiRes=time -e "printf '%.3f', time + 1 + 3 + $warmup")"
+        fi
         on "$server" "python3 window.py $instant $window $5" > "$files/server" &
         on "$client" "ulimit -n 65536; python3 window.py $instant $window $((3 + warmup)) $(client_command "$2" "$3" "$warmup" "$window")" \
             > "$files/client" || { wait || true; continue; }
@@ -294,7 +300,8 @@ for round in $(seq 0 "${PROBE_ROUNDS:-12}"); do
     cases="$(tr ' ' '\n' <<<"$cases" | tail -r | paste -sd' ' -)"
 done
 python3 -I - "$files/windows" <<'EOF'
-import json, math, statistics, sys
+import json, math, runpy, statistics, sys
+completed = runpy.run_path('probe/window.py')['completed']
 loads = {}
 for line in open(sys.argv[1]):
     window = json.loads(line)
@@ -315,9 +322,10 @@ for load, servers in loads.items():
     print(f'== {load}')
     for name, windows in servers.items():
         median = lambda value: statistics.median(map(value, windows.values()))
+        longest = max((b['end_ns'] - b['due_ns'] for w in windows.values() for b in completed(w)), default=0)
         print(f"{name}: {median(lambda window: window['achieved']):.0f} requests/s, {1e6 / median(costs['host CPU']):.0f} for each core, "
               + ''.join(f'{cost} {median(value):.2f} µs, ' for cost, value in costs.items())
-              + f"idle {median(lambda window: window['server_idle']):.1%}, longest burst {max(max(window['burst_ms'], default=0) for window in windows.values())} ms, "
+              + f"idle {median(lambda window: window['server_idle']):.1%}, longest burst {longest / 1e6:.3f} ms, "
               f"held back {sum(window['held_back'] + window['client_held_back'] for window in windows.values())}, "
               f"PSS {median(lambda window: window['pss_kib']):.0f} KiB, TCP {median(lambda window: window['tcp_pages']):.0f} pages")
     for ours, rival in [('rsasync', 'tokio'), ('movable', 'tokio-mt')] + [('mixed', name) for name in servers if name != 'mixed']:

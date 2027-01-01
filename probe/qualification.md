@@ -59,7 +59,7 @@ Tokio runtime for both, and with Tokio, Monoio or Compio for the echo next to a 
 The commit `PROBE_RIVALS` holds these servers:
 
 ```sh
-export PROBE_TARGET=aws-pair-arm64 PROBE_RIVALS=evidence/R803 PROBE_WINDOW=10
+export PROBE_TARGET=aws-pair-arm64 PROBE_RIVALS=evidence/R833-rivals PROBE_WINDOW=10
 export PROBE_CASES="$(for bursts in none cpu io both; do
   for server in mixed tokio-one tokio-split monoio-tokio compio-tokio; do echo "$server:1000:60000:$bursts"; done
 done | paste -sd' ' -)"
@@ -70,7 +70,10 @@ DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> \
 1. Each server gets CPUs 0 to 7. The echo and the one queue of the network use CPU 0, and the bursts use the others.
 2. A burst starts every 200 ms and has a fixed amount of work. A window counts only when each burst ended before the next.
    Require 50 completed bursts in 10 s for each active load. Require zero for `none`.
-   Set the work in `probe/src/server.rs` and in the rivals so that a burst takes about 100 ms.
+   Count completions from the sample start up to, but excluding, its end. Use the server monotonic clock for both boundaries.
+   Keep each burst ID, scheduled start, actual start, last send, last read, completion and received byte count.
+   Each I/O burst transfers 200 blocks of 128 KiB on each of 32 streams. A combined burst transfers 100 blocks per stream.
+   Join every reader through EOF. Reject a short stream, a missing ID or a completion 200 ms or more after its scheduled start.
 3. Send 60,000 requests of 1 KiB each second on 1,000 connections, in windows of 10 s with slices of 20 ms.
 4. The three loads with bursts decide: 1.25 for p99.9 and 1.10 for the CPU of the host. Report `none` separately.
    All servers do the same work in the bursts, so also report the CPU above that of `none`.

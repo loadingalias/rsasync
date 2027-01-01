@@ -87,7 +87,7 @@ class Evidence(unittest.TestCase):
     def test_a_throttled_host_or_lost_reply_cannot_set_the_saturation_rate(self):
         check = runpy.run_path(str(Path(__file__).with_name("window.py")))["check"]
         row = dict(work="0", scheduled=100, requests=100, achieved=100, lag_ns=dict(p99=1200),
-                   held_back=0, client_held_back=0, processes=1, client_processes=1, burst_ms=[])
+                   held_back=0, client_held_back=0, processes=1, client_processes=1, bursts=[])
         check(row, 1, 0)
         for change in (dict(held_back=1), dict(client_held_back=2), dict(requests=99), dict(achieved=0),
                        dict(scheduled=0, requests=0), dict(client_processes=9), dict(processes=9)):
@@ -99,17 +99,30 @@ class Evidence(unittest.TestCase):
             check(late, 1, 0)
 
     def test_a_mixed_window_must_complete_all_its_bursts_on_time(self):
-        check = runpy.run_path(str(Path(__file__).with_name("window.py")))["check"]
+        window = runpy.run_path(str(Path(__file__).with_name("window.py")))
+        check = window["check"]
         row = dict(work="none", scheduled=100, requests=100, achieved=10, lag_ns=dict(p99=1200),
-                   held_back=0, client_held_back=0, processes=0, client_processes=0, burst_ms=[])
+                   held_back=0, client_held_back=0, processes=0, client_processes=0, bursts=[],
+                   start_ns=100_000_000, end_ns=10_100_000_000)
         check(row, 10, 0)
-        with self.assertRaisesRegex(ValueError, "burst"):
-            check(dict(row, burst_ms=[100]), 10, 0)
-        for work in ("cpu", "io", "both"):
-            check(dict(row, work=work, burst_ms=[100] * 50), 10, 0)
-            for bursts in ([], [100] * 49, [100] * 51, [100] * 49 + [200]):
-                with self.subTest(work=work, bursts=len(bursts)), self.assertRaisesRegex(ValueError, "burst"):
-                    check(dict(row, work=work, burst_ms=bursts), 10, 0)
+        for work, size in (("cpu", 0), ("io", 838_860_800), ("both", 419_430_400)):
+            lines = ["listening on 0.0.0.0:7000"]
+            for i in range(51):
+                due = i * 200_000_000
+                sent, read = (due + 80_000_000, due + 90_000_000) if size else (0, 0)
+                lines.append(f"burst {i} {due} {due + 100} {sent} {read} {due + 100_000_000} {size}")
+            bursts = window["bursts"](lines)
+            # The first completion counts. The one exactly at the end belongs to the next window.
+            check(dict(row, work=work, bursts=bursts), 10, 0)
+            with self.assertRaisesRegex(ValueError, "burst"):
+                check(dict(row, bursts=bursts), 10, 0)
+            for bad in (dict(end_ns=99_999_999), dict(end_ns=200_000_000), dict(id=1),
+                        dict(read_ns=110_000_000), dict(bytes=size - 131_072)):
+                with self.subTest(work=work, bad=bad), self.assertRaisesRegex(ValueError, "burst"):
+                    check(dict(row, work=work, bursts=[bursts[0] | bad, *bursts[1:]]), 10, 0)
+            for wrong in ([], bursts[1:], [*bursts, bursts[0]]):
+                with self.assertRaisesRegex(ValueError, "burst"):
+                    check(dict(row, work=work, bursts=wrong), 10, 0)
 
     def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
         check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]

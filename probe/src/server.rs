@@ -19,8 +19,7 @@
 //! With `--movable N`, the runtime also has N movable workers, and each worker runs on the CPU of its number.
 //! `--bursts` gives the movable workers the same work every 200 ms: tasks that use the CPU, tasks that send blocks
 //! of 128 KiB over loopback TCP to other movable tasks, or half of each. The echo path stays on the local workers, so
-//! a client measures what the bursts cost it. The server prints the time of each burst. While these times are below
-//! 200 ms, two servers do equal work.
+//! a client measures what the bursts cost it. The server reports each burst after all its readers check their byte counts.
 //!
 //! `--echo movable` serves the echo from the movable workers instead: one movable listener, and one
 //! movable task for each connection, with a buffer pool of its own, or with the provided buffers of its worker and a
@@ -41,10 +40,10 @@ use core::time::Duration;
 use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Instant;
 
 use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool, Pool};
 use rsasync::capacity::Budget;
+use rsasync::clock::NativeClock;
 use rsasync::driver::{Backend, Config, Files, Reason, SendLimits, Shot, TcpOptions};
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::movable;
@@ -52,6 +51,7 @@ use rsasync::movable;
 use rsasync::runtime::WorkerId;
 use rsasync::runtime::{Handle, Host, Placement, ReceiveBuffers, Runtime, Selection};
 use rsasync::task;
+use rsasync::time::Suspend;
 
 use self::handler::Stall;
 use crate::client::send_all;
@@ -600,44 +600,65 @@ fn background(handle: &Handle, bursts: Bursts) -> Result<(), String> {
         .map_err(|error| format!("a burst: {error}"))
 }
 
-/// Starts the tasks of a burst each `PERIOD`, waits for them, and prints the time of the burst.
+/// Use the same monotonic clock as the sampler. A completed send can leave bytes in the kernel.
 async fn burst(bursts: Bursts) -> Result<(), Failure> {
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let mut listener = movable::TcpListener::bind(loopback, TcpOptions::default())?.await??;
     let address = listener.local_addr();
-    let _sink = task::spawn_movable(async move {
-        while let Ok(accept) = listener.accept()
-            && let Ok(Ok((stream, _peer))) = accept.await
-        {
-            // A refused spawn closes the stream, and the send of its flood then fails.
-            drop(task::spawn_movable_spread(drain(stream)));
-        }
-    });
     let part = if bursts == Bursts::Both { 2 } else { 1 };
-    let mut start = Instant::now();
-    loop {
-        let mut tasks = Vec::new();
+    let blocks = BLOCKS / part;
+    let clock = NativeClock::new(Suspend::Pauses)?;
+    let mut due = clock.now();
+    for id in 0..u64::MAX {
+        let start = clock.now().as_nanos();
+        let mut cpu = Vec::new();
+        let mut senders = Vec::new();
+        let mut readers = Vec::new();
         for _ in 0..BURST_TASKS {
             if bursts != Bursts::Io {
-                tasks.push(task::spawn_movable_spread(spin(STEPS / part)).map_err(|refused| refused.to_string())?);
+                cpu.push(task::spawn_movable_spread(spin(STEPS / part)).map_err(|refused| refused.to_string())?);
             }
             if bursts != Bursts::Cpu {
-                tasks.push(
-                    task::spawn_movable_spread(flood(address, BLOCKS / part)).map_err(|refused| refused.to_string())?,
+                senders.push(
+                    task::spawn_movable_spread(flood(address, blocks, clock)).map_err(|refused| refused.to_string())?,
                 );
             }
         }
-        for task in tasks {
-            task.await??;
+        for _ in 0..senders.len() {
+            let (stream, _) = listener.accept()?.await??;
+            readers
+                .push(task::spawn_movable_spread(drain(stream, blocks, clock)).map_err(|refused| refused.to_string())?);
         }
-        writeln!(std::io::stdout(), "burst: {} ms", start.elapsed().as_millis())?;
-        start += PERIOD;
-        task::sleep(start.saturating_duration_since(Instant::now()))?.await?;
+        for task in cpu {
+            task.await?;
+        }
+        let mut sent = 0;
+        for sender in senders {
+            sent = sent.max(sender.await??);
+        }
+        let (mut read, mut bytes) = (0, 0_usize);
+        for reader in readers {
+            let (last, count) = reader.await??;
+            read = read.max(last);
+            bytes += count;
+        }
+        let end = clock.now().as_nanos();
+        writeln!(
+            std::io::stdout(),
+            "burst {id} {} {start} {sent} {read} {end} {bytes}",
+            due.as_nanos()
+        )?;
+        due = due.checked_add(PERIOD)?;
+        task::sleep(Duration::from_nanos(
+            due.as_nanos().saturating_sub(clock.now().as_nanos()),
+        ))?
+        .await?;
     }
+    Err("burst ID exhausted".into())
 }
 
 /// Uses the CPU for `steps` steps of 10,000 numbers, and yields to the pool after each one.
-async fn spin(steps: u32) -> Result<(), Failure> {
+async fn spin(steps: u32) {
     let mut total = 0_u64;
     for _ in 0..steps {
         for number in 0..10_000_u64 {
@@ -646,22 +667,34 @@ async fn spin(steps: u32) -> Result<(), Failure> {
         task::yield_now().await;
     }
     core::hint::black_box(total);
-    Ok(())
 }
 
-/// Receives each byte of `stream` until its end.
-async fn drain(mut stream: movable::TcpStream) {
+/// Check each stream through EOF. Record the last data read separately from the close.
+async fn drain(mut stream: movable::TcpStream, blocks: u32, clock: NativeClock) -> Result<(u64, usize), Failure> {
+    let expected = blocks as usize * BLOCK_BYTES;
+    let (mut last, mut bytes) = (0, 0);
     let mut buffer = Backing::from(Vec::with_capacity(BLOCK_BYTES));
-    while let Ok(receive) = stream.recv(buffer)
-        && let Ok((Ok(1..), mut received)) = receive.await
-    {
+    while bytes <= expected {
+        let (count, mut received) = stream.recv(buffer)?.await?;
+        let count = count?;
+        if count == 0 {
+            if bytes == expected {
+                return Ok((last, bytes));
+            }
+            break;
+        }
+        bytes += count;
+        if bytes == expected {
+            last = clock.now().as_nanos();
+        }
         rsasync::buffer::BufferMut::truncate(&mut received, 0);
         buffer = received;
     }
+    Err(format!("burst stream received {bytes} bytes, expected {expected}").into())
 }
 
 /// Connects to the sink at `address` and sends it `blocks` blocks.
-async fn flood(address: SocketAddr, blocks: u32) -> Result<(), Failure> {
+async fn flood(address: SocketAddr, blocks: u32, clock: NativeClock) -> Result<u64, Failure> {
     let mut stream = movable::TcpStream::connect(address, TcpOptions::default())?.await??;
     let mut lease = Lease::from(vec![0x5a_u8; BLOCK_BYTES]);
     for _ in 0..blocks {
@@ -669,7 +702,7 @@ async fn flood(address: SocketAddr, blocks: u32) -> Result<(), Failure> {
         sent?;
         lease = returned;
     }
-    Ok(())
+    Ok(clock.now().as_nanos())
 }
 
 /// Accepts each connection on a movable listener at `address`, whose address it gives first, and
