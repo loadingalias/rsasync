@@ -96,8 +96,9 @@ enough:
 
 - The tasks behind its next one hold more than 10 µs of work, by the same mean time. While two workers run,
   the limit is 30 µs, and with more it is 60 µs, because each of them can come for the tasks with no wake.
-- For 50 µs, at least two tasks waited behind each measured poll. One waiting task is enough if the running
-  task does at least 0.5 µs of work between operations. A system call alone does not count as this work.
+- For 50 µs, at least two tasks waited behind each measured poll. One waiting task can be enough when
+  the running task does at least 0.5 µs of work between operations. A system call alone does not count.
+  If the task that woke it did less than 0.5 µs of measured work, two tasks must still wait.
 - Its look took as many events as it can, so more can wait. While another worker is idle, that is two or more:
   one event alone wakes no other worker. The next event then waits for the end of that poll, at most about 2 ms.
 - It stole a task, and no worker reads the queue. This wake needs a mean poll of 10 µs or more for each worker

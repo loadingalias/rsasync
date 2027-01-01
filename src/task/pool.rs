@@ -44,8 +44,8 @@
 //!
 //! - At each push in a turn, after each drive, and after a steal, a worker looks at the work that waits behind its
 //!   next task, by its measures (`Shared::share`).
-//! - Tasks waited behind each measured poll for `BUSY`. One waiting task is enough when the running task has
-//!   measured work between operations. Otherwise two must wait (`Lane::is_busy`).
+//! - Tasks waited behind each measured poll for `BUSY`. One waiting task can be enough when the running task
+//!   has work between operations and no short peer woke it (`Lane::is_busy`).
 //! - A look at the readiness queue took as many events as it can, so more can wait there (`Pool::rise`).
 //! - A worker stole a task while no worker reads that queue, so the next event waits for its poll (`Pool::search`).
 //! - It offers a task that no worker polled yet, one time in each `OFFER` (`Shared::offer`): the mean time tells
@@ -409,13 +409,13 @@ impl Lane {
         newest != 0 && self.queue.has_before(newest)
     }
 
-    /// Two tasks with work between operations can keep each other waiting at every yield. A system call or
-    /// a short exchange alone gives no such evidence, so two tasks must then wait behind the running one.
-    fn is_busy(&self, now: u64, work: u16) -> bool {
+    /// Two tasks with work between operations can keep each other waiting at every yield. Keep the higher
+    /// limit for a system call or a short peer. A short receiver can wake many senders that each do more work.
+    fn is_busy(&self, now: u64, work: u16, peer: u16) -> bool {
         let dry_at = self.dry_at.load(Ordering::Relaxed);
         let waits = match self.queue.len() {
             0 => false,
-            1 => (PAYS..SYSTEM).contains(&work),
+            1 => (PAYS..SYSTEM).contains(&work) && !(UNTOLD + 1..PAYS).contains(&peer),
             _ => true,
         };
         let busy = waits && dry_at.saturating_add(BUSY) <= now;
@@ -1774,7 +1774,7 @@ impl Pool {
                 own.set_units(units);
             }
             // The queue does not have this task again yet, so each task in it waited.
-            if mine.is_busy(ended, work) && shared.pays(mine, mine.queue.ends()) {
+            if mine.is_busy(ended, work, peer) && shared.pays(mine, mine.queue.ends()) {
                 shared.balance();
             }
         }
