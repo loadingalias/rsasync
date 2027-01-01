@@ -148,6 +148,28 @@ fn idle_workers_steal_an_imbalanced_load_and_each_poll_runs_at_the_location_of_i
     );
 }
 
+/// An idle pool still accounts for a waker that an event source holds after shutdown.
+#[test]
+fn a_movable_waker_keeps_its_charge_after_the_idle_pool_shuts_down() {
+    let budget = Budget::new(NonZeroU64::new(crate::runtime::DEFAULT_BUDGET).unwrap());
+    let start = budget.available();
+    let runtime = Runtime::builder()
+        .movable_workers(1)
+        .budget(budget.clone())
+        .build()
+        .unwrap();
+    let task = runtime
+        .handle()
+        .unwrap()
+        .spawn_movable(poll_fn(|cx| Poll::Ready(cx.waker().clone())))
+        .unwrap();
+    let waker = task.join_blocking().unwrap();
+    drop(runtime.shutdown());
+    assert!(budget.available() < start, "the waker still holds its slot");
+    waker.wake();
+    assert_eq!(budget.available(), start);
+}
+
 /// The outcomes of a movable task are those of a local task (`task::tests::each_outcome_is_reported`).
 #[test]
 fn a_movable_task_ends_with_each_outcome_of_a_local_task() {

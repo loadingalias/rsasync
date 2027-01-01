@@ -1353,10 +1353,14 @@ impl Pool {
     /// Closes the pool: each spawn refuses from now, and each live task is cancelled. The workers
     /// end when the last task ends.
     pub(crate) fn close(&self) {
-        self.shared.table.close();
-        for slot in self.shared.table.used() {
-            if slot::cancel_live(&slot.word) == Some(true) {
-                self.shared.schedule(slot);
+        let table = &self.shared.table;
+        table.close();
+        // The close fence makes each accepted spawn visible to the count. A later spawn gives its slot back.
+        if !table.is_idle() {
+            for slot in table.used() {
+                if slot::cancel_live(&slot.word) == Some(true) {
+                    self.shared.schedule(slot);
+                }
             }
         }
         // Each worker looks again, also one that parked while the tasks of a worker that failed
@@ -1797,16 +1801,19 @@ impl Pool {
 impl Drop for Pool {
     /// Ends each task that no worker ran, and leaves the slots to the wakers and the cancel handles that hold them.
     fn drop(&mut self) {
-        for slot in self.shared.table.used().filter(|slot| slot::live(&slot.word)) {
-            slot::end(&slot.word);
-            #[expect(unsafe_code, reason = "no worker runs, so the drop of the pool holds each slot")]
-            // SAFETY: a live slot has its task, which no other thread polls or ends. This is the last use of it.
-            unsafe {
-                let task = slot.task().expect("a live slot holds its task");
-                task.end(End::Failed);
-                contain(|| task.show());
+        if !self.ended() {
+            for slot in self.shared.table.used().filter(|slot| slot::live(&slot.word)) {
+                slot::end(&slot.word);
+                #[expect(unsafe_code, reason = "no worker runs, so the drop of the pool holds each slot")]
+                // SAFETY: a live slot has its task, which no other thread polls or ends. This is the last use of it.
+                unsafe {
+                    let task = slot.task().expect("a live slot holds its task");
+                    task.end(End::Failed);
+                    contain(|| task.show());
+                }
             }
         }
+        // A waker or a cancel handle can outlive the last task.
         Table::leave(&self.shared);
     }
 }
