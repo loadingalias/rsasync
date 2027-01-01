@@ -388,6 +388,27 @@ fn timed(workers: usize) -> (Pool, impl Fn() -> u64 + Copy + Sync) {
     (pool, move || start.elapsed().as_nanos().try_into().unwrap())
 }
 
+/// While two tasks work between operations, each one waits for the other at each yield. A parked worker can help.
+#[test]
+fn two_tasks_with_work_between_operations_wake_a_parked_worker() {
+    let (pool, now) = timed(2);
+    for _ in 0..2 {
+        let task = async {
+            loop {
+                poll_fn(|cx| crate::coop::meet(cx, |_| Poll::Ready(()))).await;
+                spin(1);
+            }
+        };
+        drop(Pool::spawn(Some(&pool), task, Place::Here).unwrap());
+    }
+    // The first turn has the wake for a new task. Only the work of the tasks can cause the second one.
+    assert_eq!(pool.turn(0, now, &mut || 0), Turn::Busy);
+    pool.unpark(1);
+    assert!(pool.park(1));
+    assert_eq!(pool.turn(0, now, &mut || 0), Turn::Busy);
+    assert_ne!(pool.shared.lanes[1].parked.load(Ordering::Relaxed), PARKED);
+}
+
 /// An idle worker takes no task with little work from a worker whose tasks wake those of another one: each operation
 /// takes longer on two workers. When the wakes stay on that worker, it can take them. It always takes a task that works
 /// for some microseconds, and one that no worker polled yet.

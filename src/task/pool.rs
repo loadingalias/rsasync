@@ -44,8 +44,8 @@
 //!
 //! - At each push in a turn, after each drive, and after a steal, a worker looks at the work that waits behind its
 //!   next task, by its measures (`Shared::share`).
-//! - Two tasks or more waited behind each measured poll of a worker for `BUSY`, so the worker does not keep up with
-//!   its tasks, also when each of them is short (`Lane::is_busy`).
+//! - Tasks waited behind each measured poll for `BUSY`. One waiting task is enough when the running task has
+//!   measured work between operations. Otherwise two must wait (`Lane::is_busy`).
 //! - A look at the readiness queue took as many events as it can, so more can wait there (`Pool::rise`).
 //! - A worker stole a task while no worker reads that queue, so the next event waits for its poll (`Pool::search`).
 //! - It offers a task that no worker polled yet, one time in each `OFFER` (`Shared::offer`): the mean time tells
@@ -196,8 +196,7 @@ const SYSTEM: u16 = u16::MAX;
 const FIRST: u32 = 4;
 /// The part of the foreign wakes of a worker from which its tasks talk with those of another one, in 1/65536: 1/8.
 const TALKS: u32 = 1 << 13;
-/// The nanoseconds in which two tasks or more wait behind each measured poll of a worker, after which it wakes a parked
-/// one.
+/// How long a worker must have a backlog before it wakes a parked worker, in nanoseconds.
 const BUSY: u64 = 50_000;
 /// The nanoseconds of work behind the next task of a worker above which it wakes a parked one, while no other worker
 /// runs (`Shared::share`). A lower value costs more CPU for each request, and a higher one raises p99.
@@ -295,8 +294,7 @@ struct Lane {
     near: AtomicU32,
     /// The mean part of the foreign wakes, in 1/65536.
     talks: AtomicU32,
-    /// The time of the last measured poll with less than two tasks behind it, or `u64::MAX` after the worker found no
-    /// task.
+    /// The last time the backlog was too small or the worker offered it, or `u64::MAX` after it found no task.
     dry_at: AtomicU64,
     /// The next search of the worker steals with no look at the readiness queue: the last look found no event, or
     /// another thread woke the worker for a task. Only the worker writes it.
@@ -411,10 +409,15 @@ impl Lane {
         newest != 0 && self.queue.has_before(newest)
     }
 
-    /// Whether two tasks or more waited behind each measured poll for `BUSY`, up to this one, which ended at `now`.
-    fn is_busy(&self, now: u64) -> bool {
+    /// Two tasks with work between operations can keep each other waiting at every yield. A system call or
+    /// a short exchange alone gives no such evidence, so two tasks must then wait behind the running one.
+    fn is_busy(&self, now: u64, work: u16) -> bool {
         let dry_at = self.dry_at.load(Ordering::Relaxed);
-        let waits = self.queue.len() > 1;
+        let waits = match self.queue.len() {
+            0 => false,
+            1 => (PAYS..SYSTEM).contains(&work),
+            _ => true,
+        };
         let busy = waits && dry_at.saturating_add(BUSY) <= now;
         if busy || !waits || dry_at > now {
             self.dry_at.store(now, Ordering::Relaxed);
@@ -1771,7 +1774,7 @@ impl Pool {
                 own.set_units(units);
             }
             // The queue does not have this task again yet, so each task in it waited.
-            if mine.is_busy(ended) && shared.pays(mine, mine.queue.ends()) {
+            if mine.is_busy(ended, work) && shared.pays(mine, mine.queue.ends()) {
                 shared.balance();
             }
         }
