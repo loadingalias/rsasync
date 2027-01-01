@@ -222,6 +222,35 @@ fn a_value_for_a_waiting_receiver_needs_no_free_slot_up_to_the_bound() {
     assert_eq!(sender.try_send(9), Err(TrySendError::Full(9)));
 }
 
+/// A receiver that usually gets another job soon must see the end without waking itself for more jobs.
+#[cfg(all(feature = "local", not(loom)))]
+#[test]
+fn a_receiver_that_looks_again_sees_the_end_of_a_drain_at_once() {
+    use crate::coop::{LOOKS, Pace, Terms, with};
+
+    let (sender, receiver) = channel(&budget(), 1).unwrap();
+    let mut reserved = sender.try_reserve(1).unwrap();
+    receiver.close();
+    let (wakes, waker) = counter();
+    let mut terms = Terms {
+        pace: Pace::Looks {
+            left: LOOKS,
+            found: false,
+        },
+        ..Terms::new(8)
+    };
+    with(&mut terms, || {
+        let mut receive = pin!(receiver.recv());
+        assert!(poll(&mut receive, &waker).is_pending());
+        reserved.send(7).unwrap();
+        assert_eq!(poll(&mut receive, &waker), Poll::Ready(Ok(7)));
+        let before = wakes.get();
+        assert_eq!(poll(&mut pin!(receiver.recv()), &waker), Poll::Ready(Err(Closed)));
+        assert_eq!(wakes.get(), before);
+    })
+    .unwrap();
+}
+
 /// 20 waits of each kind: more than one group of wakes for each hold of the lock.
 #[test]
 fn a_close_wakes_each_waiting_endpoint_once() {

@@ -91,7 +91,8 @@
 //! no lock. A wait, a reservation and a close take one short lock. Then each operation takes it too,
 //! until at most 8 operations in a row find no such state. When a movable task works for 0.5 to 4 µs with a
 //! value, a receive looks again for some microseconds before it waits, and so does a send with at most 8 slots.
-//! So a short wait takes no lock and needs no wake.
+//! A close ends the search for room. Once the drain ends, a receive with poll budget left returns
+//! [`Closed`] without a wake.
 //!
 //! No operation allocates. The place of a wait is in its future, so any number of tasks can wait. No
 //! foreign code runs under the lock: no waker is cloned, woken, or dropped, and no value is dropped. When
@@ -146,8 +147,6 @@ struct State<T> {
     reserved: u32,
     /// The receives whose wait ended, and that did not run since.
     woken: u32,
-    /// No new send or reservation can start.
-    closed: bool,
     senders: usize,
     receivers: usize,
     sends: List<Option<T>>,
@@ -156,14 +155,12 @@ struct State<T> {
     join: Join,
 }
 
-impl<T> State<T> {
-    /// Whether no value is left, and none can still come.
-    fn ended(&self) -> bool {
-        self.closed && self.len == 0 && self.reserved == 0
-    }
-}
-
 impl<T> Shared<T> {
+    /// Whether no value is left, and none can still come.
+    fn ended(&self, state: &State<T>) -> bool {
+        self.ring.closed() && state.len == 0 && state.reserved == 0
+    }
+
     /// Takes the lock. From now on, each operation takes it.
     #[inline]
     fn lock(&self) -> Guard<'_, State<T>> {
@@ -201,7 +198,7 @@ impl<T> Shared<T> {
 
     /// Ends the first wait that the state permits to end, and gives its waker.
     fn end_wait(&self, state: &mut State<T>) -> Option<Waker> {
-        if state.closed
+        if self.ring.closed()
             && let Some(((), waker)) = state.sends.end(|_| Some(()))
         {
             return Some(waker);
@@ -218,7 +215,7 @@ impl<T> Shared<T> {
         }
         // A receiver with little work takes some values in one poll, before the next one would run.
         let each = if coop::pace() == Pace::Brief { EXTRA } else { 1 };
-        if (state.len > state.woken * each || state.ended())
+        if (state.len > state.woken * each || self.ended(state))
             && let Some(((), waker)) = state.receives.end(|()| Some(()))
         {
             state.woken += 1;
@@ -243,7 +240,7 @@ impl<T> Shared<T> {
         if !(state.sends.is_empty() && state.receives.is_empty()) {
             state.quiet = 0;
             serve(&self.state, state, |state| self.end_wait(state));
-        } else if !state.closed && state.reserved == 0 {
+        } else if !self.ring.closed() && state.reserved == 0 {
             state.quiet = if matches!(coop::pace(), Pace::Looks { .. } | Pace::Long { .. }) {
                 QUIET
             } else {
@@ -303,7 +300,6 @@ pub(crate) fn with_join<T>(budget: &Budget, capacity: u32, join: Join) -> Result
             len: 0,
             reserved: 0,
             woken: 0,
-            closed: false,
             senders: 1,
             receivers: 1,
             sends: List::new(),
@@ -329,10 +325,11 @@ impl<T> Sender<T> {
             return Ok(());
         }
         let closed = shared.change(|state| {
-            if !state.closed {
+            let closed = shared.ring.closed();
+            if !closed {
                 shared.add(state, &mut value);
             }
-            state.closed
+            closed
         });
         match value {
             None => Ok(()),
@@ -391,7 +388,7 @@ impl<T> Sender<T> {
             if slots > capacity {
                 return Err(ReserveError::TooLarge);
             }
-            if state.closed {
+            if self.0.ring.closed() {
                 return Err(ReserveError::Closed);
             }
             if !state.sends.is_empty() || state.len + state.reserved > capacity - slots {
@@ -418,7 +415,9 @@ impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         self.0.change(|state| {
             state.senders -= 1;
-            state.closed |= state.senders == 0;
+            if state.senders == 0 {
+                self.0.ring.close();
+            }
         });
     }
 }
@@ -487,7 +486,7 @@ impl<T> SendFuture<'_, T> {
             let mut guard = shared.lock();
             let state = &mut *guard;
             // The wait can have ended since the look above.
-            let ended = node.take_end() || state.closed;
+            let ended = node.take_end() || shared.ring.closed();
             if node.carried(|value| ended || shared.add(state, value)) != Some(true) {
                 // The start of this wait ends no other one, and a look changes nothing.
                 let _old = waker.map(|waker| {
@@ -506,9 +505,9 @@ impl<T> SendFuture<'_, T> {
         Poll::Ready(left.map_or(Ok(()), |value| Err(SendError(value))))
     }
 
-    /// As [`SendFuture::step`] with no waker, for one look of many: it takes no lock while the ring is full.
+    /// A look at a full, open channel takes no lock.
     fn look(self: Pin<&mut Self>) -> Poll<Result<(), SendError<T>>> {
-        if self.node.idle() && self.shared.ring.is_full() {
+        if self.node.idle() && self.shared.ring.is_full() && !self.shared.ring.closed() {
             Poll::Pending
         } else {
             self.step(None)
@@ -611,7 +610,7 @@ impl<T> Receiver<T> {
         shared.ring.receive().or_else(|_| {
             shared.change(|state| match shared.take(state) {
                 Some(value) => Ok(value),
-                None if state.ended() => Err(TryRecvError::Closed),
+                None if shared.ended(state) => Err(TryRecvError::Closed),
                 None => Err(TryRecvError::Empty),
             })
         })
@@ -640,7 +639,7 @@ impl<T> Receiver<T> {
     /// The drain: later sends and reservations fail, and each waiting send ends with its value. The
     /// receivers still get each value that is in the channel or that a reservation sends.
     pub fn close(&self) {
-        self.0.change(|state| state.closed = true);
+        self.0.change(|_| self.0.ring.close());
     }
 }
 
@@ -655,7 +654,9 @@ impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         let last = self.0.change(|state| {
             state.receivers -= 1;
-            state.closed |= state.receivers == 0;
+            if state.receivers == 0 {
+                self.0.ring.close();
+            }
             state.receivers == 0
         });
         // The values drop with the lock free.
@@ -686,7 +687,7 @@ impl<T> RecvFuture<'_, T> {
                     node.take_end();
                     return Poll::Ready(Ok(value));
                 }
-                Err(Miss::Held) if !shared.ring.is_empty() => {}
+                Err(Miss::Held) if !shared.ring.is_empty() || shared.ring.closed() => {}
                 Err(_) => return Poll::Pending,
             }
         }
@@ -696,7 +697,7 @@ impl<T> RecvFuture<'_, T> {
         // receive too many.
         state.woken = state.woken.saturating_sub(node.take_end().into());
         let value = shared.take(state);
-        let ready = value.is_some() || state.ended();
+        let ready = value.is_some() || shared.ended(state);
         // The drop of a waker comes after the end of the lock.
         let _old = if ready {
             // SAFETY: only this channel has a list for the node.
@@ -716,11 +717,10 @@ impl<T> RecvFuture<'_, T> {
         }
     }
 
-    /// As [`RecvFuture::step`] with no waker, for one look of many: while no value is there, it takes no lock, and it does
-    /// not read the word of the sends, which changes for each value.
+    /// A look at an empty, open channel takes no lock and reads no word of the sends.
     #[cfg(feature = "std")]
     fn look(self: Pin<&mut Self>) -> Poll<Result<T, Closed>> {
-        if self.shared.ring.is_ready() {
+        if self.shared.ring.is_ready() || self.shared.ring.closed() {
             self.step(None)
         } else {
             Poll::Pending

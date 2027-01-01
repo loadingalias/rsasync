@@ -28,7 +28,7 @@ use core::alloc::{AllocError, Layout};
 use core::mem::MaybeUninit;
 
 use crate::memory::items;
-use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sync::{UnsafeCell, pause};
 
 /// The mark of a word: only the holder of the lock changes it.
@@ -71,6 +71,8 @@ pub(super) struct Ring<T> {
     lap: u32,
     /// The most values that the ring takes with no lock.
     capacity: u32,
+    /// A look reads this flag with the dimensions of the ring. Beside the lock, it shared a line that each wait writes.
+    closed: AtomicBool,
     /// The word of the sends, and the position from which on a send looks for its room.
     tail: Line<(AtomicU64, AtomicU64)>,
     head: Line<AtomicU64>,
@@ -100,6 +102,7 @@ impl<T> Ring<T> {
             below: (1 << lap) - 1,
             lap,
             capacity,
+            closed: AtomicBool::new(false),
             tail: Line((AtomicU64::new(0), AtomicU64::new(0))),
             head: Line(AtomicU64::new(0)),
         })
@@ -107,6 +110,16 @@ impl<T> Ring<T> {
 
     pub(super) const fn capacity(&self) -> u32 {
         self.capacity
+    }
+
+    /// Refuses new sends. The caller holds the lock, so both words of the ring have their mark.
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        // Ordering: the lock orders each decision. Outside it, a close only ends a spin or a series of looks.
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// The index of the slot of the position of `word`.

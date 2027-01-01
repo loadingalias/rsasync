@@ -231,6 +231,10 @@ A blocking form looks again and again for about 5 microseconds, and then parks i
 wait, such as the wait for the reply of another thread, makes no call of the system. The park and the
 wake of a thread cost about the same time as this spin.
 
+On an MPMC channel, a send that sees a close stops looking for room. A receive checks for values and
+reservations before it reports `Closed`. Once the drain ends, the receive skips the spin. A task that
+has poll budget left can get `Closed` without a wake.
+
 With no waiting endpoint, an SPSC transfer costs one write of a slot and one atomic
 read-modify-write on each side, and it wakes nothing. The read-modify-write also carries the close
 flags and the waiting bit, so a close and a send have one order. [rtrb](https://docs.rs/rtrb/0.4.1/rtrb/)
