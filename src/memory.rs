@@ -8,6 +8,10 @@ use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
+#[cfg(local_io)]
+use crate::capacity::{Budget, Credit, Exhausted};
+#[cfg(local_io)]
+use crate::sync::Mutex;
 pub(crate) use rstypes::memory::*;
 
 /// An empty vector with room for exactly `count` items.
@@ -22,6 +26,20 @@ pub(crate) fn room<T>(count: usize) -> Result<Vec<T>, AllocError> {
 /// ended. So a start and a stop make one call of the system for many tables, and no memory has a second use.
 #[derive(Clone)]
 pub(crate) struct Space(Arc<Part>);
+
+/// Why a table did not fit in a space.
+#[derive(Debug)]
+pub(crate) enum SpaceError {
+    Allocation,
+    #[cfg(local_io)]
+    Budget(Exhausted),
+}
+
+impl From<AllocError> for SpaceError {
+    fn from(_: AllocError) -> Self {
+        Self::Allocation
+    }
+}
 
 /// A list in a [`Space`], whose room never changes.
 pub(crate) type List<T> = Vec<T, Space>;
@@ -43,6 +61,9 @@ struct Part {
     _owned: Owned,
     /// The bytes that the tables have.
     used: AtomicUsize,
+    /// The last table to leave the part releases all its storage. Only construction adds charges.
+    #[cfg(local_io)]
+    charges: Option<(Budget, Mutex<Credit>)>,
 }
 
 #[expect(unsafe_code, reason = "a part gives each byte one time")]
@@ -59,10 +80,20 @@ impl Space {
         expect(dead_code, reason = "only a driver has a space, and this target has no driver")
     )]
     pub(crate) fn new() -> Result<Self, AllocError> {
-        Self::with(PART)
+        Self::with(
+            PART,
+            #[cfg(local_io)]
+            None,
+        )
     }
 
-    fn with(bytes: usize) -> Result<Self, AllocError> {
+    /// A runtime charges the requested tables, including those that have no live entry yet.
+    #[cfg(local_io)]
+    pub(crate) fn charged(budget: &Budget) -> Result<Self, AllocError> {
+        Self::with(PART, Some(budget))
+    }
+
+    fn with(bytes: usize, #[cfg(local_io)] budget: Option<&Budget>) -> Result<Self, AllocError> {
         // On Linux, `malloc` of some systems asks for huge pages here, and the first use of a table then clears 2 MiB.
         #[cfg(all(io_driver, linux_kernel))]
         let (memory, owned) = {
@@ -79,18 +110,39 @@ impl Space {
             memory,
             _owned: owned,
             used: AtomicUsize::new(0),
+            #[cfg(local_io)]
+            charges: budget.map(|budget| (budget.clone(), Mutex::new(budget.credit(0)))),
         })?))
     }
 
     /// An empty list with room for exactly `count` items. When this part of the space is full, the list and the next
     /// ones get a new part.
-    pub(crate) fn room<T>(&mut self, count: usize) -> Result<List<T>, AllocError> {
+    pub(crate) fn room<T>(&mut self, count: usize) -> Result<List<T>, SpaceError> {
+        let bytes = Layout::array::<T>(count).map_err(|_| AllocError)?.size();
+        #[cfg(local_io)]
+        let budget = self.0.charges.as_ref().map(|(budget, _)| budget);
+        #[cfg(local_io)]
+        let charge = budget
+            .map(|budget| budget.reserve(bytes as u64))
+            .transpose()
+            .map_err(SpaceError::Budget)?;
         let mut items = Vec::new_in(self.clone());
         if items.try_reserve_exact(count).is_err() {
-            let bytes = size_of::<T>().checked_mul(count).ok_or(AllocError)?;
-            *self = Self::with(PART.max(bytes.checked_add(LINES).ok_or(AllocError)?))?;
+            *self = Self::with(
+                PART.max(bytes.checked_add(LINES).ok_or(AllocError)?),
+                #[cfg(local_io)]
+                budget,
+            )?;
             items = Vec::new_in(self.clone());
             items.try_reserve_exact(count).map_err(|_| AllocError)?;
+        }
+        // Only the part that gave the table its room keeps the charge. No block in it can be reused.
+        #[cfg(local_io)]
+        if let Some(charge) = charge {
+            let (_, held) = self.0.charges.as_ref().expect("each part has the same budget");
+            held.lock()
+                .join(charge)
+                .expect("both charges come from the budget of this part");
         }
         Ok(items)
     }

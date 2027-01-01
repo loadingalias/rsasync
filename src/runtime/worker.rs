@@ -230,7 +230,7 @@ fn prepare(
     };
     let driver = match space {
         Some(space) => Driver::with_space(driver, space),
-        None => Driver::new(driver),
+        None => Driver::charged(driver, &budget),
     };
     let mut driver = driver.map_err(WorkerError::Driver)?;
     driver.use_tickets(tickets).map_err(WorkerError::Driver)?;

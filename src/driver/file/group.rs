@@ -3,11 +3,9 @@
 //! covers each write that ended before it started, and the count of flushes is at most the count
 //! of batches.
 
-use core::alloc::AllocError;
-
 use super::{Op, Target};
 use crate::driver::{Completion, Driver, ECANCELED, OpId, Refused};
-use crate::memory::{List, Space};
+use crate::memory::{List, Space, SpaceError};
 
 /// The flushes that run, and the syncs that wait for one: at most one entry for each operation.
 #[derive(Debug)]
@@ -31,7 +29,7 @@ enum Ride {
 
 impl Group {
     /// The group of a driver with room for `operations` operations.
-    pub(crate) fn new(operations: usize, space: &mut Space) -> Result<Self, AllocError> {
+    pub(crate) fn new(operations: usize, space: &mut Space) -> Result<Self, SpaceError> {
         Ok(Self {
             flushes: space.room(operations)?,
             riders: space.room(operations)?,

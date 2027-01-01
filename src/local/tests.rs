@@ -1341,8 +1341,9 @@ fn a_group_start_that_the_budget_or_the_allocator_refuses_gives_a_typed_refusal(
     use crate::table::tests::allocations::each_refusal;
 
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
+    // Leave room for the group after the two drivers have reserved their tables.
     let runtime = Runtime::builder()
-        .driver(Config::new().backend(backend))
+        .driver(Config::new().resources(16).backend(backend))
         .local_workers(2)
         .budget(budget.clone())
         .build()

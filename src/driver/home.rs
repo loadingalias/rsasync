@@ -1,10 +1,8 @@
 //! The home of a task owner on a driver, and the closes that the drops of local resources record there. Only the
 //! owners of `rsasync::task` and the types of `rsasync::local` (the `local` feature) use them.
 
-use core::alloc::AllocError;
-
 use super::{Consumer, Driver, Resource, Shared};
-use crate::memory::{List, Space, reach};
+use crate::memory::{List, Space, SpaceError, reach};
 use crate::sync::Arc;
 use crate::table::OpId;
 
@@ -80,7 +78,7 @@ pub(super) struct Consumers {
 
 impl Consumers {
     /// No waiter, for `operations` operation slots.
-    pub(super) fn new(operations: usize, space: &mut Space) -> Result<Self, AllocError> {
+    pub(super) fn new(operations: usize, space: &mut Space) -> Result<Self, SpaceError> {
         Ok(Self {
             consumer: Consumer::Any,
             waiters: space.room(operations)?,

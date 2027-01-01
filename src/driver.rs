@@ -158,7 +158,7 @@ use crate::buffer::{Arm, Backing, Buffer as _, BufferMut as _, Lease, LocalPool,
 use crate::capacity::Acquirer;
 #[cfg(linux_kernel)]
 use crate::memory::try_uninit;
-use crate::memory::{Groups, List, Space, put, room, try_box};
+use crate::memory::{Groups, List, Space, SpaceError, put, room, try_box};
 use crate::sync::{Arc, atomic::AtomicBool, try_arc};
 use crate::table::{
     CONTROL, Cause, Ended as Done, Event, MAX_SLOTS, OpId, Outcome, Request, Requests, Shape, Table, Taken,
@@ -604,7 +604,7 @@ impl Default for Config {
     }
 }
 
-/// Why [`Driver::new`] made no driver.
+/// Why the driver did not start.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -618,10 +618,22 @@ pub enum Error {
     /// A limit of [`Config`] is 0 or above what the kernel takes, or no kernel thread can run on the CPU
     /// that it names.
     Config,
+    /// The budget of the runtime refused a table of the driver.
+    Budget(crate::capacity::Exhausted),
     /// Another failure of the system, for example no memory.
     System(io::Error),
     /// The kernel has no feature of these, which [`Config::require`] required.
     Unsupported(Features),
+}
+
+impl From<SpaceError> for Error {
+    fn from(error: SpaceError) -> Self {
+        match error {
+            SpaceError::Allocation => refused(AllocError),
+            #[cfg(local_io)]
+            SpaceError::Budget(exhausted) => Self::Budget(exhausted),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -629,6 +641,7 @@ impl fmt::Display for Error {
         match self {
             Self::Refused(error) => write!(f, "the system refuses the required backend: {error}"),
             Self::Config => f.write_str("a limit of the driver configuration is 0 or too large, or its CPU is offline"),
+            Self::Budget(error) => write!(f, "the budget refused a driver table: {error}"),
             Self::System(error) => write!(f, "the driver did not start: {error}"),
             Self::Unsupported(missing) => write!(f, "the kernel has no required feature of {missing:?}"),
         }
@@ -639,6 +652,7 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Refused(error) | Self::System(error) => Some(error),
+            Self::Budget(error) => Some(error),
             Self::Config | Self::Unsupported(_) => None,
         }
     }
@@ -1832,7 +1846,7 @@ type Registrar = iocp::Registrar;
 
 impl Resources {
     /// Room for `count` resource slots of `driver` in `space`.
-    fn new(driver: DriverId, count: u32, registrar: Registrar, space: &mut Space) -> Result<Self, AllocError> {
+    fn new(driver: DriverId, count: u32, registrar: Registrar, space: &mut Space) -> Result<Self, SpaceError> {
         Ok(Self {
             driver,
             slots: space.room(count as usize)?,
@@ -2787,6 +2801,12 @@ impl Driver {
         Self::with_space(config, &mut Space::new().map_err(refused)?)
     }
 
+    /// Starts a driver whose runtime charges the tables to `budget`.
+    #[cfg(local_io)]
+    pub(crate) fn charged(config: Config, budget: &crate::capacity::Budget) -> Result<Self, Error> {
+        Self::with_space(config, &mut Space::charged(budget).map_err(refused)?)
+    }
+
     /// Starts a driver as [`Driver::new`] does, with its tables in `space`.
     pub(crate) fn with_space(config: Config, space: &mut Space) -> Result<Self, Error> {
         let operations = config.operation_slots();
@@ -2961,7 +2981,7 @@ impl Driver {
         }
         let slots = config.operation_slots();
         let operations = slots as usize;
-        let table = Table::new(slots, space).map_err(refused)?;
+        let table = Table::new(slots, space)?;
         let driver = DriverId::next()?;
         let registrar = match &queue {
             #[cfg(linux_kernel)]
@@ -2971,7 +2991,7 @@ impl Driver {
             #[cfg(target_os = "windows")]
             Queue::Soft(port) => port.registrar(config.delivery),
         };
-        let resources = Resources::new(driver, config.resources, registrar, space).map_err(refused)?;
+        let resources = Resources::new(driver, config.resources, registrar, space)?;
         let shared = try_arc(Shared {
             driver,
             entries: Groups::new(slots).map_err(refused)?,
@@ -3004,7 +3024,7 @@ impl Driver {
             shared,
             spare: None,
             resources,
-            pending: space.room(config.resources as usize).map_err(refused)?,
+            pending: space.room(config.resources as usize)?,
             copied: 0,
             selected: None,
             starved: VecDeque::new(),
@@ -3025,20 +3045,20 @@ impl Driver {
             signals: room(signal::STREAMS).map_err(refused)?,
             children: process::Children::new(config.children, driver).map_err(Error::System)?,
             blocking: None,
-            jobs: space.room(operations).map_err(refused)?,
+            jobs: space.room(operations)?,
             armed_jobs: 0,
             #[cfg(unix)]
             file_sends: range::Sends::new(operations).map_err(refused)?,
-            group: file::Group::new(operations, space).map_err(refused)?,
+            group: file::Group::new(operations, space)?,
             #[cfg(any(target_vendor = "apple", target_os = "windows"))]
-            waiting: space.room(operations).map_err(refused)?,
-            following: space.room(operations).map_err(refused)?,
+            waiting: space.room(operations)?,
+            following: space.room(operations)?,
             #[cfg(all(movable_io, unix))]
             ready: None,
             #[cfg(linux_kernel)]
-            stepping: space.room(operations).map_err(refused)?,
+            stepping: space.room(operations)?,
             #[cfg(local_io)]
-            consumers: home::Consumers::new(operations, space).map_err(refused)?,
+            consumers: home::Consumers::new(operations, space)?,
             control: None,
             indirect: false,
         })

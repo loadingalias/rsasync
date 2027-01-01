@@ -103,6 +103,11 @@ The call fails above the open file limit, which is often 1,024 (`ulimit -n`). Ra
    the soft limit of open files for its resource slots. When the plan fits these limits, the workers begin to
    serve.
 
+The budget reserves the space for each worker's driver tables, even with no active operations.
+Drivers can share a memory region. The last table to drop in a region releases all its charges.
+If an existing budget is too small, reduce `Config::operations`, `Config::resources` or the worker count.
+Increase the budget only if the [memory limit](#stay-below-the-memory-limit) permits it.
+
 ## A failed start
 
 When a worker fails or the plan does not fit the limits, the start stops and joins each worker that started.
@@ -158,7 +163,8 @@ fn main() {
 | --- | --- | --- |
 | `Thread(io::Error)` | The system did not start the thread | Raise the thread limit of the process, or start fewer workers |
 | `Placement(io::Error)` | The system refused a strict placement | Use a CPU of the CPU set of the process, or `Selection::Permissive` |
-| `Driver(driver::Error)` | The driver did not start, for example at the descriptor limit | Raise `ulimit -H -n`, or give smaller driver limits |
+| `Driver(driver::Error::Budget(Exhausted))` | The budget refused a driver table | Reduce operation or resource slots, or increase the budget |
+| `Driver(driver::Error)` | Another driver error, for example at the descriptor limit | Check the cause. For a descriptor limit, raise `ulimit -H -n` or give smaller driver limits |
 | `Owner(task::Error)` | The task tables of the worker do not fit in the budget | Give a larger budget or fewer task slots |
 | `Channel(channel::Error)` | The channel of the worker's ready report does not fit in the budget | Increase the budget |
 | `Timers(timer::Error)` | The timers of the worker did not start | Give a valid timer capacity and resolution |
@@ -176,6 +182,7 @@ failed. The kernel can then still own buffers of that driver, and they leak.
   `!Send` state.
 - The owner makes its driver at the first operation that needs one, so a root that only waits,
   for example on a channel, starts no driver.
+  If the budget refuses a driver table at first use, `block_on` returns `BlockOnError::Start(driver::Error::Budget(_))`.
 - When `root` gives its output, `block_on` cancels each task that is still on the owner, and it
   waits until each one ended. Then it cancels each operation that its driver homes, drives the
   driver until each one reaches its terminal event, and closes each resource that remains. Then it
@@ -499,7 +506,7 @@ that it can bound:
 
 | Setting | Default share | What it holds | At its end |
 | --- | --- | --- | --- |
-| `budget` | A quarter | Tasks, timers, buffers, and what your code [charges](capacity.md) | A spawn or an operation refuses with its reason. A task can [wait for free units](capacity.md#wait-for-free-units) |
+| `budget` | A quarter | Tasks, driver tables, timers, buffers, and what your code [charges](capacity.md) | A spawn or an operation refuses with its reason. A task can [wait for free units](capacity.md#wait-for-free-units) |
 | `socket_memory` | A quarter, or what the budget leaves | The buffers of the TCP connections in the kernel: 160 KiB for a full connection | An accept waits until a connection closes. A connect refuses with `Reason::Budget` |
 
 The other half is for the heap of your application, the stacks and the rest of the kernel memory. No limit counts it.

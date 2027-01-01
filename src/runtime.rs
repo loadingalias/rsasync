@@ -299,9 +299,12 @@ impl Builder {
         }
     }
 
-    /// The budget that each owner charges its tables, its timers, and each task to. A start refuses a
-    /// budget and a [socket memory](Builder::socket_memory) that together are above the [`memory_limit`]
-    /// with [`PlanError::BudgetAboveMemory`]: they accept work until the kernel kills the process.
+    /// Each owner charges its task tables, driver tables, timers and tasks to this budget.
+    /// Workers reserve their driver tables at startup. [`Runtime::block_on`] reserves them at first I/O.
+    /// If the budget refuses a table, the driver gives [`driver::Error::Budget`].
+    ///
+    /// A start refuses a budget and [socket memory](Builder::socket_memory) above the [`memory_limit`]
+    /// together with [`PlanError::BudgetAboveMemory`].
     #[must_use]
     pub fn budget(self, budget: Budget) -> Self {
         Self {
@@ -651,7 +654,7 @@ impl Builder {
         // This thread makes the workers, with their tables in one space. When one has CPUs, each thread makes its own
         // worker, so the reports stay in the order of the indexes.
         let mut space = (workers > 0 && plans.iter().all(|plan| plan.target.is_none()))
-            .then(Space::new)
+            .then(|| Space::charged(&budget))
             .transpose()
             .map_err(|_| fail(Cause::Allocation))?;
         let refused = (0..).zip(plans).zip(shared).try_for_each(|((index, plan), shared)| {

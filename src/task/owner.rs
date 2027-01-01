@@ -164,7 +164,7 @@ type Reserved<'a, F> = (&'a Slot<Shared>, Permit, Box<MaybeUninit<TaskCell<F>>>)
 pub(super) struct Lazy {
     pub(super) config: crate::driver::Config,
     pub(super) blocking: Option<crate::blocking::Submitter>,
-    pub(super) buffers: Option<(crate::runtime::ReceiveBuffers, crate::capacity::Budget)>,
+    pub(super) buffers: Option<crate::runtime::ReceiveBuffers>,
     pub(super) tickets: Option<crate::driver::plan::Tickets>,
 }
 

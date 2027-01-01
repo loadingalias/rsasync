@@ -55,7 +55,7 @@ impl RingOwner {
         local.lazy.set(Some(super::owner::Lazy {
             config,
             blocking,
-            buffers: buffers.map(|buffers| (buffers, budget.clone())),
+            buffers,
             tickets,
         }));
         Ok(Self {
@@ -537,12 +537,12 @@ impl Local {
         else {
             return;
         };
-        let started = Driver::new(config).and_then(|mut driver| {
+        let started = Driver::charged(config, &self.budget).and_then(|mut driver| {
             driver.use_tickets(tickets)?;
             // The budget charges the pool, and a refusal fails the owner as its driver would.
-            if let Some((buffers, budget)) = buffers {
+            if let Some(buffers) = buffers {
                 buffers
-                    .provide(&mut driver, &budget, LocalPool::new)
+                    .provide(&mut driver, &self.budget, LocalPool::new)
                     .map_err(|error| match error {
                         crate::runtime::WorkerError::Driver(error) => error,
                         other => driver::Error::System(io::Error::other(other)),

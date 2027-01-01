@@ -37,7 +37,7 @@ use core::fmt;
 use core::mem::{self, ManuallyDrop};
 use core::num::NonZeroU64;
 
-use crate::memory::{Groups, List, Space};
+use crate::memory::{Groups, List, Space, SpaceError};
 use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, try_arc};
 
@@ -293,12 +293,12 @@ pub(crate) struct Table<T> {
 }
 
 impl<T> Table<T> {
-    /// A table of `slots` operations in `space`. It refuses when the allocator refuses.
+    /// A table of `slots` operations in `space`. The budget or the allocator can refuse it.
     ///
     /// # Panics
     ///
     /// If `slots` is above [`MAX_SLOTS`].
-    pub(crate) fn new(slots: u32, space: &mut Space) -> Result<Self, AllocError> {
+    pub(crate) fn new(slots: u32, space: &mut Space) -> Result<Self, SpaceError> {
         assert!(slots <= MAX_SLOTS, "an operation table has at most 2^30 slots");
         Ok(Self {
             slots: space.room(slots as usize)?,

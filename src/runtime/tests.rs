@@ -257,6 +257,59 @@ fn an_adoption_at_the_file_limit_gives_the_child_and_its_pipe_back() {
         .unwrap();
 }
 
+/// A large operation limit must fit even with no live I/O and no receive buffers.
+/// The caller can use the same budget after either start fails.
+#[test]
+fn a_budget_that_cannot_hold_the_driver_tables_refuses_workers_and_first_io() {
+    let budget = budget();
+    let builder = || {
+        Runtime::builder()
+            .blocking(None)
+            .receive_buffers(None)
+            .task_slots(4)
+            .timers(NonZeroU32::MIN, Duration::from_millis(1))
+            .driver(Config::new().resources(16).operations(65_536))
+            .budget(budget.clone())
+    };
+    let failure = builder().local_workers(1).build().unwrap_err();
+    assert_matches!(
+        failure.cause(),
+        Cause::Worker {
+            index: 0,
+            error: WorkerError::Driver(driver::Error::Budget(_)),
+        }
+    );
+    assert_eq!(budget.available(), budget.bound());
+
+    let runtime = builder().build().unwrap();
+    runtime.block_on(async {}).unwrap();
+    let failed = runtime.block_on(async {
+        assert!(with_driver((), |_, ()| ()).is_err());
+    });
+    assert_matches!(failed, Err(BlockOnError::Start(driver::Error::Budget(_))));
+    drop(runtime);
+    assert_eq!(budget.available(), budget.bound());
+}
+
+/// When two workers share a region, its first table can end while another still holds the memory.
+/// A new region must keep its own charge across this release.
+#[test]
+fn a_shared_region_keeps_its_table_charges_until_the_last_table_leaves() {
+    const LARGE: usize = 16 << 20;
+    let budget = Budget::new(NonZeroU64::new(LARGE as u64 + 8192).unwrap());
+    let mut space = Space::charged(&budget).unwrap();
+    let first = space.room::<u64>(512).unwrap();
+    let second = space.room::<u32>(1024).unwrap();
+    let last = space.room::<u8>(LARGE).unwrap();
+    drop(space);
+    drop(first);
+    budget.reserve(1).unwrap_err();
+    drop(second);
+    assert_eq!(budget.available(), 8192);
+    drop(last);
+    assert_eq!(budget.available(), budget.bound());
+}
+
 /// A lazy driver of `block_on` that the descriptor limit does not let start fails the owner: the
 /// local call refuses with `Reason::NoDriver`, and `block_on` gives the error of the start, also
 /// after its root ended. A task that is live then ends with `OwnerFailed`, not with the
