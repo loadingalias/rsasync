@@ -148,6 +148,7 @@ impl Park for Thread {
     ) -> Result<(), Self::Error> {
         if !local.woken(awaited) {
             park(until.map(Until::remaining));
+            local.waited();
         }
         Ok(())
     }
@@ -257,6 +258,8 @@ pub(super) struct Local {
     pub(super) lazy: Cell<Option<Lazy>>,
     /// The local tasks and queued factories that this shutdown cancelled.
     pub(super) cancelled: Cell<u32>,
+    /// Waits since the start of this call to `block_on`.
+    pub(super) waits: Cell<u64>,
     /// The home got its ring after the last turn, so the next park returns at once: the turn
     /// after it takes the list and the root flag before a wait in the ring (`slot`).
     #[cfg(local_io)]
@@ -326,6 +329,7 @@ impl Local {
             #[cfg(local_io)]
             lazy: Cell::new(None),
             cancelled: Cell::new(0),
+            waits: Cell::new(0),
             #[cfg(local_io)]
             switched: Cell::new(false),
             #[cfg(local_io)]
@@ -714,6 +718,10 @@ impl Local {
         self.closed.set(false);
     }
 
+    pub(super) fn waited(&self) {
+        self.waits.update(|count| count.wrapping_add(1));
+    }
+
     /// Polls `root` and the tasks of this owner on this thread until `root` gives its output.
     /// Then it cancels each task that is still live, and returns after they ended. `home` does the
     /// other work of the home in each turn, and it waits when no work is ready. A failure of `home`
@@ -724,6 +732,7 @@ impl Local {
         home: &mut P,
     ) -> Result<F::Output, P::Error> {
         self.cancelled.set(0);
+        self.waits.set(0);
         let mut cx = Context::from_waker(&self.root);
         let mut poll_root = true;
         let output = loop {

@@ -481,12 +481,16 @@ pub(in crate::driver) fn a_forgotten_future_releases_its_buffer_only_after_the_t
     let mut driver = suite::driver(Config::new(), backend);
     let (read, mut writer) = pipe();
     let mut reader = reader(&mut driver, read);
+    let (mut earlier, _writer) = ready_reader(&mut driver);
+    let first = driver.recv(&mut earlier, Backing::from(Vec::with_capacity(1))).unwrap();
     mem::forget(driver.recv(&mut reader, recorded(&log, 16)).unwrap());
     driver.turn().unwrap();
     assert!(taken(&log).is_empty());
 
     writer.write_all(b"x").unwrap();
-    drive_until_completed(&mut driver);
+    settle(&mut driver);
+    // Free the first slot. The driver must still close the forgotten result after the gap.
+    assert_matches!(block_on(first), Ok((Ok(1), _)));
     note(&log, "completed");
     assert_eq!(driver.teardown().unwrap().cancelled(), 0);
     assert_eq!(taken(&log), ["completed", "released"]);

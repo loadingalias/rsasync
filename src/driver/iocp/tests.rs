@@ -12,6 +12,42 @@ use crate::uring::{Cqe, Sqe};
 const WAIT_MS: u32 = 5_000;
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 
+/// A worker that took a packet for the home can keep running a task when the home needs its next wake.
+#[cfg(feature = "movable")]
+#[test]
+fn the_port_wakes_its_owner_while_the_last_harvester_runs() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let mut port = Port::new(1, 1, 0).unwrap();
+    let shared = super::Arc::clone(&port.shared);
+    let (ready, started) = std::sync::mpsc::channel();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let finished = &done;
+        scope.spawn(move || {
+            let mut packet = [sys::OverlappedEntry::default()];
+            super::post_wake(shared.handle().addr());
+            assert_eq!(shared.remove(&mut packet, WAIT_MS).unwrap(), 1);
+            assert_eq!(packet[0].key, super::WAKE);
+            let end = Instant::now() + Duration::from_millis(WAIT_MS.into());
+            ready.send(()).unwrap();
+            while !finished.load(Ordering::Acquire) && Instant::now() < end {
+                core::hint::spin_loop();
+            }
+            assert!(
+                finished.load(Ordering::Acquire),
+                "the owner needed the harvester to stop"
+            );
+        });
+        started.recv().unwrap();
+        port.wake().post();
+        let woke = port.poll(WAIT_MS / 2);
+        done.store(true, Ordering::Release);
+        assert!(woke.unwrap(), "the active harvester blocked the wake packet");
+    });
+}
+
 /// Fixed inputs check the decision even on hosts that always return pending for truncation.
 #[test]
 fn an_immediate_warning_obeys_the_socket_packet_mode() {

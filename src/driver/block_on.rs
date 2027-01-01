@@ -55,7 +55,7 @@ impl Driver {
                     linux_kernel => driver.drain_until(),
                     _ => None,
                 };
-                driver.wait_in(until)
+                driver.wait_in(until).map(|_| ())
             })?;
         }
     }

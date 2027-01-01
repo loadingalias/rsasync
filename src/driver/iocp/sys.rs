@@ -61,7 +61,7 @@ pub(crate) struct Overlapped {
 
 /// `OVERLAPPED_ENTRY`: one packet that `GetQueuedCompletionStatusEx` removed from the port.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct OverlappedEntry {
     /// `lpCompletionKey`: the key of the association, or of a posted packet (`ULONG_PTR`).
     pub(crate) key: usize,

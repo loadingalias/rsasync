@@ -186,6 +186,32 @@ impl Shared {
     fn handle(&self) -> sys::Handle {
         self.port.as_raw_handle()
     }
+
+    /// Waits at most `timeout` milliseconds for packets. A timeout gives zero packets.
+    #[expect(unsafe_code, reason = "the kernel writes the event array")]
+    fn remove(&self, events: &mut [OverlappedEntry], timeout: u32) -> io::Result<usize> {
+        let capacity = u32::try_from(events.len()).unwrap_or(u32::MAX);
+        let mut removed = 0;
+        // SAFETY: the array has room for at least `capacity` entries. The port stays open through the call.
+        if unsafe {
+            sys::GetQueuedCompletionStatusEx(
+                self.handle(),
+                events.as_mut_ptr(),
+                capacity,
+                &raw mut removed,
+                timeout,
+                0,
+            )
+        } != 0
+        {
+            return Ok(removed as usize);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(sys::WAIT_TIMEOUT) => Ok(0),
+            _ => Err(error),
+        }
+    }
 }
 
 /// The wake of a port, from any thread: a packet that ends a wait. At most one waits in the port.
@@ -683,14 +709,19 @@ impl Port {
         let queues = Queues::new(entries, completions, jobs, 0)?;
         let slots = queues.free.len();
         startup()?;
-        // SAFETY: with no file handle, the call makes a new port and names no memory. One thread,
-        // the thread of the driver, takes its packets.
+        // Windows still counts a worker that took a packet for another worker and went on to poll a
+        // task. Only the engine gate limits access to the driver. Leave room for every possible harvester.
+        #[cfg(feature = "movable")]
+        let threads = crate::runtime::MAX_WORKERS;
+        #[cfg(not(feature = "movable"))]
+        let threads = 1;
+        // SAFETY: with no file handle, the call makes a new port and names no memory.
         let port = unsafe {
             sys::CreateIoCompletionPort(
                 ptr::without_provenance_mut(sys::INVALID_HANDLE_VALUE),
                 ptr::null_mut(),
                 0,
-                1,
+                threads,
             )
         };
         if port.is_null() {
@@ -718,13 +749,7 @@ impl Port {
             #[cfg(feature = "movable")]
             fail_association: false,
             slots: room(slots).map_err(out_of_memory)?,
-            events: filled(EVENTS, || OverlappedEntry {
-                key: 0,
-                overlapped: ptr::null_mut(),
-                internal: 0,
-                bytes: 0,
-            })
-            .map_err(out_of_memory)?,
+            events: filled(EVENTS, OverlappedEntry::default).map_err(out_of_memory)?,
             woken: false,
         })
     }
@@ -1091,36 +1116,15 @@ impl Port {
 
     /// Waits up to `timeout` milliseconds for packets, and ends the calls of their slots. Gives
     /// whether a wake came.
-    #[expect(unsafe_code, reason = "the kernel writes the event array")]
     fn poll(&mut self, timeout: u32) -> io::Result<bool> {
         self.queues.ran = None;
         if self.rio.is_some() {
             self.poll_rio(timeout)?;
         }
-        let capacity = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
-        let mut removed = 0;
-        // SAFETY: the array has `capacity` entries, and the kernel writes at most that many.
-        let taken = unsafe {
-            sys::GetQueuedCompletionStatusEx(
-                self.shared.handle(),
-                self.events.as_mut_ptr(),
-                capacity,
-                &raw mut removed,
-                timeout,
-                0,
-            )
-        };
-        if taken == 0 {
-            self.queues.full = false;
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(sys::WAIT_TIMEOUT) => Ok(false),
-                _ => Err(error),
-            };
-        }
-        self.queues.full = removed == capacity;
+        let removed = self.shared.remove(&mut self.events, timeout)?;
+        self.queues.full = removed == self.events.len();
         let mut woke = false;
-        for event in 0..removed as usize {
+        for event in 0..removed {
             let OverlappedEntry {
                 key, overlapped, bytes, ..
             } = self.events[event];

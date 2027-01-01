@@ -295,7 +295,7 @@ pub(crate) struct Ended {
 
 /// Waits in `driver`, at most until `until`.
 #[inline(always)]
-fn wait(driver: &mut Driver, until: Option<Until>) -> io::Result<()> {
+fn wait(driver: &mut Driver, until: Option<Until>) -> io::Result<bool> {
     // A detached stream at its drain limit needs a turn, which resets it.
     #[cfg(linux_kernel)]
     let until = earliest(until, driver.drain_until());
@@ -397,7 +397,10 @@ impl Park for Drive<'_> {
             if self.worker.is_some() {
                 return self.park_worker(driver, until);
             }
-            wait(driver, until)
+            if wait(driver, until)? {
+                local.waited();
+            }
+            Ok(())
         });
         turned.map_err(Failure::Driver)?;
         // A driver with more work does not wait, and its worker reads the readiness queue here.
@@ -451,10 +454,10 @@ impl Drive<'_> {
             pool.rise(lane, self.events.count(), limit);
             waited
         } else {
-            wait(driver, until)
+            wait(driver, until).map(|_| ())
         };
         #[cfg(not(unix))]
-        let waited = wait(driver, until);
+        let waited = wait(driver, until).map(|_| ());
         pool.unpark(lane);
         #[cfg(unix)]
         driver.publish(&mut self.events);

@@ -94,13 +94,12 @@ use super::Target;
 use super::late::{Late, Read};
 use super::table::{self, END, Owner, Slot, SlotRef, TAGS, Table};
 use crate::capacity::Permit;
-#[cfg(local_io)]
-use crate::driver;
 use crate::sync::{
-    Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     const_fn, thread, unpark,
 };
+#[cfg(local_io)]
+use crate::{driver, sync::Arc};
 
 /// In a slot word of the pool: the task has one entry in a ready queue.
 #[cfg(any(all(test, loom), movable_io))]

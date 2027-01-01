@@ -3417,7 +3417,7 @@ impl Driver {
     /// A failure of the kernel entry other than an interrupt or a full queue, which leave work for
     /// the next turn.
     pub fn wait(&mut self) -> io::Result<()> {
-        self.wait_in(None)
+        self.wait_in(None).map(|_| ())
     }
 
     /// Blocks as [`wait`](Self::wait) does, but at most until `deadline`, an instant of `clock`. A
@@ -3463,7 +3463,7 @@ impl Driver {
     /// `clock`. A failure of the kernel entry, as for [`wait`](Self::wait).
     pub fn wait_until(&mut self, deadline: crate::time::Deadline, clock: crate::clock::NativeClock) -> io::Result<()> {
         let until = crate::clock::Until::checked(deadline.instant(), clock).ok_or(io::ErrorKind::InvalidInput)?;
-        self.wait_in(Some(until))
+        self.wait_in(Some(until)).map(|_| ())
     }
 
     /// Clears a wake descriptor that something watches outside a wait, after a harvest with no
@@ -3483,18 +3483,19 @@ impl Driver {
 
     /// The wait of [`wait`](Self::wait), with no limit or until `until`. On IOCP, a request or a
     /// wake of another thread posts a packet to the port, which ends the wait.
-    pub(crate) fn wait_in(&mut self, until: Option<crate::clock::Until>) -> io::Result<()> {
+    /// Gives false if a wake or ready work prevented the wait.
+    pub(crate) fn wait_in(&mut self, until: Option<crate::clock::Until>) -> io::Result<bool> {
         let waited = self.wait_in_queue(until);
         self.shared.sleep.end();
         waited
     }
 
     /// The wait of [`wait_in`](Self::wait_in), before the owner runs again.
-    fn wait_in_queue(&mut self, until: Option<crate::clock::Until>) -> io::Result<()> {
+    fn wait_in_queue(&mut self, until: Option<crate::clock::Until>) -> io::Result<bool> {
         #[cfg(all(movable_io, unix))]
         self.disarm()?;
         if !self.starts_wait()? {
-            return Ok(());
+            return Ok(false);
         }
         #[cfg(linux_kernel)]
         let entered = if self.file_limit.watches(self.resources.file_operations) {
@@ -3509,7 +3510,7 @@ impl Driver {
         // so signals that come faster than that time would keep it past `until`.
         match entered {
             Err(error) if !retryable(&error) => Err(error),
-            _ => Ok(()),
+            _ => Ok(true),
         }
     }
 
@@ -5173,8 +5174,8 @@ impl Drop for Driver {
                 drop(ring.unpin_all());
             }
         }
-        for entry in self.shared.entries.iter() {
-            entry.close();
+        for index in self.table.entries() {
+            self.shared.entries[index].close();
         }
         #[cfg(local_io)]
         {

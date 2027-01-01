@@ -431,17 +431,15 @@ impl<T> Table<T> {
     /// A driver that drops with a live release slot must leave the registered pages with the ring.
     #[cfg(linux_kernel)]
     pub(crate) fn has_releases(&self) -> bool {
-        self.slots.iter().any(Slot::is_release)
+        self.releases().next().is_some()
     }
 
     /// The release slots that wait for their notices, each with its resources.
     #[cfg(linux_kernel)]
     pub(crate) fn releases(&self) -> impl Iterator<Item = (OpId, &T)> {
-        self.slots
-            .iter()
-            .zip(0..)
-            .filter(|(slot, _)| slot.is_release())
-            .filter_map(|(slot, index)| Some((OpId::new(index, slot.generation), slot.resources()?)))
+        self.occupied()
+            .filter(|(_, slot)| slot.is_release())
+            .filter_map(|(id, slot)| Some((id, slot.resources()?)))
     }
 
     /// Controlled delivery can hold the notice after the caller took the send result.
@@ -572,18 +570,29 @@ impl<T> Table<T> {
         })
     }
 
-    /// Operations still waiting for a result, excluding buffer releases.
-    pub(crate) fn running(&self) -> impl Iterator<Item = OpId> {
+    /// Count occupied slots after the filter. Free slots can precede the last operation.
+    fn occupied(&self) -> impl Iterator<Item = (OpId, &Slot<T>)> {
         self.slots
             .iter()
             .zip(0..)
-            .filter(|(slot, _)| slot.runs())
-            .map(|(slot, index)| OpId::new(index, slot.generation))
+            .filter(|(slot, _)| !matches!(slot.state, State::Free))
+            .take(self.used as usize)
+            .map(|(slot, index)| (OpId::new(index, slot.generation), slot))
+    }
+
+    /// Include completed results that still have a consumer and slots that wait for a notice.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = u32> {
+        self.occupied().map(|(id, _)| id.index())
+    }
+
+    /// Operations still waiting for a result, excluding buffer releases.
+    pub(crate) fn running(&self) -> impl Iterator<Item = OpId> {
+        self.occupied().filter_map(|(id, slot)| slot.runs().then_some(id))
     }
 
     /// Whether an event can still come: an operation runs.
     pub(crate) fn busy(&self) -> bool {
-        self.slots.iter().any(|slot| slot.shape().is_some())
+        self.occupied().any(|(_, slot)| slot.shape().is_some())
     }
 
     /// The slot of a live operation, or `None` for a stale identity.

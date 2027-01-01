@@ -899,6 +899,33 @@ fn one_seed_gives_each_generator_the_same_values_and_no_two_generators_share_a_s
     assert_ne!(draws(Runtime::builder()), draws(Runtime::builder()));
 }
 
+/// Inline work shares one allowance across a yield. A wait renews it, also after the first I/O.
+#[test]
+fn a_root_renews_its_inline_budget_only_after_a_wait() {
+    use crate::task::{root_waits, sleep, yield_now};
+
+    let runtime = Runtime::builder().local_workers(1).build().unwrap();
+    assert_eq!(root_waits(), None);
+    for driver in [false, true] {
+        runtime
+            .block_on(async {
+                assert_eq!(root_waits(), Some(0));
+                if driver {
+                    with_driver((), |_, ()| ()).unwrap();
+                }
+                yield_now().await;
+                assert_eq!(root_waits(), Some(0));
+                sleep(Duration::from_millis(50)).unwrap().await.unwrap();
+                assert!(root_waits().unwrap() > 0);
+            })
+            .unwrap();
+    }
+    assert_eq!(root_waits(), None);
+    let mut handle = runtime.handle().unwrap();
+    let worker = handle.spawn_on(WorkerId::new(0), || async { root_waits() }).unwrap();
+    assert_eq!(worker.join_blocking().unwrap(), None);
+}
+
 /// A timer that a root gives back belongs to the call that made it. It ends with that call, so the next call does not
 /// wait for it.
 #[test]

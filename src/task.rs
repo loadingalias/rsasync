@@ -387,6 +387,22 @@ fn current() -> Option<Rc<Local>> {
     CURRENT.try_with(|current| current.borrow().clone()).ok().flatten()
 }
 
+/// The number of waits of this thread in the current call to `block_on` on a runtime or a [`LocalOwner`].
+/// The root and its local tasks see the same count. Outside the call and on workers this gives `None`.
+///
+/// Use a change of this count to renew a budget for inline work. A yield or a pending poll alone
+/// does not renew it. A wait counts even if a wake makes it return immediately.
+/// Compare values only within one call. Each call starts at zero. The count wraps after `u64::MAX`.
+#[must_use]
+pub fn root_waits() -> Option<u64> {
+    let local = current()?;
+    #[cfg(local_io)]
+    if local.lifecycle.get().is_some() {
+        return None;
+    }
+    Some(local.waits.get())
+}
+
 /// Makes a timer that expires at `deadline` in the timer storage of the owner of this thread
 /// ([`LocalOwner::use_timers`]). The owner fires it in the first turn at or after its tick: never
 /// before `deadline`. A drop of the timer cancels it and frees its place, and the cancel wakes no

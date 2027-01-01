@@ -211,7 +211,7 @@ impl<T> Groups<T> {
     }
 
     /// The items of each group that exists.
-    #[cfg(io_driver)]
+    #[cfg(all(movable_io, unix))]
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         self.0.iter().filter_map(Self::group).flatten()
     }

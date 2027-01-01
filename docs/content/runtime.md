@@ -186,7 +186,12 @@ see [the stack that a spawn and block_on need](tasks.md#the-stack-that-a-spawn-a
 The value of `root` drops at the return of the call, after the teardown of the owner. An `async`
 block drops what it holds when it gives its output, before that teardown.
 
-So no buffer of an operation of the call is in the kernel after `block_on` returns. Work that must
+Use `task::root_waits()` to limit the inline work between waits. Save the count with the budget of the call.
+Reset the budget when the count changes. The root and its local tasks share the count, which starts at zero.
+A wait counts even if a wake makes it return immediately. A yield or a pending poll alone leaves the count unchanged.
+Workers and code outside the call get `None`.
+
+No buffer of an operation of the call is in the kernel after `block_on` returns. Work that must
 outlive the root belongs on a worker. Each call gets its own owner, with its own task slots,
 timers, driver, and generator. A waker of the call that you keep after the return holds no
 descriptor of that driver, and a wake through it does nothing.

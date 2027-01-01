@@ -174,6 +174,9 @@ leaves that are always ready yields its thread at the budget, so the other tasks
 [Scheduling](scheduling.md) gives the turn, the budget and its measured default, and what the owner
 cannot stop.
 
+To limit work across several polls, compare [the wait count of the root](runtime.md#run-the-calling-thread-with-block_on)
+within one call to `block_on`.
+
 ## Wakes
 
 The waker of a task works from each thread. A wake on another thread schedules the task on its
