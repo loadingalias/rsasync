@@ -106,17 +106,20 @@ enough:
 - A task that no worker polled yet is behind its next one. The mean time tells nothing of such a task, so
   a worker makes this wake at most one time in 50 µs.
 
-Two tasks can wait for each other, for example at a channel. On two workers, each send, receive, and wake moves
-cache lines between two CPUs and takes longer. So the pool measures the work of each task between two such waits:
+When two tasks exchange values on different workers, each operation can move cache lines between CPUs.
+The pool samples the work between operations on an rsasync MPMC channel.
 
-| Work of the longer one | Rule |
+| Measured work | What the pool does |
 | --- | --- |
-| Less than 0.5 µs | The two stay on one worker. Other such pairs spread to the idle workers |
-| 0.5 to 4 µs | They run on several workers. Before a receive of an MPMC channel waits, it looks again for some microseconds, because a park and its wake take longer. So does a send, in a channel of at most 8 slots |
-| More than 4 µs | While few values are left, a receive of an MPMC channel takes one in each poll, so the other receivers get the next ones |
+| Both tasks below 0.5 µs | The pool tries to keep the pair on one worker. Other pairs can run on idle workers. |
+| The longer task from 0.5 µs to below 4 µs | A receive can look again in the next poll before it waits. With at most eight slots, a send can look again in the same poll. |
+| Receiver at or above 4 µs | When few values remain, the receiver takes at most one per poll. Other receivers can take the next values. |
 
-A task that no worker polled yet, or that calls the system, can always move. When a task waits for something else,
-such as a channel of another crate, the mean time of the polls counts as its work.
+An idle worker can also steal a new task or one that calls the system.
+A channel from another crate can wake a task without reporting work between operations.
+The worker still uses its mean poll time to estimate the work behind its next task.
+If only one task waits, that estimate alone cannot trigger the 50 µs wake.
+A loop over ready values can keep the worker until [the poll ends](#what-the-owner-cannot-stop).
 
 A worker that parks at the same time can miss the wake. The first worker then runs the tasks, or the
 monitor moves them within its bound. So a load of few short tasks runs on fewer workers than the pool has.
