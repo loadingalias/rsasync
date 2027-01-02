@@ -3845,8 +3845,9 @@ impl Driver {
         if self.table.is_full() {
             self.take_requests();
         }
-        let slot = self.table.next();
-        if slot
+        if self
+            .table
+            .prepare()
             .and_then(|slot| self.shared.entries.reach(slot, |_| Entry::new()))
             .is_none()
         {

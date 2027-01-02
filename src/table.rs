@@ -324,26 +324,20 @@ impl<T> Table<T> {
         self.used == self.limit
     }
 
-    /// The slot that the next [`begin`](Self::begin) takes, or `None` when no slot is free.
-    #[cfg(any(movable_io, all(local_io, unix)))]
-    pub(crate) const fn next(&self) -> Option<u32> {
-        if self.is_full() {
-            None
-        } else if self.free == NIL {
-            Some(self.used)
-        } else {
-            Some(self.free)
+    /// Prepares the next slot and its request entry before a send can write any bytes.
+    #[inline(always)]
+    pub(crate) fn prepare(&mut self) -> Option<u32> {
+        if self.free == NIL {
+            self.make()?;
         }
+        Some(self.free)
     }
 
     /// Records an operation before its submission: its resources and its shape. Its consumer has
     /// interest. Refuses when no slot is free.
     #[inline(always)]
     pub(crate) fn begin(&mut self, resources: T, shape: Shape) -> Option<OpId> {
-        if self.free == NIL {
-            self.make()?;
-        }
-        let index = self.free;
+        let index = self.prepare()?;
         let slot = self.slots.get_mut(index as usize)?;
         self.free = slot.next_free;
         self.used += 1;

@@ -234,6 +234,21 @@ pub(super) fn driver(config: Config) -> Driver {
     Driver::new(config).expect("the test host allows io_uring")
 }
 
+/// A partial send on a new worker must record the remaining bytes even if the allocator now refuses.
+#[cfg(any(movable_io, all(local_io, unix)))]
+#[test]
+fn a_partial_send_needs_no_allocation_after_the_driver_checks_room() {
+    use crate::table::tests::allocations::count;
+
+    let mut driver = driver(Config::new());
+    let tag = super::Tag::new(None, super::Kind::Queued);
+    driver.can_open().unwrap();
+    let before = count();
+    let id = driver.reserve_operation(tag, tag.shape()).unwrap();
+    driver.table.withdraw(id).unwrap();
+    assert_eq!(count(), before);
+}
+
 /// A limit of 0, for example from a settings file, refuses the driver on each backend.
 #[test]
 fn a_limit_of_0_refuses_the_driver() {
