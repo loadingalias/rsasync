@@ -4,6 +4,7 @@
 //! from the scheduled instant to the start of the send, tells whether the client kept its schedule.
 //! With `--slice MILLISECONDS`, the client also gives the 99.9th percentile of each slice of the
 //! window, by the scheduled instant of each request, so a short stall of the server shows.
+//! The same requests give the time from the actual offer through the reply, without the send lag.
 //!
 //! With `--bytes 16..4096`, each request repeats its worker, stream and scheduled instant.
 //! Verification uses the exact bytes sent, even across split or combined replies.
@@ -140,6 +141,8 @@ struct Stats {
     lag: Histogram,
     /// With slices, compare the beginning and end of the window for a growing backlog.
     lag_halves: [Histogram; 2],
+    /// Time from the end of the pacer wait to the reply, for windows with slices.
+    after_offer: Histogram,
     /// Each verified response, including warmup and drain.
     verified: u64,
     /// The responses that came during the window.
@@ -153,6 +156,7 @@ impl Stats {
     fn merge(&mut self, other: &Self) {
         self.latency.merge(&other.latency);
         self.lag.merge(&other.lag);
+        self.after_offer.merge(&other.after_offer);
         for (half, more) in self.lag_halves.iter_mut().zip(&other.lag_halves) {
             half.merge(more);
         }
@@ -235,7 +239,11 @@ pub(crate) fn run(plan: Plan) -> Result<(), String> {
             extra.push_str(&format!(",\"bytes\":{bytes},\"verified\":{}", total.verified));
         }
         if !plan.slice.is_zero() {
-            extra.push_str(&format!(",\"slices\":{}", slices(&mut total.samples, plan.slice)));
+            extra.push_str(&format!(
+                ",\"after_offer_ns\":{},\"slices\":{}",
+                percentiles(&total.after_offer),
+                slices(&mut total.samples, plan.slice)
+            ));
         }
         extra
     };
@@ -381,21 +389,23 @@ async fn connect(target: SocketAddr, options: TcpOptions) -> Result<TcpStream, S
 
 impl Connection {
     /// The offer starts a connect in churn mode and a send on a persistent stream.
-    async fn offer(&self, at: u64) {
+    async fn offer(&self, at: u64) -> u64 {
         let schedule = &self.schedule;
         self.pacer.until(self.slot, at, schedule.start).await;
-        if at >= schedule.warm {
-            let lag = elapsed(schedule.start).saturating_sub(at);
-            let mut stats = self.stats.borrow_mut();
-            stats.lag.record(lag);
-            if schedule.slice != 0 || self.bytes.is_some() {
-                let late = at >= schedule.warm.midpoint(schedule.end);
-                stats.lag_halves[usize::from(late)].record(lag);
-            }
+        if at < schedule.warm {
+            return 0;
         }
+        let lag = elapsed(schedule.start).saturating_sub(at);
+        let mut stats = self.stats.borrow_mut();
+        stats.lag.record(lag);
+        if schedule.slice != 0 || self.bytes.is_some() {
+            let late = at >= schedule.warm.midpoint(schedule.end);
+            stats.lag_halves[usize::from(late)].record(lag);
+        }
+        lag
     }
 
-    fn reply(&self, at: u64, now: u64) {
+    fn reply(&self, at: u64, lag: u64, now: u64) {
         let schedule = &self.schedule;
         let mut stats = self.stats.borrow_mut();
         stats.verified += 1;
@@ -403,6 +413,7 @@ impl Connection {
             let latency = now.saturating_sub(at);
             stats.latency.record(latency);
             if let Some(slice) = (at - schedule.warm).checked_div(schedule.slice) {
+                stats.after_offer.record(latency.saturating_sub(lag));
                 stats.samples.push((
                     u32::try_from(slice).unwrap_or(u32::MAX),
                     u32::try_from(latency).unwrap_or(u32::MAX),
@@ -430,7 +441,7 @@ impl Connection {
         let mut reply = Backing::from(Vec::with_capacity(request.len() + 1));
         while at < self.schedule.end {
             request[8..].copy_from_slice(&at.to_le_bytes());
-            self.offer(at).await;
+            let lag = self.offer(at).await;
             let mut stream = connect(self.target, self.options).await?;
             let (_, mut write) = stream.split();
             send_all(&mut write, Lease::from(request.to_vec())).await?;
@@ -464,7 +475,7 @@ impl Connection {
                 .await
                 .map_err(|error| format!("close: {error:?}"))?;
             let now = elapsed(self.schedule.start);
-            self.reply(at, now);
+            self.reply(at, lag, now);
             at = at.saturating_add(self.schedule.gap(&mut rng).max(1));
             if self.schedule.mean == 0.0 {
                 at = at.max(now);
@@ -489,9 +500,9 @@ impl Connection {
         let mut buffer = Backing::from(Vec::with_capacity(size + 1));
         let mut at = 1;
         while at < self.schedule.end {
-            self.offer(at).await;
+            let lag = self.offer(at).await;
             header[8..].copy_from_slice(&at.to_le_bytes());
-            let request = send_all(&mut write, Lease::from(header.repeat(size / header.len()))).await?;
+            let request = send_all(&mut write, payload(&header, size)).await?;
             buffer.truncate(0);
             while buffer.initialized() < size {
                 buffer = receive_chunk(&mut read, buffer)
@@ -502,7 +513,7 @@ impl Connection {
                 return Err("the reply differs from the request".into());
             }
             let now = elapsed(self.schedule.start);
-            self.reply(at, now);
+            self.reply(at, lag, now);
             at = now.max(at.saturating_add(1));
         }
         self.pacer.finish();
@@ -549,7 +560,7 @@ impl Connection {
         &self,
         mut write: WriteHalf<'_>,
         generator: &mut ChaCha20Rng,
-        waiting: &RefCell<VecDeque<(u64, Lease)>>,
+        waiting: &RefCell<VecDeque<(u64, u64, Lease)>>,
         next: &mut u64,
     ) -> Result<(), String> {
         let schedule = &self.schedule;
@@ -560,7 +571,7 @@ impl Connection {
         let mut sent = 0_u64;
         let mut result = Ok(());
         while at < schedule.end && (self.per_stream == 0 || sent < self.per_stream) {
-            self.offer(at).await;
+            let lag = self.offer(at).await;
             if waiting.borrow().len() >= PENDING_BYTES / size {
                 result = Err("too many unanswered requests on one stream".into());
                 break;
@@ -569,10 +580,10 @@ impl Connection {
                 Some(lease) => lease.clone(),
                 None => {
                     header[8..].copy_from_slice(&at.to_le_bytes());
-                    Lease::from(header.repeat(size / header.len()))
+                    payload(&header, size)
                 }
             };
-            waiting.borrow_mut().push_back((at, lease.clone()));
+            waiting.borrow_mut().push_back((at, lag, lease.clone()));
             if let Err(error) = send_all(&mut write, lease).await {
                 result = Err(error);
                 break;
@@ -591,7 +602,11 @@ impl Connection {
     }
 
     /// Receives each response until the end of the stream, and records its latency.
-    async fn receive(&self, mut read: ReadHalf<'_>, waiting: &RefCell<VecDeque<(u64, Lease)>>) -> Result<(), String> {
+    async fn receive(
+        &self,
+        mut read: ReadHalf<'_>,
+        waiting: &RefCell<VecDeque<(u64, u64, Lease)>>,
+    ) -> Result<(), String> {
         let mut buffer = Backing::from(Vec::with_capacity(64 << 10));
         let mut partial = 0_usize;
         loop {
@@ -604,7 +619,7 @@ impl Connection {
             let mut replies = buffer.bytes();
             let mut waiting = waiting.borrow_mut();
             while !replies.is_empty() {
-                let &(at, ref expected) = waiting.front().ok_or("a response came with no request")?;
+                let &(at, lag, ref expected) = waiting.front().ok_or("a response came with no request")?;
                 let rest = &expected.bytes()[partial..];
                 let take = rest.len().min(replies.len());
                 if replies[..take] != rest[..take] {
@@ -613,7 +628,7 @@ impl Connection {
                 replies = &replies[take..];
                 if take == rest.len() {
                     waiting.pop_front();
-                    self.reply(at, now);
+                    self.reply(at, lag, now);
                     partial = 0;
                 } else {
                     partial += take;
@@ -621,6 +636,13 @@ impl Connection {
             }
         }
     }
+}
+
+/// A request can end in a partial copy of its header.
+fn payload(header: &[u8; 16], size: usize) -> Lease {
+    let mut bytes = header.repeat(size.div_ceil(header.len()));
+    bytes.truncate(size);
+    Lease::from(bytes)
 }
 
 async fn receive_chunk(read: &mut ReadHalf<'_>, buffer: Backing) -> Result<Option<Backing>, String> {

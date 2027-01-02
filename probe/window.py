@@ -108,7 +108,7 @@ def mixed_start(seconds, warmup, work, client_check):
     return start
 
 
-def sample(instant, seconds, first, *command):
+def sample(instant, seconds, first, *command, monitor=None):
     """Start a client `first` seconds early, or sample the server with process ID `first`."""
     tick = os.sysconf('SC_CLK_TCK')
     interface = next(line.split()[0] for line in open('/proc/net/route') if line.split()[1] == '00000000')
@@ -117,12 +117,19 @@ def sample(instant, seconds, first, *command):
         client = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     until(instant)
     start = time.monotonic_ns()
+    if monitor:
+        monitor("enable")
     held = held_back(interface)
     work = None if command else server(first, tick)
     now, idle, processes = snapshot(tick)
+    if monitor:
+        until(instant + seconds / 2 + 0.010)
+        monitor("loaded")
     until(instant + seconds)
     end = time.monotonic_ns()
     later, idle_later, processes_later = snapshot(tick)
+    if monitor:
+        monitor("disable")
     idled = {name: idle_later[name] - idle[name] for name in idle}
     counts = {'processes': processes_later - processes}
     if not command:

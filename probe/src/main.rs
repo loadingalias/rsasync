@@ -74,7 +74,7 @@ fn main() -> Result<(), String> {
         Some((command, rest)) if command == "overload" => service::overload(rest).map_err(|error| error.to_string()),
         _ => Err(
             "usage: probe build | probe server --workers N --port P --completions N \
-                  [--receives pool|single|multi] [--record] [--movable N --bursts none|cpu|io|both] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
+                  [--receives pool|single|multi] [--record|--record-mixed] [--movable N --bursts none|cpu|io|both [--shared]] | probe client --target ADDRESS --connections N --rate PER_SECOND|saturate \
                   --workers N --warmup SECONDS --window SECONDS --seed N [--slice MILLISECONDS] [--bytes 16..4096] [--per-stream N|--connect-burst N] | \
                   probe file --path FILE --block BYTES --size BYTES \
                   --count N --seed N [--depth N] [--host-idle | --polled | --polled-on CPU] [--fixed | --pool plain|registered] \

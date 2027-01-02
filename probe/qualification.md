@@ -79,6 +79,38 @@ DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> \
    All servers do the same work in the bursts, so also report the CPU above that of `none`.
 5. RT-M2 uses Broadwell and memcached. RT-M3 measures a hazard of the kernel. Neither decides this comparison.
 
+### Separate the echo, memory and CPU costs
+
+Keep the original 20 cells and their results. Use a separate series for the combined load.
+Use the same one-queue network setup and CPU grant on each server. Enable `--bytes 1024` to verify the identity of every reply.
+The 20 ms slices also give `after_offer_ns` for the whole window.
+The client removes each request's own send lag before it computes this distribution.
+It includes both network directions, both kernels, the server and the client after the pacer wait.
+Only latency from the scheduled instant decides the comparison.
+
+1. Use [mixed.py](mixed.py) on the server and [window.py](window.py) on the client.
+   Use `--record-mixed` for rsasync. The server uses its network listener and reports the charge for each byte on standard input.
+   Require 1,000 connections, 15 client workers, one second of warmup and 500 slices in 10 seconds.
+   Check both halves of the generator with [record.py](record.py). Keep every failure. Do not replace a window.
+2. Measure PSS, thread count, socket queues and runtime charge after a warm echo, during traffic and after drain.
+   Schedule the loaded reading 10 ms into the burst at the middle of the window.
+   Take the other two readings between bursts. Require zero established sockets at both readings.
+   For each connection report the loaded PSS change, the charge change and the signed difference with its upper 95% endpoint.
+   Use the PSS change alone for the rival ratio. Report nonpositive changes separately. They give no log ratio.
+   R803 has no separate limit for uncharged bytes. Keep the 0.97 memory threshold.
+3. Count user and kernel instructions on CPUs 0 to 7. Require both counts on every CPU for at least 99% of the window.
+   Divide their sum by verified requests. Require 1.00 against work-stealing Tokio.
+   Count system calls in separate diagnostic windows. Keep application copies separate from kernel copies.
+4. Use `--workers 8 --movable 8 --shared` for the shared placement.
+   This selects `Placement::Domain` and `Oversubscription::Allow` within the same eight CPUs.
+   Compare two Tokio runtimes on all eight CPUs and on splits of one plus seven and two plus six.
+   Use the same burst schedule and completion checks for all configurations.
+5. For the rate experiment, test 60,000, 120,000 and 180,000 requests/s at a fixed p99.9 limit of 1 ms.
+   Check the generator separately at 125% of each offer. Keep each rate and host group separate.
+   Report the highest tested rate that meets the limit in every window through that rate.
+   A miss at the first rate gives no lower bound. A pass at the last gives no upper bound.
+   Calibration and rates without 12 pairs are diagnostic. They cannot establish a win or replace an equal-work comparison.
+
 ## R804 — Random reads
 
 Read 4 KiB at depths 1, 32 and 128 with identical direct I/O, file size and seeded offsets.

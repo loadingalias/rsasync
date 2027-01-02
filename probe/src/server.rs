@@ -16,7 +16,9 @@
 //! `--record` listens on loopback, and gives the charged bytes of the runtime for each byte of its
 //! standard input (`probe/record.py`).
 //!
-//! With `--movable N`, the runtime also has N movable workers, and each worker runs on the CPU of its number.
+//! With `--movable N`, the runtime also has N movable workers. Mixed workers use separate CPUs by default.
+//! With `--shared`, both modes share the CPU set of the process by cache domain.
+//! With `--record-mixed`, the network server reports its charge on request while the bursts run.
 //! `--bursts` gives the movable workers the same work every 200 ms: tasks that use the CPU, tasks that send blocks
 //! of 128 KiB over loopback TCP to other movable tasks, or half of each. The echo path stays on the local workers, so
 //! a client measures what the bursts cost it. The server reports each burst after all its readers check their byte counts.
@@ -49,7 +51,7 @@ use rsasync::local::{TcpListener, TcpStream};
 use rsasync::movable;
 #[cfg(target_os = "windows")]
 use rsasync::runtime::WorkerId;
-use rsasync::runtime::{Handle, Host, Placement, ReceiveBuffers, Runtime, Selection};
+use rsasync::runtime::{Handle, Host, Oversubscription, Placement, ReceiveBuffers, Runtime, Selection};
 use rsasync::task;
 use rsasync::time::Suspend;
 
@@ -116,6 +118,7 @@ pub(crate) struct Plan {
     completions: u32,
     /// The movable workers, which run only the bursts.
     movable: u32,
+    sharing: Oversubscription,
     bursts: Bursts,
     files: Files,
     receive: Receive,
@@ -206,10 +209,22 @@ impl Plan {
         }
         let backend = crate::linux_backend(arguments)?;
         let workers = value(arguments, "workers")?;
+        let mixed = workers != 0 && movable != 0 && echo == Echo::Local;
+        let sharing = if given("--shared") {
+            if !mixed {
+                return Err("--shared needs local echo workers and movable workers".into());
+            }
+            Oversubscription::Allow
+        } else {
+            Oversubscription::Refuse
+        };
         #[cfg(unix)]
-        let meter = if given("--record") {
-            if workers != 1 || movable != 0 || echo != Echo::Local || bursts != Bursts::None {
+        let meter = if given("--record") || given("--record-mixed") {
+            if given("--record") && (workers != 1 || movable != 0 || echo != Echo::Local) {
                 return Err("--record needs one local echo worker and no movable work".into());
+            }
+            if given("--record-mixed") && !mixed {
+                return Err("--record-mixed needs local echo workers and movable workers".into());
             }
             Some(Budget::new(
                 NonZeroU64::new(rsasync::runtime::DEFAULT_BUDGET).ok_or("budget")?,
@@ -222,6 +237,7 @@ impl Plan {
             port: value(arguments, "port")?,
             completions: value(arguments, "completions")?,
             movable,
+            sharing,
             bursts,
             files,
             receive,
@@ -254,11 +270,19 @@ pub(crate) fn run(plan: &Plan) -> Result<(), String> {
     let placement = match (plan.workers, plan.movable) {
         (0, _) => Placement::Domain,
         (_, 0) => Placement::Dedicated,
-        (local, movable) => Placement::Exact((0..local + movable).collect()),
+        _ if plan.sharing == Oversubscription::Allow => Placement::Domain,
+        (local, movable) => {
+            let count = local.checked_add(movable).ok_or("too many workers")?;
+            if count > rsasync::runtime::MAX_CPUS {
+                return Err("too many workers for exact placement".into());
+            }
+            Placement::Exact((0..count).collect())
+        }
     };
     let mut builder = Runtime::builder()
         .local_workers(plan.workers)
         .movable_workers(plan.movable)
+        .oversubscription(plan.sharing)
         .placement(placement, Selection::Permissive)
         .task_slots(slots)
         .driver(driver);
@@ -320,7 +344,7 @@ fn serve_local(
 ) -> Result<(), String> {
     let kind = Serve::of(plan);
     let budget = plan.meter.clone();
-    let address = if budget.is_some() {
+    let address = if budget.is_some() && plan.movable == 0 {
         SocketAddr::from((Ipv4Addr::LOCALHOST, plan.port))
     } else {
         address
@@ -336,22 +360,30 @@ fn serve_local(
         .map_err(|error| format!("block_on: {error:?}"))?
         .map_err(|error| format!("group: {error:?}"))?;
     writeln!(output, "listening on {}", group.local_addr()).map_err(|error| format!("output: {error}"))?;
+    drop(output);
+    let bursts = if plan.bursts == Bursts::None {
+        None
+    } else {
+        let handle = runtime.handle().map_err(|error| format!("handle: {error:?}"))?;
+        Some(
+            handle
+                .spawn_movable(burst(plan.bursts))
+                .map_err(|refused| refused.to_string())?,
+        )
+    };
     if let Some(budget) = &plan.meter {
         // One byte requests one sample. EOF ends the server after the last measurement.
         use std::io::Read as _;
         let mut input = std::io::stdin().lock();
         let mut command = [0];
         while input.read(&mut command).map_err(|error| error.to_string())? != 0 {
-            writeln!(output, "{}", budget.bound() - budget.available()).map_err(|error| error.to_string())?;
+            writeln!(std::io::stdout(), "{}", budget.bound() - budget.available())
+                .map_err(|error| error.to_string())?;
         }
         return Ok(());
     }
-    drop(output);
-    if plan.bursts != Bursts::None {
-        return background(
-            &runtime.handle().map_err(|error| format!("handle: {error:?}"))?,
-            plan.bursts,
-        );
+    if let Some(task) = bursts {
+        return background(task);
     }
     for member in group.into_tasks() {
         if let Ok(Err(error)) = member.join_blocking() {
@@ -383,7 +415,11 @@ fn serve_local(
     writeln!(output, "listening on {local}").map_err(|error| format!("output: {error}"))?;
     drop(output);
     if plan.bursts != Bursts::None {
-        return background(&handle, plan.bursts);
+        return background(
+            handle
+                .spawn_movable(burst(plan.bursts))
+                .map_err(|refused| refused.to_string())?,
+        );
     }
     acceptor
         .join_blocking()
@@ -590,11 +626,8 @@ async fn echo(mut stream: TcpStream, pool: Rc<RefCell<LocalPool>>) {
     }
 }
 
-/// Gives the movable workers the bursts of `bursts` until the process ends.
-fn background(handle: &Handle, bursts: Bursts) -> Result<(), String> {
-    let task = handle
-        .spawn_movable(burst(bursts))
-        .map_err(|refused| refused.to_string())?;
+/// Report a failure of the burst task to the caller.
+fn background(task: task::JoinHandle<Result<(), Failure>>) -> Result<(), String> {
     task.join_blocking()
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("a burst: {error}"))

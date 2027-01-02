@@ -124,6 +124,33 @@ class Evidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "burst"):
                     check(dict(row, work=work, bursts=wrong), 10, 0)
 
+    def test_mixed_cost_needs_the_full_cpu_set_and_the_connections_must_drain(self):
+        check = runpy.run_path(str(Path(__file__).with_name("mixed.py")))["check"]
+        warm = dict(at_ns=10, end_ns=20, connected=0, socket_count=0, socket_queue_bytes=0,
+                    pss_bytes=2000, charged_bytes=1100, threads=9)
+        loaded = dict(warm, at_ns=5_000_000_000, end_ns=5_000_100_000, connected=1000, socket_count=1000)
+        drained = dict(warm, at_ns=11_000_000_000, end_ns=11_000_100_000)
+        row = dict(work="none", server="mixed", requests=600000, scheduled=600000, verified=660000,
+                   offered=60000, achieved=60000, connections=1000, workers=15, bytes=1024,
+                   start_ns=100, end_ns=10_000_000_100, enable_ns=200, disable_ns=10_000_000_200,
+                   processes=1, client_processes=1, held_back=0, client_held_back=0, log="", bursts=[],
+                   warm=warm, loaded=loaded, drained=drained, lag_p99_ns_by_half=[12000, 11000],
+                   lag_ns=dict(p99=12000), slices=dict(count=500, ms=20),
+                   latency_ns=dict(p999=410000), after_offer_ns=dict(p999=402000),
+                   counter_command=["perf", "stat", "-A", "-C", "0-7"],
+                   counters="".join(f"CPU{i};{n};;instructions:{mode};10000000000;100\n"
+                                    for i in range(8) for mode, n in [("u", 1700), ("k", 2900)]))
+        self.assertEqual(sum(check(row, 60000).values()), 36800)
+        for bad in (dict(counter_command=["perf", "stat", "-p", "42"]),
+                    dict(counter_command=["perf", "stat", "-C", "0-6"]),
+                    dict(counters="\n".join(row["counters"].splitlines()[:-1])),
+                    dict(counters=row["counters"].replace("10000000000", "5000000000", 1)),
+                    dict(loaded=dict(loaded, connected=999)),
+                    dict(drained=dict(drained, socket_count=1)), dict(warm=dict(warm, charged_bytes=0)),
+                    dict(drained=dict(drained, at_ns=80))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(row | bad, 60000)
+
     def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
         check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]
         row = dict(burst="gro", rate=10, window=30, warmup=5, mode="multi", active=dict(drops=0),
@@ -390,8 +417,8 @@ class Evidence(unittest.TestCase):
 def reject_bad_echoes(probe):
     """Reject a lost, partial, corrupt or replayed reply in the real client."""
     for size, end, cause in [(1024, b"", "replies outstanding"), (1024, b"Z", "in a reply"),
-                             (1024, bytes(1024), "differs"), (64, None, "differs"), (4096, None, "differs")]:
-        rate = "saturate" if size == 4096 else "30"
+                             (1024, bytes(1024), "differs"), (17, None, "differs"), (4095, None, "differs")]:
+        rate = "saturate" if size == 4095 else "30"
         with socket.create_server(("127.0.0.1", 0)) as listener:
             listener.settimeout(8)
             port = listener.getsockname()[1]
