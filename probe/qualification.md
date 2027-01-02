@@ -88,7 +88,13 @@ The client removes each request's own send lag before it computes this distribut
 It includes both network directions, both kernels, the server and the client after the pacer wait.
 Only latency from the scheduled instant decides the comparison.
 
-1. Use [mixed.py](mixed.py) on the server and [window.py](window.py) on the client.
+Keep the latency and rate trials separate from the instruction and memory trials.
+Enabling CPU counters on x64 VMs took up to 78 ms inside a 10 s sample.
+The counters can cover 99% of the sample while the delay changes p99.9.
+Keep the original paired results and flag the affected series. Never discard individual slow windows.
+
+1. Use [window.py](window.py) on both hosts for timing. Use [mixed.py](mixed.py) on the server for costs.
+   Use the same builds, offers, burst checks, traffic and order for both series.
    Use `--record-mixed` for rsasync. The server uses its network listener and reports the charge for each byte on standard input.
    Require 1,000 connections, 15 client workers, one second of warmup and 500 slices in 10 seconds.
    Check both halves of the generator with [record.py](record.py). Keep every failure. Do not replace a window.
@@ -99,7 +105,7 @@ Only latency from the scheduled instant decides the comparison.
    Use the PSS change alone for the rival ratio. Report nonpositive changes separately. They give no log ratio.
    R803 has no separate limit for uncharged bytes. Keep the 0.97 memory threshold.
 3. Count user and kernel instructions on CPUs 0 to 7. Require both counts on every CPU for at least 99% of the window.
-   Divide their sum by verified requests. Require 1.00 against work-stealing Tokio.
+   Divide their sum by verified requests in the sample. Require 1.00 against work-stealing Tokio.
    Count system calls in separate diagnostic windows. Keep application copies separate from kernel copies.
 4. Use `--workers 8 --movable 8 --shared` for the shared placement.
    This selects `Placement::Domain` and `Oversubscription::Allow` within the same eight CPUs.
