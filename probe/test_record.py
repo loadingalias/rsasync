@@ -133,8 +133,8 @@ class Evidence(unittest.TestCase):
                 output.write(b"ack\n\0ack\n\0ack\n")
             acknowledge(pipe, "enable")
             acknowledge(pipe, "disable")
-            with self.assertRaisesRegex(ValueError, "stop"):
-                acknowledge(pipe, "stop")
+            with self.assertRaisesRegex(ValueError, "disable"):
+                acknowledge(pipe, "disable")
 
     def test_mixed_cost_needs_the_full_cpu_set_and_the_connections_must_drain(self):
         check = runpy.run_path(str(Path(__file__).with_name("mixed.py")))["check"]

@@ -77,12 +77,9 @@ def observe(row, command, client_check, work, ours, events):
     """Keep the control processes off the server CPUs. Do not restart a failed window."""
     os.sched_setaffinity(0, set(os.sched_getaffinity(0)) - set(range(8)))
     row["command"] = ["taskset", "-c", CPUS, *command]
-    row["counter_command"] = ["sudo", "-n", "perf", "stat", "-A", "-x", ";", "-C", CPUS,
-                              "-e", ",".join(events), "-D", "-1", "--control", "fd:0,1", "--timeout", "60000"]
     pipes = dict(stdin=subprocess.PIPE, bufsize=0)
     with LOG.open("wb") as output, \
-         rec["process"](*row["command"], stdout=output, stderr=subprocess.STDOUT, **pipes) as server, \
-         rec["process"](*row["counter_command"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **pipes) as perf:
+         rec["process"](*row["command"], stdout=output, stderr=subprocess.STDOUT, **pipes) as server:
         def monitor(phase):
             if phase == "loaded":
                 row[phase] = snapshot(server, ours)
@@ -106,17 +103,21 @@ def observe(row, command, client_check, work, ours, events):
             time.sleep(0.5)
             row["warm"] = idle_sample(server, ours, work)
             start = win["mixed_start"](SECONDS, 1, work, client_check)
-            print(start, flush=True)
-            row.update(win["sample"](start, SECONDS, str(server.pid), monitor=monitor))
-            monitor("stop")
-            require(perf.wait(timeout=3) == 0, "perf failed")
+            # perf stat acknowledges stop but waits for its timer. End it after disable and before drain.
+            timeout_ms = round((start + SECONDS + 0.25 - time.time()) * 1000)
+            row["counter_command"] = ["sudo", "-n", "perf", "stat", "-A", "-x", ";", "-C", CPUS,
+                                      "-e", ",".join(events), "-D", "-1", "--control", "fd:0,1",
+                                      "--timeout", str(timeout_ms)]
+            with rec["process"](*row["counter_command"], stdout=-1, stderr=-1, **pipes) as perf:
+                print(start, flush=True)
+                row.update(win["sample"](start, SECONDS, str(server.pid), monitor=monitor))
+                row["counters"] = perf.communicate(timeout=3)[1].decode()
+                require(perf.returncode == 0, "perf failed")
             win["until"](start + SECONDS + 0.9)
             row["drained"] = idle_sample(server, ours, work)
             require(server.poll() is None, "server stopped before drain")
         finally:
             row["log"] = LOG.read_text()
-            if perf.poll() is not None:
-                row["counters"] = perf.stderr.read().decode()
 
 
 def check(row, rate, events=EVENTS):
