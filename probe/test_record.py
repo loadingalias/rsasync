@@ -144,24 +144,30 @@ class Evidence(unittest.TestCase):
         drained = dict(warm, at_ns=11_000_000_000, end_ns=11_000_100_000)
         row = dict(work="none", server="mixed", requests=600000, scheduled=600000, verified=660000,
                    offered=60000, achieved=60000, connections=1000, workers=15, bytes=1024,
-                   start_ns=100, end_ns=10_000_000_100, enable_ns=200, disable_ns=10_000_000_200,
+                   start_ns=100, end_ns=10_000_000_100,
                    processes=1, client_processes=1, held_back=0, client_held_back=0, log="", bursts=[],
-                   warm=warm, loaded=loaded, drained=drained, lag_p99_ns_by_half=[12000, 11000],
+                   lag_p99_ns_by_half=[12000, 11000],
                    lag_ns=dict(p99=12000), slices=dict(count=500, ms=20),
-                   latency_ns=dict(p999=410000), after_offer_ns=dict(p999=402000),
-                   counter_command=["perf", "stat", "-A", "-C", "0-7"],
-                   counters="".join(f"CPU{i};{n};;instructions:{mode};10000000000;100\n"
-                                    for i in range(8) for mode, n in [("u", 1700), ("k", 2900)]))
-        self.assertEqual(sum(check(row, 60000).values()), 36800)
-        for bad in (dict(counter_command=["perf", "stat", "-p", "42"]),
+                   latency_ns=dict(p999=410000), after_offer_ns=dict(p999=402000))
+        memory = dict(row, warm=warm, loaded=loaded, drained=drained)
+        perf = dict(row, enable_ns=200, disable_ns=10_000_000_200,
+                    counter_command=["perf", "stat", "-A", "-C", "0-7"],
+                    counters="".join(f"CPU{i};{n};;instructions:{mode};10000000000;100\n"
+                                     for i in range(8) for mode, n in [("u", 1700), ("k", 2900)]))
+        self.assertEqual(sum(check(perf, 60000).values()), 36800)
+        check(memory, 60000, None)
+        for bad in (dict(loaded=loaded), dict(enable_ns=99), dict(counter_command=["perf", "stat", "-p", "42"]),
                     dict(counter_command=["perf", "stat", "-C", "0-6"]),
-                    dict(counters="\n".join(row["counters"].splitlines()[:-1])),
-                    dict(counters=row["counters"].replace("10000000000", "5000000000", 1)),
-                    dict(loaded=dict(loaded, connected=999)),
+                    dict(counters="\n".join(perf["counters"].splitlines()[:-1])),
+                    dict(counters=perf["counters"].replace("10000000000", "5000000000", 1))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(perf | bad, 60000)
+        for bad in (dict(enable_ns=200), dict(loaded=dict(loaded, connected=999)),
+                    dict(verified=599999), dict(lag_p99_ns_by_half=[12000, 120000]),
                     dict(drained=dict(drained, socket_count=1)), dict(warm=dict(warm, charged_bytes=0)),
                     dict(drained=dict(drained, at_ns=80))):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                check(row | bad, 60000)
+                check(memory | bad, 60000, None)
 
     def test_udp_verdict_needs_coalesced_delivery_and_every_verified_segment(self):
         check = runpy.run_path(str(Path(__file__).with_name("udp.py")))["check"]

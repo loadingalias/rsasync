@@ -80,10 +80,10 @@ def observe(row, command, client_check, work, ours, events):
     pipes = dict(stdin=subprocess.PIPE, bufsize=0)
     with LOG.open("wb") as output, \
          rec["process"](*row["command"], stdout=output, stderr=subprocess.STDOUT, **pipes) as server:
+        def loaded():
+            row["loaded"] = snapshot(server, ours)
+
         def monitor(phase):
-            if phase == "loaded":
-                row[phase] = snapshot(server, ours)
-                return
             perf.stdin.write((phase + "\n").encode())
             acknowledge(perf.stdout, phase)
             row[phase + "_ns"] = time.monotonic_ns()
@@ -101,27 +101,34 @@ def observe(row, command, client_check, work, ours, events):
                 with warmup.makefile("rb") as reader:
                     require(reader.read(1025) == request, "wrong warmup echo")
             time.sleep(0.5)
-            row["warm"] = idle_sample(server, ours, work)
+            if events is None:
+                row["warm"] = idle_sample(server, ours, work)
             start = win["mixed_start"](SECONDS, 1, work, client_check)
-            # perf stat acknowledges stop but waits for its timer. End it after disable and before drain.
-            timeout_ms = round((start + SECONDS + 0.25 - time.time()) * 1000)
-            row["counter_command"] = ["sudo", "-n", "perf", "stat", "-A", "-x", ";", "-C", CPUS,
-                                      "-e", ",".join(events), "-D", "-1", "--control", "fd:0,1",
-                                      "--timeout", str(timeout_ms)]
-            with rec["process"](*row["counter_command"], stdout=-1, stderr=-1, **pipes) as perf:
+            if events is None:
                 print(start, flush=True)
-                row.update(win["sample"](start, SECONDS, str(server.pid), monitor=monitor))
-                row["counters"] = perf.communicate(timeout=3)[1].decode()
-                require(perf.returncode == 0, "perf failed")
-            win["until"](start + SECONDS + 0.9)
-            row["drained"] = idle_sample(server, ours, work)
+                row.update(win["sample"](start, SECONDS, str(server.pid), loaded=loaded))
+            else:
+                # perf stat acknowledges stop but waits for its timer. End it after disable and before drain.
+                timeout_ms = round((start + SECONDS + 0.25 - time.time()) * 1000)
+                row["counter_command"] = ["sudo", "-n", "perf", "stat", "-A", "-x", ";", "-C", CPUS,
+                                          "-e", ",".join(events), "-D", "-1", "--control", "fd:0,1",
+                                          "--timeout", str(timeout_ms)]
+                with rec["process"](*row["counter_command"], stdout=-1, stderr=-1, **pipes) as perf:
+                    print(start, flush=True)
+                    row.update(win["sample"](start, SECONDS, str(server.pid), monitor=monitor))
+                    row["counters"] = perf.communicate(timeout=3)[1].decode()
+                    require(perf.returncode == 0, "perf failed")
+            require(select.select([sys.stdin], [], [], 8)[0] and sys.stdin.readline(8) == "done\n",
+                    "client did not confirm drain")
+            if events is None:
+                row["drained"] = idle_sample(server, ours, work)
             require(server.poll() is None, "server stopped before drain")
         finally:
             row["log"] = LOG.read_text()
 
 
-def check(row, rate, events=EVENTS):
-    """Reject incomplete work before reading any cost ratio."""
+def check_traffic(row, rate):
+    """Timing, counters and memory all require the same completed work."""
     require(not row.get("error"), row.get("error"))
     win["check"](row, SECONDS, 0)
     rec["check_load"](row, rate)
@@ -129,21 +136,29 @@ def check(row, rate, events=EVENTS):
     require(row["slices"]["count"] == 500 and row["slices"]["ms"] == 20, "wrong slice count")
     require(row["verified"] >= row["requests"] and 0 < row["after_offer_ns"]["p999"] <= row["latency_ns"]["p999"],
             "missing offer or verification")
+
+
+def check(row, rate, events=EVENTS):
+    check_traffic(row, rate)
     logged = win["bursts"](row["log"].splitlines())
     require(win["completed"](row) == win["completed"](dict(row, bursts=logged)),
             "burst records differ from the server log")
-    require(row["warm"]["end_ns"] < row["start_ns"] <= row["enable_ns"] < row["loaded"]["at_ns"]
-            < row["loaded"]["end_ns"] < row["end_ns"] <= row["disable_ns"] < row["drained"]["at_ns"],
-            "wrong measurement order")
-    for phase, count in (("warm", 0), ("loaded", 1000), ("drained", 0)):
-        sample = row[phase]
-        require(sample["connected"] == count, "wrong echo socket count at " + phase)
-        require(sample["socket_count"] >= count and (count or not sample["socket_count"]),
-                "unexpected sockets at " + phase)
-        require(sample["pss_bytes"] > 0 and sample["threads"] > 0 and sample["socket_queue_bytes"] >= 0,
-                "invalid memory sample")
-        if row["server"].startswith("mixed"):
-            require(sample["charged_bytes"] > 0, "missing runtime charge")
+    if events is None:
+        require(not row.keys() & {"counter_command", "enable_ns", "disable_ns", "counters"}, "unexpected counters")
+        require(row["warm"]["end_ns"] < row["start_ns"] < row["loaded"]["at_ns"]
+                < row["loaded"]["end_ns"] < row["end_ns"] < row["drained"]["at_ns"], "wrong measurement order")
+        for phase, count in (("warm", 0), ("loaded", 1000), ("drained", 0)):
+            sample = row[phase]
+            require(sample["connected"] == count, "wrong echo socket count at " + phase)
+            require(sample["socket_count"] >= count and (count or not sample["socket_count"]),
+                    "unexpected sockets at " + phase)
+            require(sample["pss_bytes"] > 0 and sample["threads"] > 0 and sample["socket_queue_bytes"] >= 0,
+                    "invalid memory sample")
+            if row["server"].startswith("mixed"):
+                require(sample["charged_bytes"] > 0, "missing runtime charge")
+        return
+    require(not row.keys() & {"warm", "loaded", "drained"}, "unexpected memory sample")
+    require(row["start_ns"] <= row["enable_ns"] < row["end_ns"] <= row["disable_ns"], "wrong counter order")
     command = row["counter_command"]
     require("-C" in command and command[command.index("-C") + 1] == CPUS and "-p" not in command,
             "wrong counter scope")
@@ -162,10 +177,13 @@ def check(row, rate, events=EVENTS):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "check":
+        check_traffic(json.load(sys.stdin), int(sys.argv[2]))
+        sys.exit(0)
     client_check, work, kind, mode, *command = sys.argv[1:]
     data = {}
     try:
-        events = EVENTS if mode != "syscalls" else ("raw_syscalls:sys_enter",)
+        events = {"instructions": EVENTS, "syscalls": ("raw_syscalls:sys_enter",), "memory": None}[mode]
         observe(data, command, int(client_check), work, kind.startswith("mixed"), events)
     except (Exception, SystemExit) as error:
         data["error"] = str(error) or type(error).__name__

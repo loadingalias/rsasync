@@ -21,7 +21,7 @@
 //! With `--record-mixed`, the network server reports its charge on request while the bursts run.
 //! `--bursts` gives the movable workers the same work every 200 ms: tasks that use the CPU, tasks that send blocks
 //! of 128 KiB over loopback TCP to other movable tasks, or half of each. The echo path stays on the local workers, so
-//! a client measures what the bursts cost it. The server reports each burst after all its readers check their byte counts.
+//! a client measures what the bursts cost it. Each reader checks every byte and the stream length through EOF.
 //!
 //! `--echo movable` serves the echo from the movable workers instead: one movable listener, and one
 //! movable task for each connection, with a buffer pool of its own, or with the provided buffers of its worker and a
@@ -72,6 +72,7 @@ const BURST_TASKS: u32 = 32;
 const STEPS: u32 = 4000;
 const BLOCKS: u32 = 200;
 const BLOCK_BYTES: usize = 128 << 10;
+static BURST_BYTES: [u8; BLOCK_BYTES] = [0x5a; BLOCK_BYTES];
 
 /// Why a burst ended.
 type Failure = Box<dyn core::error::Error + Send + Sync>;
@@ -716,6 +717,9 @@ async fn drain(mut stream: movable::TcpStream, blocks: u32, clock: NativeClock) 
             }
             break;
         }
+        if received.bytes() != &BURST_BYTES[..count] {
+            return Err("burst data differs".into());
+        }
         bytes += count;
         if bytes == expected {
             last = clock.now().as_nanos();
@@ -724,6 +728,28 @@ async fn drain(mut stream: movable::TcpStream, blocks: u32, clock: NativeClock) 
         buffer = received;
     }
     Err(format!("burst stream received {bytes} bytes, expected {expected}").into())
+}
+
+#[test]
+fn a_burst_with_the_right_length_and_a_corrupt_last_byte_fails() {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let runtime = Runtime::builder().movable_workers(1).build().unwrap();
+    let handle = runtime.handle().unwrap();
+    let reader = handle
+        .spawn_movable(async move {
+            let stream = movable::TcpStream::connect(address, TcpOptions::default())?.await??;
+            drain(stream, 1, NativeClock::new(Suspend::Pauses)?).await
+        })
+        .unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.write_all(&vec![0x5a; 131_071]).unwrap();
+    stream.write_all(&[0]).unwrap();
+    drop(stream);
+    assert_eq!(
+        reader.join_blocking().unwrap().unwrap_err().to_string(),
+        "burst data differs"
+    );
 }
 
 /// Connects to the sink at `address` and sends it `blocks` blocks.

@@ -38,12 +38,10 @@
 # the order around. A window is 4 s (`PROBE_WINDOW`) after 1 s of warm-up (`PROBE_WARMUP`). Its JSON
 # line is that of the client with the counts of `window.py`. The CPU of the host is the window less the
 # idle and iowait time of its CPUs. The tick samples the busy kinds of `/proc/stat`, so their sum is
-# wrong. A login changes the tail of a window, so a window with more than 8 new processes on a host runs
-# again. Reject network throttling on either host, missing replies and an incorrect burst count.
-# The host manager logs in every 30 s. A window whose client sent 1% of its requests more than 1 ms late
-# also runs again: the host of the client stalled. With `PROBE_BURST`, a connection waits for the last one of its
-# slot, so a slow server makes it late too, and no limit applies. The end of the run gives the medians of each
-# server, and Tokio / rsasync for each load, with the interval of `probe/qualification.md` for 12 rounds.
+# wrong. Reject a window with a login storm, throttling on either host, missing replies or invalid bursts.
+# Reject a p99 send lag of 1 ms or more. With `PROBE_BURST`, a slow server can delay the next connection
+# of a slot, so this limit does not apply. Keep every observation. Stop at the first failure.
+# The report gives each median and the ratios with the intervals of `probe/qualification.md` for 12 rounds.
 #
 # With `PROBE_PROFILE=1`, the server builds with frame pointers and line tables, and one window of
 # 60 s for each case has four profiles of the server, one after the other: hardware counters, system
@@ -61,7 +59,14 @@ request_bytes="${bytes:-1024}"
 [ -z "${PROBE_BURST:-}" ] || request_bytes=16
 server_cpus="0-$((${PROBE_CPUS:-4} - 1))"
 slices=
-[[ "$cases" != *mixed:* ]] || slices='--slice 20'
+if [[ "$cases" == *mixed:* ]]; then
+    [[ "$window" == 10 && "$warmup" == 1 && "$request_bytes" == 1024 ]] || {
+        echo "mixed mode needs 10 s after 1 s of warmup and 1024-byte replies" >&2
+        exit 1
+    }
+    slices='--slice 20'
+    bytes=$request_bytes
+fi
 build_env='CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1'
 [ -z "${PROBE_PROFILE:-}" ] || build_env+=' CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes"'
 
@@ -220,30 +225,36 @@ client_command() {
 }
 
 # One window of the server `$1`, process `$5`, with `$2` connections at rate `$3` and the fourth field `$4`,
-# for the load `$6` of the report. A window that a login, a stall of the client or a long burst disturbed runs
-# again, at most two times. It fails when none of the three is valid, so no result can use a partial round or calibration.
+# for the load `$6` of the report. Print the observation before checking it. Never replace it.
 measure() {
-    local instant
-    for _ in 1 2 3; do
-        # The commands arrive on both hosts in less than a second.
-        if [[ -n "$slices" ]]; then
-            instant="$(on "$server" "python3 window.py start $window $warmup $4 $(on "$client" 'cat /var/lib/idle-shutdown/last-active')")"
-        else
-            instant="$(perl -MTime::HiRes=time -e "printf '%.3f', time + 1 + 3 + $warmup")"
-        fi
-        on "$server" "python3 window.py $instant $window $5" > "$files/server" &
-        on "$client" "ulimit -n 65536; python3 window.py $instant $window $((3 + warmup)) $(client_command "$2" "$3" "$warmup" "$window")" \
-            > "$files/client" || { wait || true; continue; }
-        wait "$!" || continue
-        jq -cs --arg server "$1" --arg load "$6" --arg work "${4:-0}" --argjson round "$round" \
-            '{server: $server, load: $load, work: $work, round: $round} + .[0] + .[1]' \
-            "$files/server" "$files/client" | tee "$files/window" || continue
-        python3 -I probe/window.py check "$window" "${PROBE_BURST:-0}" < "$files/window" || continue
-        cat "$files/window" >> "$files/windows"
-        return
-    done
-    echo "$1 at $6 has no valid window in round $round" >&2
-    return 1
+    local instant sampler client_exit=0 server_exit=0
+    if [[ -n "$slices" ]]; then
+        local last
+        last="$(on "$client" 'cat /var/lib/idle-shutdown/last-active')"
+        instant="$(on "$server" "python3 window.py start $window $warmup $4 $last")"
+    else
+        instant="$(perl -MTime::HiRes=time -e "printf '%.3f', time + 1 + 3 + $warmup")"
+    fi
+    on "$server" "python3 window.py $instant $window $5" > "$files/server" &
+    sampler=$!
+    on "$client" "ulimit -n 65536; python3 window.py $instant $window $((3 + warmup)) $(client_command "$2" "$3" "$warmup" "$window")" \
+        > "$files/client" || client_exit=$?
+    wait "$sampler" || server_exit=$?
+    if ((client_exit || server_exit)); then
+        echo "round $round, $1 at $6, work ${4:-0}, client exit $client_exit, server exit $server_exit" >&2
+        cat "$files/server" "$files/client" >&2
+        return 1
+    fi
+    jq -cse --arg server "$1" --arg load "$6" --arg work "${4:-0}" --argjson round "$round" \
+        'if length != 2 then error("expected both hosts") else
+         {server: $server, load: $load, work: $work, round: $round} + .[0] + .[1] end' \
+        "$files/server" "$files/client" | tee "$files/window" || { cat "$files/server" "$files/client" >&2; return 1; }
+    if [[ -n "$slices" ]]; then
+        python3 -I probe/mixed.py check "$3" < "$files/window"
+    else
+        python3 -I probe/window.py check "$window" "${PROBE_BURST:-0}" < "$files/window"
+    fi
+    cat "$files/window" >> "$files/windows"
 }
 
 # Profiles the server process `$4`, of server `$1`, with `$2` connections at `$3` requests/s.
@@ -285,17 +296,17 @@ for round in $(seq 0 "${PROBE_ROUNDS:-12}"); do
         [ "$round" != 0 ] || [ "$rate" = saturate ] || continue
         pid="$(start_server "$kind" "$work")"
         if [ "$rate" != saturate ]; then
-            measure "$kind" "$connections" "$rate" "$work" "$pid" "$rate/s" || exit 1
+            measure "$kind" "$connections" "$rate" "$work" "$pid" "$rate/s"
             continue
         fi
-        measure "$kind" "$connections" saturate "$work" "$pid" saturation || exit 1
+        measure "$kind" "$connections" saturate "$work" "$pid" saturation
         load="$connections:$work"
         if [ "$round" = 0 ]; then
             found="$(jq '.achieved * 0.7 | floor' "$files/window")"
             [ "${rates[$load]:-$found}" -lt "$found" ] || rates[$load]="$found"
             continue
         fi
-        measure "$kind" "$connections" "${rates[$load]}" "$work" "$pid" "${rates[$load]}/s, 70% of the lowest saturation" || exit 1
+        measure "$kind" "$connections" "${rates[$load]}" "$work" "$pid" "${rates[$load]}/s, 70% of the lowest saturation"
     done
     cases="$(tr ' ' '\n' <<<"$cases" | tail -r | paste -sd' ' -)"
 done

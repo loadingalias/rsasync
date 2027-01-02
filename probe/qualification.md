@@ -59,7 +59,7 @@ Tokio runtime for both, and with Tokio, Monoio or Compio for the echo next to a 
 The commit `PROBE_RIVALS` holds these servers:
 
 ```sh
-export PROBE_TARGET=aws-pair-arm64 PROBE_RIVALS=evidence/R833-rivals PROBE_WINDOW=10
+export PROBE_TARGET=aws-pair-arm64 PROBE_RIVALS=evidence/R803-path-plan PROBE_WINDOW=10
 export PROBE_CASES="$(for bursts in none cpu io both; do
   for server in mixed tokio-one tokio-split monoio-tokio compio-tokio; do echo "$server:1000:60000:$bursts"; done
 done | paste -sd' ' -)"
@@ -73,7 +73,9 @@ DEV_MACHINE_AWS_PLACEMENT_GROUP=<cluster group> \
    Count completions from the sample start up to, but excluding, its end. Use the server monotonic clock for both boundaries.
    Keep each burst ID, scheduled start, actual start, last send, last read, completion and received byte count.
    Each I/O burst transfers 200 blocks of 128 KiB on each of 32 streams. A combined burst transfers 100 blocks per stream.
-   Join every reader through EOF. Reject a short stream, a missing ID or a completion 200 ms or more after its scheduled start.
+   Check each byte against the sent pattern. Join each sender and each reader through EOF.
+   Reject a wrong length, a missing ID or a completion 200 ms or more after its scheduled start.
+   Keep the earlier byte-count trials separate from the trials that check the content of each burst.
 3. Send 60,000 requests of 1 KiB each second on 1,000 connections, in windows of 10 s with slices of 20 ms.
 4. The three loads with bursts decide: 1.25 for p99.9 and 1.10 for the CPU of the host. Report `none` separately.
    All servers do the same work in the bursts, so also report the CPU above that of `none`.
@@ -88,13 +90,17 @@ The client removes each request's own send lag before it computes this distribut
 It includes both network directions, both kernels, the server and the client after the pacer wait.
 Only latency from the scheduled instant decides the comparison.
 
-Keep the latency and rate trials separate from the instruction and memory trials.
+Use separate processes for timing, memory, instructions, system calls and traces.
+Keep both host records on failure. Stop the series at its first invalid observation. Never replace a window.
 Enabling CPU counters on x64 VMs took up to 78 ms inside a 10 s sample.
 The counters can cover 99% of the sample while the delay changes p99.9.
 Keep the original paired results and flag the affected series. Never discard individual slow windows.
 
 1. Use [window.py](window.py) on both hosts for timing. Use [mixed.py](mixed.py) on the server for costs.
-   Use the same builds, offers, burst checks, traffic and order for both series.
+   Use the same builds, offers, burst checks, traffic and order for each series.
+   Pass `memory`, `instructions` or `syscalls` as the mode of `mixed.py`. Use `None` for the events of a memory check.
+   End each sample on the sample clock. Keep the server alive until the client verifies the last reply.
+   Send `done` and a newline to the recorder only after the client succeeds. Close its input on failure.
    Use `--record-mixed` for rsasync. The server uses its network listener and reports the charge for each byte on standard input.
    Require 1,000 connections, 15 client workers, one second of warmup and 500 slices in 10 seconds.
    Check both halves of the generator with [record.py](record.py). Keep every failure. Do not replace a window.
