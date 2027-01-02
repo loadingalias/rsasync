@@ -124,6 +124,18 @@ class Evidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "burst"):
                     check(dict(row, work=work, bursts=wrong), 10, 0)
 
+    @unittest.skipUnless(os.name == "posix", "perf uses a Unix pipe")
+    def test_mixed_counters_need_a_complete_reply_to_each_command(self):
+        acknowledge = runpy.run_path(str(Path(__file__).with_name("mixed.py")))["acknowledge"]
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb", buffering=0) as pipe:
+            with os.fdopen(writer, "wb") as output:
+                output.write(b"ack\n\0ack\n\0ack\n")
+            acknowledge(pipe, "enable")
+            acknowledge(pipe, "disable")
+            with self.assertRaisesRegex(ValueError, "stop"):
+                acknowledge(pipe, "stop")
+
     def test_mixed_cost_needs_the_full_cpu_set_and_the_connections_must_drain(self):
         check = runpy.run_path(str(Path(__file__).with_name("mixed.py")))["check"]
         warm = dict(at_ns=10, end_ns=20, connected=0, socket_count=0, socket_queue_bytes=0,

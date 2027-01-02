@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import select
 import socket
 import subprocess
 import sys
@@ -18,6 +19,12 @@ SECONDS = 10
 PORT = 7000
 CPUS = "0-7"
 EVENTS = ("instructions:u", "instructions:k")
+
+
+def acknowledge(pipe, phase):
+    # perf writes the terminating zero in the same message as the newline.
+    require(select.select([pipe], [], [], 5)[0] and pipe.read(5) == b"ack\n\0",
+            "perf did not acknowledge " + phase)
 
 
 def idle_sample(server, ours, work):
@@ -81,7 +88,7 @@ def observe(row, command, client_check, work, ours, events):
                 row[phase] = snapshot(server, ours)
                 return
             perf.stdin.write((phase + "\n").encode())
-            require(rec["line"](perf) == "ack", "perf did not acknowledge " + phase)
+            acknowledge(perf.stdout, phase)
             row[phase + "_ns"] = time.monotonic_ns()
 
         try:
@@ -101,7 +108,7 @@ def observe(row, command, client_check, work, ours, events):
             start = win["mixed_start"](SECONDS, 1, work, client_check)
             print(start, flush=True)
             row.update(win["sample"](start, SECONDS, str(server.pid), monitor=monitor))
-            perf.stdin.write(b"stop\n")
+            monitor("stop")
             require(perf.wait(timeout=3) == 0, "perf failed")
             win["until"](start + SECONDS + 0.9)
             row["drained"] = idle_sample(server, ours, work)
