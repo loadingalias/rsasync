@@ -52,6 +52,11 @@ RT-T1 and T3 use HTTP on Threadripper. RT-T2 uses closed-loop Xeon or Graviton4.
 All three differ from this shape. Report the RT-T4 NIC and kernel floors separately.
 Allow 4 KiB per connection after worker warmup.
 
+For the standalone local and movable Tokio servers, set `PROBE_TOKIO` to the frozen comparison revision.
+The default is `evidence/R820-close` (Tokio 1.55.0). The pair launcher prints the commit and builds with its lock file.
+It checks that both servers use the same handler. Standalone profiling requires `perf` on the server before the run.
+The mixed timing launcher rejects `PROBE_PROFILE`.
+
 ## R803 — Mixed mode
 
 One local worker serves an echo while seven movable workers get bursts of work. Compare one rsasync runtime with one

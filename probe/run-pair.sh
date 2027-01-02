@@ -64,11 +64,23 @@ if [[ "$cases" == *mixed:* ]]; then
         echo "mixed mode needs 10 s after 1 s of warmup and 1024-byte replies" >&2
         exit 1
     }
+    if [[ -n "${PROBE_PROFILE:-}" ]]; then
+        echo "mixed mode needs separate timing and counter runs" >&2
+        exit 1
+    fi
     slices='--slice 20'
     bytes=$request_bytes
 fi
 build_env='CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1'
 [ -z "${PROBE_PROFILE:-}" ] || build_env+=' CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes"'
+
+tokio_source=
+if [[ " $cases" == *" tokio:"* || " $cases" == *" tokio-mt:"* ]]; then
+    tokio_source=$(git rev-parse --verify --end-of-options "${PROBE_TOKIO:-evidence/R820-close}^{commit}")
+    echo "Tokio echo source $tokio_source"
+    git cat-file -e "$tokio_source:probe/tokio-echo/Cargo.lock"
+    git show "$tokio_source:probe/tokio-echo/src/handler.rs" | cmp - probe/src/server/handler.rs
+fi
 
 hosts="$(~/dev-machines/dev-machine nodes rsasync "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
 server="$(sed -n 1p <<<"$hosts")"
@@ -104,96 +116,22 @@ if [[ "$cases" == *mixed:* ]]; then
         grep "$interface" /proc/interrupts; lscpu -e=CPU,CORE'
 fi
 
+[ -z "${PROBE_PROFILE:-}" ] || on "$server" 'sudo -n perf --version'
 echo "== build"
 [ -z "${PROBE_RIVALS:-}" ] || git archive "$PROBE_RIVALS" probe/rivals | on "$server" "mkdir -p rivals && tar -x --strip-components 2 -C rivals
     cp rsasync/rust-toolchain.toml rivals/ && cd rivals && cargo build --quiet --release --locked"
 on "$server" "cd ~/rsasync && $build_env cargo build --quiet --release --locked -p probe"
 on "$client" 'cd ~/rsasync && cargo build --quiet --release --locked -p probe'
 on "$server" 'set -o pipefail; cd ~/rsasync && cargo test --quiet --release --locked -p probe 2>&1 | tail -3'
-if [[ " $cases" == *" tokio:"* || " $cases" == *" tokio-mt:"* ]]; then
-on "$server" 'mkdir -p ~/tokio-echo/src && cp ~/rsasync/rust-toolchain.toml ~/tokio-echo/ && cat > ~/tokio-echo/Cargo.toml' <<'EOF'
-[package]
-name = "tokio-echo"
-version = "0.0.0"
-edition = "2024"
-
-[dependencies]
-libc = "=0.2.191"
-tokio = { version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread"] }
-EOF
-on "$server" 'cat > ~/tokio-echo/src/handler.rs' < probe/src/server/handler.rs
-on "$server" 'cat > ~/tokio-echo/src/main.rs' <<'EOF'
-//! A Tokio echo server with one task for each connection: one `current_thread` runtime on each of
-//! the first `workers` CPUs, each with its own reuse-port listener, or with a third argument one
-//! work-stealing runtime of `workers` threads. That argument gives the time of its handler in µs.
-mod handler;
-use handler::Stall;
-use std::num::NonZeroU32;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::runtime::Builder;
-
-async fn serve(port: u16, handler: Option<Stall>) {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.set_reuseaddr(true).unwrap();
-    socket.set_reuseport(true).unwrap();
-    socket.bind(([0, 0, 0, 0], port).into()).unwrap();
-    let listener = socket.listen(4096).unwrap();
-    println!("listening on 0.0.0.0:{port}");
-    loop {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        stream.set_nodelay(true).unwrap();
-        tokio::spawn(async move {
-            let mut handler = handler.map(|stall| stall.start(0));
-            let mut buffer = vec![0_u8; 16 << 10];
-            loop {
-                let count = match stream.read(&mut buffer).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(count) => count,
-                };
-                if let Some(stall) = &mut handler {
-                    stall.handle(count);
-                }
-                if stream.write_all(&buffer[..count]).await.is_err() {
-                    return;
-                }
-            }
-        });
-    }
-}
-
-fn main() {
-    let mut arguments = std::env::args().skip(1);
-    let workers: usize = arguments.next().unwrap().parse().unwrap();
-    let port: u16 = arguments.next().unwrap().parse().unwrap();
-    if let Some(handler) = arguments.next() {
-        let runtime = Builder::new_multi_thread().worker_threads(workers).enable_io().build().unwrap();
-        let micros = handler.parse().unwrap();
-        let bytes = arguments.next().unwrap().parse().unwrap();
-        let stall = (micros != 0).then(|| Stall::new(micros, NonZeroU32::MIN, bytes).unwrap());
-        return runtime.block_on(serve(port, stall));
-    }
-    let threads: Vec<_> = (0..workers)
-        .map(|cpu| {
-            std::thread::spawn(move || {
-                // SAFETY: the set lives during the call, and the call changes only this thread.
-                unsafe {
-                    let mut set: libc::cpu_set_t = std::mem::zeroed();
-                    libc::CPU_SET(cpu, &mut set);
-                    assert_eq!(libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set), 0);
-                }
-                let runtime = Builder::new_current_thread().enable_io().build().unwrap();
-                runtime.block_on(serve(port, None));
-            })
-        })
-        .collect();
-    for thread in threads {
-        thread.join().unwrap();
-    }
-}
-EOF
-on "$server" "cd ~/tokio-echo && $build_env cargo build --quiet --release && grep -A1 '^name = \"tokio\"' Cargo.lock"
+if [[ -n "$tokio_source" ]]; then
+    git archive "$tokio_source" probe/tokio-echo | on "$server" "set -e
+        mkdir ~/tokio-echo
+        tar -x --strip-components 2 -C ~/tokio-echo
+        cp ~/rsasync/rust-toolchain.toml ~/tokio-echo/
+        cd ~/tokio-echo
+        $build_env cargo build --quiet --release --locked
+        cargo tree --locked -i tokio"
 fi
-[ -z "${PROBE_PROFILE:-}" ] || on "$server" 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y linux-tools-aws > /dev/null 2>&1 || true'
 for host in "$server" "$client"; do
     on "$host" 'cat > ~/window.py' < probe/window.py
 done
